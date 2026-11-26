@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.3.2] - 2026-11-26
+
+### Changed
+
+- Reduced allocations and copying on the processing hot paths: DICOM JSON output streams into the destination
+  buffer and base64-encodes `InlineBinary` in chunks instead of building an intermediate `serde_json::Value`;
+  dataset read/write and endian-swapped range reads reuse borrowed buffers and a shared scratch buffer;
+  DICOMDIR lookups and record stitching use indexes instead of linear scans; the anonymizer profile indexes
+  literal tags; pixel transcoding and frame rendering clone only the needed items, and an encapsulated
+  multi-frame dataset decodes just the requested frame while keeping its per-frame functional group; DIMSE
+  P-DATA framing writes the header in place and the transport coalesces ready spool fragments.
+- Updated `cc` to 1.11.3, `crc32fast` to 1.5.6 and `pin-project-lite` to 0.2.18, plus compatible transitive
+  dependency updates. No radicom item signatures changed.
+
+### Fixed
+
+- DICOM JSON serialization with keyword keys reports the first value error and runs bulk-data callbacks in
+  DICOM tag order, matching `dataset_to_value`.
+
 ## [0.3.1] - 2026-11-19
 
 ### Fixed
