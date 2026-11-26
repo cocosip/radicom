@@ -166,25 +166,6 @@ pub fn datasets_to_json(datasets: &[Dataset], options: &JsonOptions) -> Result<S
 }
 
 fn write_json(datasets: &[Dataset], options: &JsonOptions, array: bool) -> Result<String> {
-    // A user callback can observe traversal order, which can differ from the
-    // serialized key order when attribute keywords are enabled.
-    if options.bulk_data_uri.is_some() && options.tags_as_keywords {
-        let value = if array {
-            Value::Array(
-                datasets
-                    .iter()
-                    .map(|dataset| dataset_to_value(dataset, options))
-                    .collect::<Result<Vec<_>>>()?,
-            )
-        } else {
-            dataset_to_value(&datasets[0], options)?
-        };
-        return if options.format_indented {
-            Ok(serde_json::to_string_pretty(&value)?)
-        } else {
-            Ok(serde_json::to_string(&value)?)
-        };
-    }
     let mut bytes = Vec::new();
     if options.format_indented {
         TextWriter {
@@ -231,9 +212,13 @@ impl<F: Formatter> TextWriter<'_, F> {
                 .insert(key_for(item.tag(), self.options), Value::from(index))
                 .is_some()
             {
-                // Preserve traversal order and validation for shadowed attributes.
                 return self.value(&dataset_to_value(dataset, self.options)?);
             }
+        }
+        // Keyword sorting can change the order of value reads, errors and
+        // callbacks. Evaluate the dataset in tag order when the orders differ.
+        if keys.values().map(json_index).ne(0..items.len()) {
+            return self.value(&dataset_to_value(dataset, self.options)?);
         }
         self.object(&keys, |this, _, index| {
             this.attribute(items[json_index(index)])
@@ -1842,8 +1827,7 @@ mod tests {
         );
     }
 
-    /// A deferred buffer whose bytes are never read: `data()` panics, so a write
-    /// that materialises it fails loudly instead of passing silently.
+    /// A deferred buffer that fails if the writer attempts to materialise it.
     #[derive(Debug)]
     struct UnreadableDeferred(usize);
 
@@ -1857,7 +1841,7 @@ mod tests {
         }
 
         fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
-            panic!("a deferred value was materialised");
+            Err(std::io::Error::other("a deferred value was materialised"))
         }
     }
 
@@ -1937,6 +1921,30 @@ mod tests {
             };
             assert_eq!(dataset_to_json(&actual, &options).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn keyword_keys_report_the_first_error_in_dicom_tag_order() {
+        let mut dataset = Dataset::new();
+        dataset.insert_or_update(DicomElement::new_bytes(
+            Tag::WAVEFORM_DATA,
+            Vr::Ob,
+            Arc::new(UnreadableDeferred(4)),
+        ));
+        dataset.insert_fragments(Tag::PIXEL_DATA, Vr::Ob);
+        let options = JsonOptions {
+            tags_as_keywords: true,
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            dataset_to_value(&dataset, &options),
+            Err(JsonError::Io(_))
+        ));
+        assert!(matches!(
+            dataset_to_json(&dataset, &options),
+            Err(JsonError::Io(_))
+        ));
     }
 
     #[test]

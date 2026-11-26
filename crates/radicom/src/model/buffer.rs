@@ -535,10 +535,17 @@ impl ByteBuffer for EndianBuffer {
             .checked_mul(unit)
             .unwrap_or(self.size())
             .min(self.size());
+        let read_swapped = |out: &mut [u8]| -> io::Result<()> {
+            if let Some(bytes) = self.inner.borrowed_range(start, out.len()) {
+                out.copy_from_slice(bytes);
+            } else {
+                self.inner.get_byte_range(start, out)?;
+            }
+            crate::model::endian::Endian::swap_buffer(out, self.unit);
+            Ok(())
+        };
         if start == offset && aligned_end == end {
-            self.inner.get_byte_range(start, buf)?;
-            crate::model::endian::Endian::swap_buffer(buf, self.unit);
-            return Ok(());
+            return read_swapped(buf);
         }
         let span = match usize::try_from(aligned_end - start) {
             Ok(s) => s,
@@ -552,8 +559,7 @@ impl ByteBuffer for EndianBuffer {
             }
         };
         let mut tmp = vec![0u8; span];
-        self.inner.get_byte_range(start, &mut tmp)?;
-        crate::model::endian::Endian::swap_buffer(&mut tmp, self.unit);
+        read_swapped(&mut tmp)?;
         let off = (offset - start) as usize;
         buf.copy_from_slice(&tmp[off..off + buf.len()]);
         Ok(())
@@ -1211,6 +1217,25 @@ mod tests {
             "second access uses the cache"
         );
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn swapped_file_ranges_reuse_the_cached_source_bytes() {
+        let spill = TempFileSpill::from_bytes([1, 2, 3, 4, 5, 6]).unwrap();
+        assert_eq!(spill.data().unwrap().as_ref(), &[1, 2, 3, 4, 5, 6]);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&spill._temp.path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+
+        let swapped = shared(EndianBuffer::new(shared(spill), 2));
+        let frame = RangeBuffer::new(swapped.clone(), 2, 2);
+        assert_eq!(frame.data().unwrap().as_ref(), &[4, 3]);
+        let mut partial = [0; 2];
+        swapped.get_byte_range(1, &mut partial).unwrap();
+        assert_eq!(partial, [1, 4]);
     }
 
     #[test]
