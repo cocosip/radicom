@@ -258,7 +258,10 @@ impl TagPattern {
     /// (hex digits, `,`, `[`, `]`, `{n}`), so a byte that is not ASCII can never
     /// equal a literal or class member.
     pub fn matches(&self, tag: &str) -> bool {
-        let bytes = tag.as_bytes();
+        self.matches_bytes(tag.as_bytes())
+    }
+
+    fn matches_bytes(&self, bytes: &[u8]) -> bool {
         if bytes.len() != self.tokens.len() {
             return false;
         }
@@ -315,6 +318,19 @@ fn tag_key(text: &str) -> Option<u32> {
     Some(u32::from(group) << 16 | u32::from(element))
 }
 
+fn canonical_tag_key(text: &str) -> Option<u32> {
+    tag_key(text).filter(|_| !text.contains('+'))
+}
+
+fn tag_bytes(mut key: u32) -> [u8; 9] {
+    let mut bytes = *b"0000,0000";
+    for i in [8, 7, 6, 5, 3, 2, 1, 0] {
+        bytes[i] = b"0123456789ABCDEF"[(key & 0xF) as usize];
+        key >>= 4;
+    }
+    bytes
+}
+
 /// One profile row: a tag pattern and its per-option action (§12.5).
 #[derive(Debug, Clone)]
 pub struct ProfileRow {
@@ -363,6 +379,9 @@ struct ProfileInner {
     /// in row order (the first matching row that has a cell for the option
     /// wins, exactly like the linear scan).
     exact: [HashMap<u32, Action>; 11],
+    /// All rows matching a literal tag in source order. Combination lookups
+    /// choose the first of these rows with an action under the enabled flags.
+    candidates: HashMap<u32, Vec<usize>>,
 }
 
 impl SecurityProfile {
@@ -448,11 +467,30 @@ impl SecurityProfile {
                 }
             }
         }
+        let mut candidates: HashMap<u32, Vec<usize>> = rows
+            .iter()
+            .filter_map(|row| canonical_tag_key(row.pattern.text()).map(|key| (key, Vec::new())))
+            .collect();
+        for (index, row) in rows.iter().enumerate() {
+            if let Some(key) = canonical_tag_key(row.pattern.text()) {
+                candidates
+                    .get_mut(&key)
+                    .expect("literal was indexed")
+                    .push(index);
+            } else {
+                for (&key, indices) in &mut candidates {
+                    if row.pattern.matches_bytes(&tag_bytes(key)) {
+                        indices.push(index);
+                    }
+                }
+            }
+        }
         SecurityProfile {
             inner: Arc::new(ProfileInner {
                 rows,
                 wildcards,
                 exact,
+                candidates,
             }),
         }
     }
@@ -483,10 +521,7 @@ impl SecurityProfile {
             return Some(*action);
         }
         // only a wildcard row can still match; it needs the textual form
-        self.match_wildcard(
-            &format!("{:04X},{:04X}", tag.group(), tag.element()),
-            option,
-        )
+        self.match_wildcard_bytes(&tag_bytes(tag.to_u32()), option)
     }
 
     /// The action for `tag` under a combination of options (§12.5).
@@ -500,10 +535,13 @@ impl SecurityProfile {
         if let Some(option) = options.single() {
             return self.action_for(tag, option);
         }
-        let text = tag.trim().to_ascii_uppercase();
+        let text = tag.trim();
+        if let Some(key) = canonical_tag_key(text) {
+            return self.indexed_combination(key, options);
+        }
         self.inner.rows.iter().find_map(|row| {
             let action = row.merged_action(options)?;
-            row.pattern.matches(&text).then_some(action)
+            row.pattern.matches(text).then_some(action)
         })
     }
 
@@ -512,19 +550,34 @@ impl SecurityProfile {
         if let Some(option) = options.single() {
             return self.action_for_tag(tag, option);
         }
-        self.action_for_options(
-            &format!("{:04X},{:04X}", tag.group(), tag.element()),
-            options,
-        )
+        self.indexed_combination(tag.to_u32(), options)
     }
 
     fn match_wildcard(&self, tag: &str, option: AnonOption) -> Option<Action> {
+        self.match_wildcard_bytes(tag.as_bytes(), option)
+    }
+
+    fn match_wildcard_bytes(&self, tag: &[u8], option: AnonOption) -> Option<Action> {
         self.inner.wildcards.iter().find_map(|index| {
             let row = &self.inner.rows[*index];
             row.pattern
-                .matches(tag)
+                .matches_bytes(tag)
                 .then(|| row.action_for(option))
                 .flatten()
+        })
+    }
+
+    fn indexed_combination(&self, key: u32, options: AnonOptions) -> Option<Action> {
+        if let Some(indices) = self.inner.candidates.get(&key) {
+            return indices
+                .iter()
+                .find_map(|&index| self.inner.rows[index].merged_action(options));
+        }
+        let text = tag_bytes(key);
+        self.inner.wildcards.iter().find_map(|&index| {
+            let row = &self.inner.rows[index];
+            let action = row.merged_action(options)?;
+            row.pattern.matches_bytes(&text).then_some(action)
         })
     }
 
@@ -822,6 +875,31 @@ mod tests {
         assert_eq!(
             profile.action_for("0010,0010", AnonOption::BasicProfile),
             Some(Action::ZeroLength)
+        );
+    }
+
+    #[test]
+    fn combined_options_keep_custom_row_and_column_precedence() {
+        let profile =
+            SecurityProfile::parse("001[0-1],1000;;D\n0010,1000;X\n0010,1000;U;K\n0011,1001;U;K\n")
+                .unwrap();
+        let options = AnonOptions::BASIC_PROFILE.with(AnonOption::RetainSafePrivate);
+        assert_eq!(
+            profile.action_for_tag_options(&Tag::new(0x0010, 0x1000), options),
+            Some(Action::Dummy)
+        );
+        assert_eq!(
+            profile.action_for_options("0011,1000", options),
+            Some(Action::Dummy)
+        );
+        assert_eq!(
+            profile.action_for_options("0011,1001", options),
+            Some(Action::Keep)
+        );
+        let other_options = AnonOptions::BASIC_PROFILE.with(AnonOption::RetainDeviceIdent);
+        assert_eq!(
+            profile.action_for_options("0010,1000", other_options),
+            Some(Action::Remove)
         );
     }
 

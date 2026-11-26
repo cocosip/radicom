@@ -436,26 +436,6 @@ fn read_grayscale(dataset: &Dataset, frame: u32) -> Result<Vec<f64>, Error> {
         signed,
     );
 
-    // Normalise away any high-bit padding and sign-extend, so non-standard depth
-    // metadata (e.g. 12-bit-in-16) stacks comparably — the same rule the render
-    // path uses. Standard low-aligned data is unchanged.
-    let raw: Vec<f64> = match bits {
-        8 => bytes
-            .iter()
-            .take(slots)
-            .map(|&b| normalise_sample(b as u16, &depth))
-            .collect(),
-        16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .take(slots)
-            .map(|c| normalise_sample(u16::from_ne_bytes([c[0], c[1]]), &depth))
-            .collect(),
-        _ => return Err(invalid("MPR supports 8- or 16-bit native MONOCHROME data")),
-    };
-
-    // apply rescale slope/intercept so stacked slices are comparable
     let slope = dataset
         .try_get_str(crate::model::tag::Tag::RESCALE_SLOPE)
         .and_then(|s| s.trim().parse::<f64>().ok())
@@ -464,7 +444,23 @@ fn read_grayscale(dataset: &Dataset, frame: u32) -> Result<Vec<f64>, Error> {
         .try_get_str(crate::model::tag::Tag::RESCALE_INTERCEPT)
         .and_then(|s| s.trim().parse::<f64>().ok())
         .unwrap_or(0.0);
-    Ok(raw.into_iter().map(|v| v * slope + intercept).collect())
+    // Normalise and rescale together so both bit depths produce one slice buffer.
+    let scale = |sample| normalise_sample(sample, &depth) * slope + intercept;
+    Ok(match bits {
+        8 => bytes
+            .iter()
+            .take(slots)
+            .map(|&byte| scale(byte as u16))
+            .collect(),
+        16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(slots)
+            .map(|&chunk| scale(u16::from_ne_bytes(chunk)))
+            .collect(),
+        _ => return Err(invalid("MPR supports 8- or 16-bit native MONOCHROME data")),
+    })
 }
 
 /// Normalises one stored sample to a signed/unsigned f64 value, dropping high-bit

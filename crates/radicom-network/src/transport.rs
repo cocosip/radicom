@@ -6,6 +6,7 @@
 
 use crate::error::{NetworkError, Result};
 use crate::pdu::{self, Pdu, MAX_PDU_SIZE};
+use futures::FutureExt as _;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -33,6 +34,92 @@ mod body_boundary_regression {
             .await
             .unwrap()
             .is_some());
+    }
+
+    fn data_pdu(context_id: u8, is_last: bool, byte: u8) -> Pdu {
+        Pdu::PData(pdu::PData {
+            pdvs: vec![pdu::Pdv {
+                context_id,
+                is_command: false,
+                is_last,
+                data: vec![byte; 4].into(),
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn spooling_coalesces_ready_pdus_until_the_dataset_ends() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        for pdu in [
+            data_pdu(1, false, 1),
+            data_pdu(1, false, 2),
+            data_pdu(1, true, 3),
+            data_pdu(1, true, 4),
+        ] {
+            write_pdu(&mut client, &pdu).await.unwrap();
+        }
+        let mut reader = PduReader::new();
+        let Some(Pdu::PData(mut batch)) = reader.read_pdu(&mut server).await.unwrap() else {
+            panic!("expected P-DATA");
+        };
+        reader.coalesce_dataset(&mut server, &mut batch);
+        assert_eq!(
+            batch.pdvs.iter().map(|pdv| pdv.data[0]).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert!(batch.pdvs[2].is_last);
+        assert_eq!(
+            reader.read_pdu(&mut server).await.unwrap(),
+            Some(data_pdu(1, true, 4))
+        );
+    }
+
+    #[tokio::test]
+    async fn spool_lookahead_preserves_interleaving_and_partial_frames() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let first = data_pdu(1, false, 1);
+        let interleaved = data_pdu(3, true, 2);
+        let last = data_pdu(1, true, 3);
+        let frame = pdu::encode(&last).unwrap();
+        let mut reader = PduReader::new();
+        write_pdu(&mut client, &first).await.unwrap();
+        write_pdu(&mut client, &interleaved).await.unwrap();
+        client.write_all(&frame[..8]).await.unwrap();
+        let Some(Pdu::PData(mut batch)) = reader.read_pdu(&mut server).await.unwrap() else {
+            panic!("expected P-DATA");
+        };
+        reader.coalesce_dataset(&mut server, &mut batch);
+        assert_eq!(batch.pdvs.len(), 1);
+        assert_eq!(
+            reader.read_pdu(&mut server).await.unwrap(),
+            Some(interleaved)
+        );
+        reader.coalesce_dataset(&mut server, &mut batch);
+        assert_eq!(batch.pdvs.len(), 1);
+        assert!(reader.has_partial());
+        client.write_all(&frame[8..]).await.unwrap();
+        assert_eq!(reader.read_pdu(&mut server).await.unwrap(), Some(last));
+    }
+
+    #[tokio::test]
+    async fn spool_batch_is_bounded_when_more_data_is_ready() {
+        let pdu = Pdu::PData(pdu::PData {
+            pdvs: vec![pdu::Pdv {
+                context_id: 1,
+                is_command: false,
+                is_last: false,
+                data: vec![0; 256 * 1024 - 6].into(),
+            }],
+        });
+        let wire = pdu::encode(&pdu).unwrap().repeat(5);
+        let mut stream = wire.as_slice();
+        let mut reader = PduReader::new();
+        let Some(Pdu::PData(mut batch)) = reader.read_pdu(&mut stream).await.unwrap() else {
+            panic!("expected P-DATA");
+        };
+        reader.coalesce_dataset(&mut stream, &mut batch);
+        assert_eq!(batch.pdvs.len(), 4);
+        assert_eq!(reader.read_pdu(&mut stream).await.unwrap(), Some(pdu));
     }
 }
 
@@ -271,6 +358,7 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Pdu
 #[derive(Debug)]
 pub struct PduReader {
     buf: bytes::BytesMut,
+    deferred: Option<Result<Pdu>>,
     /// The largest PDU variable field this side will accept: the configured
     /// (clamped) `max_pdu_length` we advertised as Maximum-length-received.
     max_pdu: u32,
@@ -286,6 +374,7 @@ impl PduReader {
     pub fn new() -> Self {
         PduReader {
             buf: bytes::BytesMut::new(),
+            deferred: None,
             max_pdu: MAX_PDU_SIZE,
         }
     }
@@ -299,12 +388,16 @@ impl PduReader {
     pub fn with_max_pdu(max_pdu: u32) -> Self {
         PduReader {
             buf: bytes::BytesMut::new(),
+            deferred: None,
             max_pdu,
         }
     }
 
     /// Reads one PDU, buffering across cancellation (§11.2, review #13).
     pub async fn read_pdu<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<Option<Pdu>> {
+        if let Some(pdu) = self.deferred.take() {
+            return pdu.map(Some);
+        }
         loop {
             if let Some(pdu) = self.take_frame()? {
                 return Ok(Some(pdu));
@@ -323,6 +416,55 @@ impl PduReader {
                 )));
             }
             self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+
+    /// Combine ready fragments of the same unfinished dataset before offloading
+    /// the spool writes. Never wait for a PDU just to make a larger batch.
+    pub(crate) fn coalesce_dataset<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        batch: &mut pdu::PData,
+    ) {
+        const MAX_BATCH_BYTES: usize = 1024 * 1024;
+        const MAX_BATCH_PDUS: usize = 64;
+        let [first] = batch.pdvs.as_slice() else {
+            return;
+        };
+        if first.is_command || first.is_last || self.deferred.is_some() {
+            return;
+        }
+
+        let context = first.context_id;
+        let mut bytes = first.data.len();
+        for _ in 1..MAX_BATCH_PDUS {
+            if bytes >= MAX_BATCH_BYTES {
+                break;
+            }
+            match self.read_pdu(reader).now_or_never() {
+                Some(Ok(Some(Pdu::PData(mut next))))
+                    if matches!(next.pdvs.as_slice(), [pdv] if !pdv.is_command
+                        && pdv.context_id == context
+                        && bytes + pdv.data.len() <= MAX_BATCH_BYTES) =>
+                {
+                    let pdv = next.pdvs.pop().expect("one PDV was checked");
+                    bytes += pdv.data.len();
+                    let is_last = pdv.is_last;
+                    batch.pdvs.push(pdv);
+                    if is_last {
+                        break;
+                    }
+                }
+                Some(Ok(Some(pdu))) => {
+                    self.deferred = Some(Ok(pdu));
+                    break;
+                }
+                Some(Err(error)) => {
+                    self.deferred = Some(Err(error));
+                    break;
+                }
+                Some(Ok(None)) | None => break,
+            }
         }
     }
 
@@ -357,7 +499,7 @@ impl PduReader {
     /// Whether a frame has been partly received: bytes are buffered but no
     /// complete PDU is available yet.
     pub(crate) fn has_partial(&self) -> bool {
-        !self.buf.is_empty()
+        self.deferred.is_some() || !self.buf.is_empty()
     }
 }
 

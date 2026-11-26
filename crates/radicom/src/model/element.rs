@@ -261,7 +261,7 @@ fn select(e: &DicomElement, index: Option<usize>) -> Result<String, Error> {
 
 /// Reads the `index`-th `unit_size` group of a binary value as a host-order
 /// integer/float. The reader wraps a value whose file byte order differs from
-/// the host in an `EndianBuffer`, so `data()` always yields host order
+/// the host in an `EndianBuffer`, so range reads yield host order
 /// (docs §6: in-memory values are native).
 fn read_host_unit<T: FromHostBytes>(
     e: &DicomElement,
@@ -279,24 +279,33 @@ fn read_host_unit<T: FromHostBytes>(
         return Err(type_err(e, "a numeric value"));
     }
     let i = index.unwrap_or(0);
-    let data = b.data()?;
+    let size = b.size();
     // `index` is caller input, so the stride multiplication must not wrap:
     // `i * unit` overflows for a huge index and used to panic in debug builds
     // (or slice out of bounds in release) instead of reporting a range error.
     let start = i
         .checked_mul(unit)
-        .filter(|start| start.saturating_add(unit) <= data.len())
+        .filter(|&start| {
+            (start as u64)
+                .checked_add(unit as u64)
+                .is_some_and(|end| end <= size)
+        })
         .ok_or_else(|| {
             Error::Data(DataError::IndexOutOfRange {
                 tag: (&e.tag).into(),
                 index: i,
-                count: data.len() / unit.max(1),
+                count: usize::try_from(size / unit as u64).unwrap_or(usize::MAX),
             })
         })?;
-    Ok(T::from_host_widened(
-        &data[start..start + unit],
-        e.vr().is_signed_integer(),
-    ))
+    let mut scratch = [0; 8]; // the widest numeric VR unit is 64 bits
+    let bytes = if let Some(bytes) = b.borrowed_range(start as u64, unit) {
+        bytes
+    } else {
+        let bytes = &mut scratch[..unit];
+        b.get_byte_range(start as u64, bytes)?;
+        bytes
+    };
+    Ok(T::from_host_widened(bytes, e.vr().is_signed_integer()))
 }
 
 /// Host-order construction for numeric element reads (see `read_host_unit`):

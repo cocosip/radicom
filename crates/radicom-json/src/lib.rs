@@ -31,7 +31,9 @@ use radicom::model::person_name::PersonName;
 use radicom::model::private_creator::PrivateCreator;
 use radicom::model::tag::Tag;
 use radicom::model::vr::Vr;
+use serde_json::ser::{CompactFormatter, Formatter, PrettyFormatter};
 use serde_json::{Map, Number, Value};
+use std::io::Write as _;
 use std::sync::Arc;
 pub use xml::dataset_to_xml;
 
@@ -155,26 +157,178 @@ fn parse_tag_key(key: &str) -> Option<Tag> {
 
 /// Serializes a dataset to DICOM JSON (§12.1).
 pub fn dataset_to_json(dataset: &Dataset, options: &JsonOptions) -> Result<String> {
-    let value = dataset_to_value(dataset, options)?;
-    if options.format_indented {
-        Ok(serde_json::to_string_pretty(&value)?)
-    } else {
-        Ok(serde_json::to_string(&value)?)
-    }
+    write_json(std::slice::from_ref(dataset), options, false)
 }
 
 /// Serializes a collection of datasets as a DICOM JSON array (§12.1).
 pub fn datasets_to_json(datasets: &[Dataset], options: &JsonOptions) -> Result<String> {
-    let values = datasets
-        .iter()
-        .map(|dataset| dataset_to_value(dataset, options))
-        .collect::<Result<Vec<_>>>()?;
-    let value = Value::Array(values);
-    if options.format_indented {
-        Ok(serde_json::to_string_pretty(&value)?)
-    } else {
-        Ok(serde_json::to_string(&value)?)
+    write_json(datasets, options, true)
+}
+
+fn write_json(datasets: &[Dataset], options: &JsonOptions, array: bool) -> Result<String> {
+    // A user callback can observe traversal order, which can differ from the
+    // serialized key order when attribute keywords are enabled.
+    if options.bulk_data_uri.is_some() && options.tags_as_keywords {
+        let value = if array {
+            Value::Array(
+                datasets
+                    .iter()
+                    .map(|dataset| dataset_to_value(dataset, options))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        } else {
+            dataset_to_value(&datasets[0], options)?
+        };
+        return if options.format_indented {
+            Ok(serde_json::to_string_pretty(&value)?)
+        } else {
+            Ok(serde_json::to_string(&value)?)
+        };
     }
+    let mut bytes = Vec::new();
+    if options.format_indented {
+        TextWriter {
+            bytes: &mut bytes,
+            formatter: PrettyFormatter::new(),
+            options,
+        }
+        .datasets(datasets, array)?;
+    } else {
+        TextWriter {
+            bytes: &mut bytes,
+            formatter: CompactFormatter,
+            options,
+        }
+        .datasets(datasets, array)?;
+    }
+    Ok(String::from_utf8(bytes).expect("JSON formatter and Base64 emit UTF-8"))
+}
+
+struct TextWriter<'a, F> {
+    bytes: &'a mut Vec<u8>,
+    formatter: F,
+    options: &'a JsonOptions,
+}
+
+impl<F: Formatter> TextWriter<'_, F> {
+    fn datasets(&mut self, datasets: &[Dataset], array: bool) -> Result<()> {
+        if array {
+            self.array(datasets, Self::dataset)
+        } else {
+            self.dataset(&datasets[0])
+        }
+    }
+
+    fn dataset(&mut self, dataset: &Dataset) -> Result<()> {
+        // Use the same map ordering and last-key-wins rule as dataset_to_value.
+        // Only keys and item references are retained at each recursion level.
+        let mut keys = Map::new();
+        let mut items = Vec::with_capacity(dataset.len());
+        for item in dataset.items().filter(|item| item.tag().element() != 0) {
+            let index = items.len();
+            items.push(item);
+            if keys
+                .insert(key_for(item.tag(), self.options), Value::from(index))
+                .is_some()
+            {
+                // Preserve traversal order and validation for shadowed attributes.
+                return self.value(&dataset_to_value(dataset, self.options)?);
+            }
+        }
+        self.object(&keys, |this, _, index| {
+            this.attribute(items[json_index(index)])
+        })
+    }
+
+    fn attribute(&mut self, item: &DicomItem) -> Result<()> {
+        let (mut fields, binary, sequence) = match item {
+            DicomItem::Element(element) => {
+                let (fields, binary) = element_fields(element, self.options)?;
+                (fields, binary, None)
+            }
+            DicomItem::Sequence(sequence) => {
+                let fields = sequence_fields(sequence);
+                (fields, None, Some(sequence.items()))
+            }
+            DicomItem::Fragments(_) => return Err(JsonError::Fragments),
+        };
+        annotate_fields(&mut fields, item.tag(), self.options);
+        self.object(&fields, |this, key, value| match (key, binary, sequence) {
+            ("InlineBinary", Some(buffer), _) => this.inline_binary(buffer),
+            ("Value", _, Some(items)) => this.array(items, Self::dataset),
+            _ => this.value(value),
+        })
+    }
+
+    fn value(&mut self, value: &Value) -> Result<()> {
+        match value {
+            Value::Array(values) => self.array(values, Self::value),
+            Value::Object(fields) => self.object(fields, |this, _, value| this.value(value)),
+            _ => Ok(serde_json::to_writer(&mut *self.bytes, value)?),
+        }
+    }
+
+    fn object(
+        &mut self,
+        fields: &Map<String, Value>,
+        mut write_value: impl FnMut(&mut Self, &str, &Value) -> Result<()>,
+    ) -> Result<()> {
+        let bytes = &mut self.bytes;
+        self.formatter.begin_object(bytes)?;
+        for (index, (key, value)) in fields.iter().enumerate() {
+            self.formatter
+                .begin_object_key(&mut self.bytes, index == 0)?;
+            serde_json::to_writer(&mut *self.bytes, key)?;
+            self.formatter.end_object_key(&mut self.bytes)?;
+            self.formatter.begin_object_value(&mut self.bytes)?;
+            write_value(self, key, value)?;
+            self.formatter.end_object_value(&mut self.bytes)?;
+        }
+        Ok(self.formatter.end_object(&mut self.bytes)?)
+    }
+
+    fn array<T>(
+        &mut self,
+        items: &[T],
+        write_item: impl Fn(&mut Self, &T) -> Result<()>,
+    ) -> Result<()> {
+        self.formatter.begin_array(&mut self.bytes)?;
+        for (index, item) in items.iter().enumerate() {
+            self.formatter
+                .begin_array_value(&mut self.bytes, index == 0)?;
+            write_item(self, item)?;
+            self.formatter.end_array_value(&mut self.bytes)?;
+        }
+        Ok(self.formatter.end_array(&mut self.bytes)?)
+    }
+
+    fn inline_binary(&mut self, buffer: &SharedBuffer) -> Result<()> {
+        self.formatter.begin_string(&mut self.bytes)?;
+        let mut encoder = base64::write::EncoderWriter::new(
+            &mut *self.bytes,
+            &base64::engine::general_purpose::STANDARD,
+        );
+        let mut chunk = [0u8; 16 * 1024];
+        let size = buffer.size();
+        let mut offset = 0;
+        while offset < size {
+            let len = (size - offset).min(chunk.len() as u64) as usize;
+            if let Some(bytes) = buffer.borrowed_range(offset, len) {
+                encoder.write_all(bytes)?;
+            } else {
+                buffer.get_byte_range(offset, &mut chunk[..len])?;
+                encoder.write_all(&chunk[..len])?;
+            }
+            offset += len as u64;
+        }
+        encoder.finish()?;
+        drop(encoder);
+        Ok(self.formatter.end_string(&mut self.bytes)?)
+    }
+}
+
+fn json_index(value: &Value) -> usize {
+    value.as_u64().expect("dataset item index") as usize
 }
 
 /// Serializes a dataset to a JSON value tree (§12.1).
@@ -188,21 +342,19 @@ pub fn dataset_to_value(dataset: &Dataset, options: &JsonOptions) -> Result<Valu
         if item.tag().element() == 0x0000 {
             continue;
         }
-        match item {
-            DicomItem::Element(element) => {
-                let mut value = element_to_value(element, options)?;
-                annotate(&mut value, element.tag(), options);
-                object.insert(key_for(element.tag(), options), value);
-            }
-            DicomItem::Sequence(sequence) => {
-                let mut value = sequence_to_value(sequence, options)?;
-                annotate(&mut value, sequence.tag(), options);
-                object.insert(key_for(sequence.tag(), options), value);
-            }
-            DicomItem::Fragments(_) => return Err(JsonError::Fragments),
-        }
+        object.insert(key_for(item.tag(), options), item_to_value(item, options)?);
     }
     Ok(Value::Object(object))
+}
+
+fn item_to_value(item: &DicomItem, options: &JsonOptions) -> Result<Value> {
+    let mut fields = match item {
+        DicomItem::Element(element) => element_to_value(element, options)?,
+        DicomItem::Sequence(sequence) => sequence_to_value(sequence, options)?,
+        DicomItem::Fragments(_) => return Err(JsonError::Fragments),
+    };
+    annotate_fields(&mut fields, item.tag(), options);
+    Ok(Value::Object(fields))
 }
 
 /// The dictionary keyword/name of a tag that fo-dicom may use as a JSON key or
@@ -223,14 +375,11 @@ fn keyword_and_name(tag: &Tag) -> Option<(&'static str, &'static str)> {
 
 /// Adds the non-standard per-attribute `keyword`/`name` annotations
 /// (fo-dicom `WriteKeyword`/`WriteName`).
-fn annotate(value: &mut Value, tag: &Tag, options: &JsonOptions) {
+fn annotate_fields(object: &mut Map<String, Value>, tag: &Tag, options: &JsonOptions) {
     if !options.write_keyword && !options.write_name {
         return;
     }
     let Some((keyword, name)) = keyword_and_name(tag) else {
-        return;
-    };
-    let Value::Object(object) = value else {
         return;
     };
     if options.write_keyword {
@@ -250,18 +399,30 @@ fn key_for(tag: &Tag, options: &JsonOptions) -> String {
     tag_key(tag)
 }
 
-fn sequence_to_value(sequence: &DicomSequence, options: &JsonOptions) -> Result<Value> {
-    let mut values = Vec::with_capacity(sequence.items().len());
-    for item in sequence.items() {
-        values.push(dataset_to_value(item, options)?);
-    }
+fn sequence_fields(sequence: &DicomSequence) -> Map<String, Value> {
     let mut object = Map::new();
     object.insert("vr".to_string(), Value::String("SQ".to_string()));
     // an empty sequence carries no Value, like fo-dicom (§12.1, PS3.18 Annex F)
-    if !values.is_empty() {
-        object.insert("Value".to_string(), Value::Array(values));
+    if !sequence.items().is_empty() {
+        object.insert("Value".to_string(), Value::Null);
     }
-    Ok(Value::Object(object))
+    object
+}
+
+fn sequence_to_value(
+    sequence: &DicomSequence,
+    options: &JsonOptions,
+) -> Result<Map<String, Value>> {
+    let mut fields = sequence_fields(sequence);
+    if let Some(value) = fields.get_mut("Value") {
+        let items = sequence
+            .items()
+            .iter()
+            .map(|item| dataset_to_value(item, options))
+            .collect::<Result<Vec<_>>>()?;
+        *value = Value::Array(items);
+    }
+    Ok(fields)
 }
 
 /// True for VRs carried as a base64 `InlineBinary` (§12.1).
@@ -301,7 +462,19 @@ fn allows_bulk_data_uri(vr: Vr) -> bool {
     )
 }
 
-fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Value> {
+fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Map<String, Value>> {
+    let (mut fields, inline) = element_fields(element, options)?;
+    if let Some(buffer) = inline {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(buffer.data()?.as_ref());
+        fields.insert("InlineBinary".to_string(), Value::String(encoded));
+    }
+    Ok(fields)
+}
+
+fn element_fields<'a>(
+    element: &'a DicomElement,
+    options: &JsonOptions,
+) -> Result<(Map<String, Value>, Option<&'a SharedBuffer>)> {
     let vr = element.vr();
     let mut object = Map::new();
     object.insert("vr".to_string(), Value::String(vr.code().to_string()));
@@ -317,7 +490,7 @@ fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Val
                 ));
             }
             object.insert("BulkDataURI".to_string(), Value::String(uri.to_string()));
-            return Ok(Value::Object(object));
+            return Ok((object, None));
         }
     }
 
@@ -335,7 +508,7 @@ fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Val
                     .filter(|uri| !uri.trim().is_empty());
                 if let Some(uri) = uri {
                     object.insert("BulkDataURI".to_string(), Value::String(uri));
-                    return Ok(Value::Object(object));
+                    return Ok((object, None));
                 }
             }
         }
@@ -345,18 +518,17 @@ fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Val
         if let Some(buffer) = element.value().as_buffer() {
             // an empty binary value carries no carrier at all (§12.1)
             if buffer.size() > 0 {
-                let encoded =
-                    base64::engine::general_purpose::STANDARD.encode(buffer.data()?.as_ref());
-                object.insert("InlineBinary".to_string(), Value::String(encoded));
+                object.insert("InlineBinary".to_string(), Value::Null);
+                return Ok((object, Some(buffer)));
             }
         }
-        return Ok(Value::Object(object));
+        return Ok((object, None));
     }
 
     if vr == Vr::Sq {
         // an SQ stored as an element (a length-0 sequence) serializes as a bare
         // {"vr":"SQ"}, with no Value array (§12.1)
-        return Ok(Value::Object(object));
+        return Ok((object, None));
     }
 
     let values = element_values(element, vr, options)?;
@@ -364,7 +536,7 @@ fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Val
     if !values.is_empty() {
         object.insert("Value".to_string(), Value::Array(values));
     }
-    Ok(Value::Object(object))
+    Ok((object, None))
 }
 
 /// Builds the `Value` array for a non-binary element (§12.1).
@@ -1705,6 +1877,94 @@ mod tests {
         fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
             Ok(std::borrow::Cow::Borrowed(&self.0))
         }
+    }
+
+    #[test]
+    fn inline_binary_text_reads_ranges_and_preserves_json_layout() {
+        #[derive(Debug)]
+        struct RangeOnly(Vec<u8>);
+        impl radicom::model::buffer::ByteBuffer for RangeOnly {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+
+            fn is_memory(&self) -> bool {
+                false
+            }
+
+            fn data(&self) -> std::io::Result<Cow<'_, [u8]>> {
+                Err(std::io::Error::other("the whole backing value was read"))
+            }
+
+            fn get_byte_range(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+                assert!(out.len() <= 16 * 1024);
+                let start = offset as usize;
+                out.copy_from_slice(&self.0[start..start + out.len()]);
+                Ok(())
+            }
+        }
+
+        let bytes: Vec<_> = (0..40_003).map(|i| (i % 251) as u8).collect();
+        let mut expected_item = Dataset::new();
+        expected_item.insert_value_with_vr(Tag::PIXEL_DATA, Vr::Ob, bytes.clone());
+        let mut actual_item = Dataset::new();
+        actual_item.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            Arc::new(RangeOnly(bytes)),
+        )));
+        let mut expected = Dataset::new();
+        expected
+            .insert_sequence(Tag::REFERENCED_IMAGE_SEQUENCE)
+            .push(expected_item);
+        let mut actual = Dataset::new();
+        actual
+            .insert_sequence(Tag::REFERENCED_IMAGE_SEQUENCE)
+            .push(actual_item);
+        for format_indented in [false, true] {
+            let options = JsonOptions {
+                format_indented,
+                tags_as_keywords: true,
+                write_name: true,
+                write_keyword: true,
+                ..Default::default()
+            };
+            let tree = dataset_to_value(&expected, &options).unwrap();
+            let expected = if format_indented {
+                serde_json::to_string_pretty(&tree).unwrap()
+            } else {
+                serde_json::to_string(&tree).unwrap()
+            };
+            assert_eq!(dataset_to_json(&actual, &options).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn keyword_keys_keep_bulk_data_callback_order() {
+        use radicom::model::buffer::TempFileSpill;
+        use std::sync::Mutex;
+
+        let mut dataset = Dataset::new();
+        let tags = [Tag::WAVEFORM_DATA, Tag::PIXEL_DATA];
+        for tag in &tags {
+            let value = Arc::new(TempFileSpill::from_bytes([1, 2]).unwrap());
+            dataset.insert_or_update(DicomElement::new_bytes(tag.clone(), Vr::Ob, value));
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let options = JsonOptions {
+            tags_as_keywords: true,
+            bulk_data_uri: Some(Arc::new({
+                let seen = seen.clone();
+                move |tag, _| {
+                    seen.lock().unwrap().push(tag.clone());
+                    Some("urn:radicom:test".to_owned())
+                }
+            })),
+            ..Default::default()
+        };
+        let json = dataset_to_json(&dataset, &options).unwrap();
+        assert_eq!(*seen.lock().unwrap(), tags);
+        assert!(json.find("PixelData").unwrap() < json.find("WaveformData").unwrap());
     }
 
     #[test]

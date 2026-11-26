@@ -508,7 +508,7 @@ where
         };
         match pdu {
             Pdu::PData(pdata) => {
-                let units = serving.push_pdata_offloaded(&pdata).await?;
+                let units = serving.push_pdata_offloaded(pdata).await?;
                 serving.pending_units.extend(units);
                 while let Some(unit) = serving.pending_units.pop_front() {
                     match unit.stream {
@@ -905,7 +905,7 @@ where
                 let Some(pdu) = pdu? else { return Ok(()) };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        let units = serving.push_pdata_offloaded(&pdata).await?;
+                        let units = serving.push_pdata_offloaded(pdata).await?;
                         serving.pending_units.extend(units);
                     }
                     Pdu::Abort(abort) => {
@@ -1186,7 +1186,7 @@ where
                 let Some(pdu) = pdu? else { return Ok(()) };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        let units = serving.push_pdata_offloaded(&pdata).await?;
+                        let units = serving.push_pdata_offloaded(pdata).await?;
                         serving.pending_units.extend(units);
                     }
                     Pdu::Abort(abort) => {
@@ -1319,7 +1319,7 @@ where
                 let Some(pdu) = pdu? else { return Ok(()) };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        let units = serving.push_pdata_offloaded(&pdata).await?;
+                        let units = serving.push_pdata_offloaded(pdata).await?;
                         serving.pending_units.extend(units);
                     }
                     Pdu::Abort(abort) => {
@@ -1547,15 +1547,15 @@ where
     /// worker (§6, §11.1). Messages that stay in memory are assembled inline.
     pub(crate) async fn push_pdata_offloaded(
         &mut self,
-        pdata: &crate::pdu::PData,
+        mut pdata: crate::pdu::PData,
     ) -> Result<Vec<crate::assembler::MessageUnit>> {
-        let units = if !self.assembler.would_spill_pdata(pdata) {
-            self.assembler.push_pdata(pdata)?
+        let units = if !self.assembler.would_spill_pdata(&pdata) {
+            self.assembler.push_pdata(&pdata)?
         } else {
+            self.pdu_reader.coalesce_dataset(self.stream, &mut pdata);
             let mut assembler = std::mem::take(&mut self.assembler);
-            let owned = pdata.clone();
             match tokio::task::spawn_blocking(move || {
-                let result = assembler.push_pdata(&owned);
+                let result = assembler.push_pdata(&pdata);
                 (assembler, result)
             })
             .await
@@ -1759,7 +1759,7 @@ where
             };
             match pdu {
                 Pdu::PData(pdata) => {
-                    let units = self.push_pdata_offloaded(&pdata).await?;
+                    let units = self.push_pdata_offloaded(pdata).await?;
                     self.pending_units.extend(units);
                 }
                 Pdu::Abort(abort) => {
@@ -1850,7 +1850,7 @@ where
             };
             match pdu {
                 Pdu::PData(pdata) => {
-                    let units = self.push_pdata_offloaded(&pdata).await?;
+                    let units = self.push_pdata_offloaded(pdata).await?;
                     self.pending_units.extend(units);
                 }
                 Pdu::Abort(abort) => {

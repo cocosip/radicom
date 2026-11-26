@@ -31,8 +31,31 @@ pub struct Dataset {
 
 impl Clone for Dataset {
     fn clone(&self) -> Self {
-        Dataset {
-            items: self.items.clone(),
+        self.clone_with_items(self.items.clone())
+    }
+}
+
+impl Default for Dataset {
+    fn default() -> Self {
+        Dataset::new()
+    }
+}
+
+impl Dataset {
+    /// Clones dataset metadata and all items except the given top-level tags.
+    pub(crate) fn clone_excluding(&self, tags: &[Tag]) -> Self {
+        let items = self
+            .items
+            .iter()
+            .filter(|(tag, _)| !tags.contains(tag))
+            .map(|(tag, item)| (tag.clone(), item.clone()))
+            .collect();
+        self.clone_with_items(items)
+    }
+
+    fn clone_with_items(&self, items: BTreeMap<Tag, DicomItem>) -> Self {
+        Self {
+            items,
             transfer_syntax: self.transfer_syntax.clone(),
             validate: self.validate,
             fallback_encodings: self.fallback_encodings.clone(),
@@ -44,15 +67,7 @@ impl Clone for Dataset {
             ),
         }
     }
-}
 
-impl Default for Dataset {
-    fn default() -> Self {
-        Dataset::new()
-    }
-}
-
-impl Dataset {
     /// Empty dataset with Explicit VR Little Endian.
     pub fn new() -> Self {
         Dataset {
@@ -134,10 +149,10 @@ impl Dataset {
     /// Items whose tag is in `group`, excluding the group-length element
     /// `(gggg,0000)` (DS-10). In ascending tag order.
     pub fn enumerate_group(&self, group: u16) -> impl Iterator<Item = &DicomItem> {
-        self.items.values().filter(move |item| {
-            let tag = item.tag();
-            tag.group() == group && tag.element() != 0x0000
-        })
+        self.items
+            .range(Tag::new(group, 1)..)
+            .take_while(move |(tag, _)| tag.group() == group)
+            .map(|(_, item)| item)
     }
 
     /// Items whose tag matches `masked` (e.g. `(60xx,3000)`) (DS-10).

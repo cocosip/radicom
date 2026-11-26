@@ -368,35 +368,48 @@ impl PdvAssembler {
     }
 
     /// Whether feeding `pdata` would move a dataset stream onto the blocking
-    /// pool because it streams to disk: an armed/in-progress context, or a data
-    /// stream the in-memory ceiling would push into a spill (N3).
+    /// pool because it has spilled or could cross its in-memory ceiling (N3).
     ///
     /// The server calls this before `push_pdata` so a spooling write never runs
     /// on a runtime worker (§6, §11.1). It accounts for all data PDVs of one
     /// context in the same P-DATA-TF, since their sum can cross the ceiling even
     /// when each PDV alone would not.
     pub fn would_spill_pdata(&self, pdata: &crate::pdu::PData) -> bool {
-        if self.spool.is_none() {
+        let Some(config) = &self.spool else {
             return false;
+        };
+        if let [pdv] = pdata.pdvs.as_slice() {
+            return !pdv.is_command
+                && self.context_would_spill(pdv.context_id, pdv.data.len(), config);
         }
-        let mut per_context: std::collections::HashMap<u8, usize> =
-            std::collections::HashMap::new();
+        let mut per_context = [0usize; 256];
         for pdv in &pdata.pdvs {
             if pdv.is_command {
                 continue;
             }
-            if self.is_spilling(pdv.context_id) {
+            let additional = &mut per_context[pdv.context_id as usize];
+            *additional = additional.saturating_add(pdv.data.len());
+            if self.context_would_spill(pdv.context_id, *additional, config) {
                 return true;
             }
-            *per_context.entry(pdv.context_id).or_default() += pdv.data.len();
         }
-        per_context.into_iter().any(|(context_id, add)| {
-            let buffered = self
-                .buffers
-                .get(&(context_id, Stream::Data))
-                .map_or(0, bytes::BytesMut::len);
-            buffered.saturating_add(add) > self.max_message_length
-        })
+        false
+    }
+
+    fn context_would_spill(&self, context_id: u8, additional: usize, config: &SpoolConfig) -> bool {
+        if self.spilling.contains_key(&context_id) {
+            return true;
+        }
+        let limit = if self.armed.contains(&context_id) {
+            config.memory_threshold.min(self.max_message_length)
+        } else {
+            self.max_message_length
+        };
+        let buffered = self
+            .buffers
+            .get(&(context_id, Stream::Data))
+            .map_or(0, bytes::BytesMut::len);
+        buffered.saturating_add(additional) > limit
     }
 
     /// The largest value of `buffered` seen so far (test/diagnostic use).
@@ -1561,6 +1574,26 @@ mod tests {
         drop(unit);
         drop(assembler);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn armed_pdata_only_needs_offloading_at_the_memory_threshold() {
+        let mut assembler = PdvAssembler::with_spool(SpoolConfig {
+            memory_threshold: 8,
+            max_message_length: 1024,
+            dir: None,
+        });
+        assembler.arm_spill(1);
+        let small = PData {
+            pdvs: vec![dataset_pdv(1, false, 4)],
+        };
+        assert!(!assembler.would_spill_pdata(&small));
+        assert!(assembler.push_pdata(&small).unwrap().is_empty());
+        assert!(!assembler.would_spill_pdata(&small));
+        let crossing = PData {
+            pdvs: vec![dataset_pdv(1, false, 2), dataset_pdv(1, true, 4)],
+        };
+        assert!(assembler.would_spill_pdata(&crossing));
     }
 
     #[test]

@@ -68,64 +68,62 @@ impl SpatialTransform {
     /// black); a non-1 `scale` is applied through [`RawImage::scaled`] so the
     /// public `scale` field is never a silent no-op (PR-06).
     pub fn apply_to(&self, image: &RawImage) -> RawImage {
-        let (width, height) = (image.width(), image.height());
-        let mut pixels = pad_rgb(image);
+        let (source_width, source_height) = (image.width(), image.height());
 
         // rotation first (fo-dicom order). Only right angles are meaningful:
         // fo-dicom's GetRotateFlipType matches 90/180/270 and treats anything
         // else as no rotation, so a 45° request is ignored (with a warning)
         // rather than silently rendered as 90°.
-        let angle = ((self.rotation % 360) + 360) % 360;
+        let angle = self.rotation.rem_euclid(360);
         if !matches!(angle, 0 | 90 | 180 | 270) {
             tracing::warn!(
                 rotation = angle,
                 "only 90/180/270 degree rotations are applied"
             );
         }
-        let (width, height) = match angle {
-            90 => {
-                let rotated = rotate_90(&pixels, width, height);
-                pixels = rotated;
-                (height, width)
-            }
-            180 => {
-                pixels = rotate_180(&pixels, width, height);
-                (width, height)
-            }
-            270 => {
-                let rotated = rotate_270(&pixels, width, height);
-                pixels = rotated;
-                (height, width)
-            }
-            _ => (width, height),
+        let (width, height) = if matches!(angle, 90 | 270) {
+            (source_height, source_width)
+        } else {
+            (source_width, source_height)
         };
 
-        // then flips
-        if self.flip_x {
-            pixels = flip_horizontal(&pixels, width, height);
-        }
-        if self.flip_y {
-            pixels = flip_vertical(&pixels, width, height);
-        }
-
-        // then pan: integer pixel translation, exposed area filled black
-        let dx = self.pan.x.round() as i32;
-        let dy = self.pan.y.round() as i32;
-        if dx != 0 || dy != 0 {
-            let (w, h) = (width as i32, height as i32);
-            let mut moved = vec![0u32; pixels.len()];
-            for y in 0..h {
-                for x in 0..w {
-                    let (sx, sy) = (x - dx, y - dy);
-                    if sx >= 0 && sx < w && sy >= 0 && sy < h {
-                        moved[(y * w + x) as usize] = pixels[(sy * w + sx) as usize];
-                    }
+        // Follow each output pixel back through pan, flips and rotation.
+        // Use a wide coordinate for the subtraction even with extreme pan.
+        let (w, h) = (i64::from(width), i64::from(height));
+        let dx = i64::from(self.pan.x.round() as i32);
+        let dy = i64::from(self.pan.y.round() as i32);
+        let source = image.as_bytes().as_chunks::<4>().0;
+        let mut bytes = Vec::with_capacity(image.as_bytes().len());
+        for y in 0..h {
+            let shifted_y = y - dy;
+            for x in 0..w {
+                let shifted_x = x - dx;
+                if !(0..w).contains(&shifted_x) || !(0..h).contains(&shifted_y) {
+                    bytes.extend_from_slice(&[0, 0, 0, 0xFF]);
+                    continue;
                 }
+                let x = if self.flip_x {
+                    w - 1 - shifted_x
+                } else {
+                    shifted_x
+                };
+                let y = if self.flip_y {
+                    h - 1 - shifted_y
+                } else {
+                    shifted_y
+                };
+                let (source_x, source_y) = match angle {
+                    90 => (y, w - 1 - x),
+                    180 => (w - 1 - x, h - 1 - y),
+                    270 => (h - 1 - y, x),
+                    _ => (x, y),
+                };
+                let pixel = source[source_y as usize * source_width as usize + source_x as usize];
+                bytes.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 0xFF]);
             }
-            pixels = moved;
         }
 
-        let out = to_raw_image(&pixels, width, height);
+        let out = RawImage::new(width, height, bytes);
         if self.scale.is_finite() && self.scale > 0.0 && self.scale != 1.0 {
             out.scaled(self.scale)
         } else {
@@ -134,104 +132,20 @@ impl SpatialTransform {
     }
 }
 
-/// Views a BGRA `RawImage` as packed RGB `u32` (0x00RRGGBB) for rotation algebra.
-fn pad_rgb(image: &RawImage) -> Vec<u32> {
-    let bytes = image.as_bytes();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|p| (p[2] as u32) << 16 | (p[1] as u32) << 8 | p[0] as u32)
-        .collect()
-}
-
-fn to_raw_image(rgb: &[u32], width: u32, height: u32) -> RawImage {
-    let mut bytes = Vec::with_capacity(rgb.len() * 4);
-    for &p in rgb {
-        let r = ((p >> 16) & 0xFF) as u8;
-        let g = ((p >> 8) & 0xFF) as u8;
-        let b = (p & 0xFF) as u8;
-        bytes.extend_from_slice(&[b, g, r, 0xFF]);
-    }
-    RawImage::new(width, height, bytes)
-}
-
-/// 90° clockwise (fo-dicom: new[i] = old[y*width + x] scanning x outward,
-/// y inward; width/height swap).
-fn rotate_90(src: &[u32], width: u32, height: u32) -> Vec<u32> {
-    let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u32; w * h];
-    let mut i = 0;
-    for x in 0..w {
-        for y in (0..h).rev() {
-            out[i] = src[y * w + x];
-            i += 1;
-        }
-    }
-    out
-}
-
-/// 180° (fo-dicom: reverse scan both axes).
-fn rotate_180(src: &[u32], width: u32, height: u32) -> Vec<u32> {
-    let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u32; w * h];
-    let mut i = 0;
-    for y in (0..h).rev() {
-        for x in (0..w).rev() {
-            out[i] = src[y * w + x];
-            i += 1;
-        }
-    }
-    out
-}
-
-/// 270° clockwise (fo-dicom: x inward, y outward; width/height swap).
-fn rotate_270(src: &[u32], width: u32, height: u32) -> Vec<u32> {
-    let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u32; w * h];
-    let mut i = 0;
-    for x in (0..w).rev() {
-        for y in 0..h {
-            out[i] = src[y * w + x];
-            i += 1;
-        }
-    }
-    out
-}
-
-fn flip_horizontal(src: &[u32], width: u32, height: u32) -> Vec<u32> {
-    let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u32; w * h];
-    let mut i = 0;
-    for y in 0..h {
-        for x in (0..w).rev() {
-            out[i] = src[y * w + x];
-            i += 1;
-        }
-    }
-    out
-}
-
-fn flip_vertical(src: &[u32], width: u32, height: u32) -> Vec<u32> {
-    let (w, h) = (width as usize, height as usize);
-    let mut out = vec![0u32; w * h];
-    let mut i = 0;
-    for y in (0..h).rev() {
-        for x in 0..w {
-            out[i] = src[y * w + x];
-            i += 1;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Build a RawImage from an RGB grid (row-major), given as packed colours.
     fn image(width: u32, height: u32, rgb: &[u32]) -> RawImage {
-        to_raw_image(rgb, width, height)
+        let bytes = rgb
+            .iter()
+            .flat_map(|&pixel| {
+                let [b, g, r, _] = pixel.to_le_bytes();
+                [b, g, r, 0xFF]
+            })
+            .collect();
+        RawImage::new(width, height, bytes)
     }
 
     fn red() -> u32 {
@@ -363,6 +277,47 @@ mod tests {
             (4, 2),
             "scale 2 doubles both dimensions"
         );
+    }
+
+    #[test]
+    fn combined_transform_rotates_before_flipping_and_panning() {
+        let input = RawImage::new(
+            3,
+            2,
+            vec![
+                1, 2, 3, 7, 4, 5, 6, 8, 7, 8, 9, 9, 10, 11, 12, 10, 13, 14, 15, 11, 16, 17, 18, 12,
+            ],
+        );
+        let transform = SpatialTransform {
+            rotation: 90,
+            flip_x: true,
+            flip_y: true,
+            pan: Point2 { x: -1.0, y: 1.0 },
+            ..SpatialTransform::new()
+        };
+        let out = transform.apply_to(&input);
+        assert_eq!((out.width(), out.height()), (2, 3));
+        assert_eq!(
+            out.as_bytes(),
+            &[
+                0, 0, 0, 255, 0, 0, 0, 255, 16, 17, 18, 255, 0, 0, 0, 255, 13, 14, 15, 255, 0, 0,
+                0, 255,
+            ]
+        );
+    }
+
+    #[test]
+    fn extreme_pan_fills_the_image_with_opaque_black() {
+        let input = image(2, 1, &[red(), green()]);
+        let transform = SpatialTransform {
+            pan: Point2 {
+                x: f64::NEG_INFINITY,
+                y: 0.0,
+            },
+            ..SpatialTransform::new()
+        };
+        let out = transform.apply_to(&input);
+        assert_eq!(out.as_bytes(), &[0, 0, 0, 255, 0, 0, 0, 255]);
     }
 
     #[test]

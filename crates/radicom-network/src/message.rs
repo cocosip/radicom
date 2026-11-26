@@ -179,6 +179,8 @@ pub struct PduFramer<F: FnMut(bytes::Bytes) -> std::io::Result<()>> {
     finished: bool,
 }
 
+const PDATA_HEADER_LEN: usize = 12;
+
 impl<F: FnMut(bytes::Bytes) -> std::io::Result<()>> PduFramer<F> {
     /// `max_pdv_value` comes from [`crate::assembler::PduSplitter::max_pdv_value`].
     ///
@@ -191,7 +193,7 @@ impl<F: FnMut(bytes::Bytes) -> std::io::Result<()>> PduFramer<F> {
         PduFramer {
             context_id,
             room,
-            pending: Vec::with_capacity(room),
+            pending: Self::new_frame(room),
             emit,
             max_buffered: 0,
             finished: false,
@@ -204,31 +206,37 @@ impl<F: FnMut(bytes::Bytes) -> std::io::Result<()>> PduFramer<F> {
         self.max_buffered
     }
 
-    fn emit_pdu(&mut self, data: bytes::Bytes, is_last: bool) -> std::io::Result<()> {
-        let pdu = crate::pdu::Pdu::PData(PData {
-            pdvs: vec![Pdv {
-                context_id: self.context_id,
-                is_command: false,
-                is_last,
-                data,
-            }],
-        });
-        let mut encoded = Vec::new();
-        crate::pdu::encode_into(&pdu, &mut encoded)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
-        (self.emit)(encoded.into())
+    fn new_frame(room: usize) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(PDATA_HEADER_LEN + room);
+        frame.resize(PDATA_HEADER_LEN, 0);
+        frame
+    }
+
+    fn emit_pdu(&mut self, mut frame: Vec<u8>, is_last: bool) -> std::io::Result<()> {
+        if frame.len() % 2 == 1 {
+            frame.push(0);
+        }
+        let value_len = frame.len() - PDATA_HEADER_LEN;
+        frame[0] = crate::pdu::PduType::PDataTf as u8;
+        frame[2..6].copy_from_slice(&((value_len + 6) as u32).to_be_bytes());
+        frame[6..10].copy_from_slice(&((value_len + 2) as u32).to_be_bytes());
+        frame[10] = self.context_id;
+        frame[11] = if is_last { 0x02 } else { 0 };
+        (self.emit)(frame.into())
     }
 
     fn push(&mut self, mut input: &[u8]) -> std::io::Result<()> {
+        if self.pending.is_empty() && !input.is_empty() {
+            self.pending = Self::new_frame(self.room);
+        }
         while !input.is_empty() {
-            if self.pending.len() == self.room {
-                let full = std::mem::take(&mut self.pending);
-                self.pending = Vec::with_capacity(self.room);
-                self.emit_pdu(full.into(), false)?;
+            if self.pending.len() == PDATA_HEADER_LEN + self.room {
+                let full = std::mem::replace(&mut self.pending, Self::new_frame(self.room));
+                self.emit_pdu(full, false)?;
             }
-            let take = (self.room - self.pending.len()).min(input.len());
+            let take = (PDATA_HEADER_LEN + self.room - self.pending.len()).min(input.len());
             self.pending.extend_from_slice(&input[..take]);
-            self.max_buffered = self.max_buffered.max(self.pending.len());
+            self.max_buffered = self.max_buffered.max(self.pending.len() - PDATA_HEADER_LEN);
             input = &input[take..];
         }
         Ok(())
@@ -241,7 +249,7 @@ impl<F: FnMut(bytes::Bytes) -> std::io::Result<()>> PduFramer<F> {
         }
         self.finished = true;
         let tail = std::mem::take(&mut self.pending);
-        self.emit_pdu(tail.into(), true)
+        self.emit_pdu(tail, true)
     }
 }
 
@@ -509,6 +517,33 @@ mod tests {
         }
         assert_eq!(joined, payload, "the framed bytes reassemble");
         assert!(frames.len() > 5, "the payload really was split");
+    }
+
+    #[test]
+    fn streamed_frames_reuse_the_payload_allocation_and_match_the_wire_encoder() {
+        use std::io::Write as _;
+
+        for payload in [b"abcd".as_slice(), b"abc".as_slice()] {
+            let mut frames = Vec::new();
+            let mut framer = PduFramer::new(3, 4, |frame| {
+                frames.push(frame);
+                Ok(())
+            });
+            framer.write_all(payload).unwrap();
+            let pending = framer.pending.as_ptr();
+            framer.finish().unwrap();
+            assert_eq!(frames[0].as_ptr(), pending);
+            let expected = crate::pdu::encode(&crate::pdu::Pdu::PData(PData {
+                pdvs: vec![Pdv {
+                    context_id: 3,
+                    is_command: false,
+                    is_last: true,
+                    data: bytes::Bytes::copy_from_slice(payload),
+                }],
+            }))
+            .unwrap();
+            assert_eq!(frames[0].as_ref(), expected);
+        }
     }
 
     #[test]

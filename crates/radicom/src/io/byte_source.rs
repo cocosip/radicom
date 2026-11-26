@@ -123,6 +123,23 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         Ok(b[0])
     }
 
+    /// Reads up to `buf.len()` bytes, keeping the tracked position in sync.
+    pub(crate) fn read_some(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.inner.read(buf) {
+                Ok(n) => {
+                    self.pos += n as u64;
+                    return Ok(n);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.pos = self.inner.stream_position().unwrap_or(self.pos);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     pub fn read_u16(&mut self) -> io::Result<u16> {
         let mut b = [0u8; 2];
         self.read_exact(&mut b)?;
@@ -269,27 +286,37 @@ impl<W: Write> ByteTargetWriter<W> {
         chunk_size: usize,
     ) -> io::Result<u64> {
         // A single in-memory slice goes straight out: no chunk copy needed.
-        if let Some(bytes) = buffer.as_slice() {
-            self.inner.write_all(bytes)?;
-            return Ok(bytes.len() as u64);
+        if buffer.is_memory() {
+            let len = usize::try_from(buffer.size()).unwrap_or(usize::MAX);
+            if let Some(bytes) = buffer.borrowed_range(0, len) {
+                self.inner.write_all(bytes)?;
+                return Ok(bytes.len() as u64);
+            }
         }
-        let chunk_size = chunk_size.max(1);
+        self.write_buffer_chunks(buffer, chunk_size, 1)
+    }
+
+    pub(crate) fn write_buffer_chunks(
+        &mut self,
+        buffer: &dyn crate::model::buffer::ByteBuffer,
+        chunk_size: usize,
+        swap_unit: usize,
+    ) -> io::Result<u64> {
+        let size = buffer.size();
+        let chunk_size = size.min(chunk_size.max(1) as u64) as usize;
         if self.scratch.len() < chunk_size {
             self.scratch.resize(chunk_size, 0);
         }
-        let mut written = 0u64;
         let mut offset = 0u64;
-        loop {
-            let take = (buffer.size() - offset).min(chunk_size as u64) as usize;
-            if take == 0 {
-                break;
-            }
-            buffer.get_byte_range(offset, &mut self.scratch[..take])?;
-            self.inner.write_all(&self.scratch[..take])?;
+        while offset < size {
+            let take = (size - offset).min(chunk_size as u64) as usize;
+            let bytes = &mut self.scratch[..take];
+            buffer.get_byte_range(offset, bytes)?;
+            Endian::swap_buffer(bytes, swap_unit);
+            self.inner.write_all(bytes)?;
             offset += take as u64;
-            written += take as u64;
         }
-        Ok(written)
+        Ok(offset)
     }
 }
 

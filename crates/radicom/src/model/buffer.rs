@@ -31,6 +31,14 @@ pub trait ByteBuffer: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Borrows a contiguous range without assembling a split value or reading
+    /// it from disk. Used by callers that can fall back to bounded range reads.
+    #[doc(hidden)]
+    fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let bytes = self.as_slice()?;
+        Some(&bytes[checked_range(offset, len, bytes.len() as u64).ok()?])
+    }
+
     /// The bulk-data URI this buffer stands for, when it is a [`BulkDataUri`]
     /// (JSON `BulkDataURI` carrier, docs/architecture.md §12.1). Defaults to `None`.
     fn bulk_uri(&self) -> Option<&str> {
@@ -216,12 +224,23 @@ pub struct RangeBuffer {
     inner: SharedBuffer,
     offset: u64,
     len: u64,
+    cache: once_cell::sync::OnceCell<Bytes>,
 }
 
 impl RangeBuffer {
     pub fn new(inner: SharedBuffer, offset: u64, len: u64) -> Self {
-        debug_assert!(offset + len <= inner.size(), "range out of bounds");
-        RangeBuffer { inner, offset, len }
+        debug_assert!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end <= inner.size()),
+            "range out of bounds"
+        );
+        RangeBuffer {
+            inner,
+            offset,
+            len,
+            cache: once_cell::sync::OnceCell::new(),
+        }
     }
 
     pub fn offset(&self) -> u64 {
@@ -249,12 +268,28 @@ impl ByteBuffer for RangeBuffer {
         self.inner.is_memory()
     }
     fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
-        let data = self.inner.data()?;
-        let range = checked_range(self.offset, self.len as usize, data.len() as u64)?;
-        Ok(match data {
-            std::borrow::Cow::Borrowed(b) => std::borrow::Cow::Borrowed(&b[range]),
-            std::borrow::Cow::Owned(b) => std::borrow::Cow::Owned(b[range].to_vec()),
-        })
+        let len = usize::try_from(self.len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "range is larger than the address space",
+            )
+        })?;
+        if self
+            .offset
+            .checked_add(self.len)
+            .is_none_or(|end| end > self.inner.size())
+        {
+            return Err(out_of_range(self.offset, len, self.inner.size()));
+        }
+        if let Some(bytes) = self.borrowed_range(0, len) {
+            return Ok(std::borrow::Cow::Borrowed(bytes));
+        }
+        let bytes = self.cache.get_or_try_init(|| {
+            let mut bytes = vec![0; len];
+            self.get_byte_range(0, &mut bytes)?;
+            Ok::<_, io::Error>(Bytes::from(bytes))
+        })?;
+        Ok(std::borrow::Cow::Borrowed(bytes))
     }
     fn as_slice(&self) -> Option<&[u8]> {
         if !self.inner.is_memory() {
@@ -268,9 +303,26 @@ impl ByteBuffer for RangeBuffer {
             std::borrow::Cow::Owned(_) => None,
         }
     }
+    fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let range = checked_range(offset, len, self.len).ok()?;
+        if let Some(bytes) = self.cache.get() {
+            return Some(&bytes[range]);
+        }
+        self.inner
+            .borrowed_range(self.offset.checked_add(offset)?, len)
+    }
+
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        checked_range(offset, buf.len(), self.len)?;
-        self.inner.get_byte_range(self.offset + offset, buf)
+        let range = checked_range(offset, buf.len(), self.len)?;
+        if let Some(bytes) = self.cache.get() {
+            buf.copy_from_slice(&bytes[range]);
+            return Ok(());
+        }
+        let start = self
+            .offset
+            .checked_add(offset)
+            .ok_or_else(|| out_of_range(offset, buf.len(), self.len))?;
+        self.inner.get_byte_range(start, buf)
     }
 }
 
@@ -283,13 +335,23 @@ impl ByteBuffer for RangeBuffer {
 #[derive(Debug, Clone, Default)]
 pub struct CompositeBuffer {
     parts: Vec<SharedBuffer>,
+    ends: Vec<u64>,
     concat: once_cell::sync::OnceCell<Bytes>,
 }
 
 impl CompositeBuffer {
     pub fn new(parts: Vec<SharedBuffer>) -> Self {
+        let mut end = 0u64;
+        let ends = parts
+            .iter()
+            .map(|part| {
+                end = end.saturating_add(part.size());
+                end
+            })
+            .collect();
         CompositeBuffer {
             parts,
+            ends,
             concat: once_cell::sync::OnceCell::new(),
         }
     }
@@ -301,7 +363,7 @@ impl CompositeBuffer {
 
 impl ByteBuffer for CompositeBuffer {
     fn size(&self) -> u64 {
-        self.parts.iter().map(|p| p.size()).sum()
+        self.ends.last().copied().unwrap_or(0)
     }
     fn is_memory(&self) -> bool {
         self.parts.iter().all(|p| p.is_memory())
@@ -325,14 +387,41 @@ impl ByteBuffer for CompositeBuffer {
             std::borrow::Cow::Owned(_) => None,
         }
     }
+    fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let range = checked_range(offset, len, self.size()).ok()?;
+        if let Some(bytes) = self.concat.get() {
+            return Some(&bytes[range]);
+        }
+        if range.is_empty() {
+            return Some(&[]);
+        }
+        let index = self.ends.partition_point(|&end| end <= offset);
+        let end = *self.ends.get(index)?;
+        if range.end as u64 > end {
+            return None;
+        }
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |previous| self.ends[previous]);
+        self.parts[index].borrowed_range(offset - start, len)
+    }
+
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        checked_range(offset, buf.len(), self.size())?;
+        let range = checked_range(offset, buf.len(), self.size())?;
+        if let Some(bytes) = self.concat.get() {
+            buf.copy_from_slice(&bytes[range]);
+            return Ok(());
+        }
         if buf.is_empty() {
             return Ok(());
         }
-        let mut remaining = offset;
+        let index = self.ends.partition_point(|&end| end <= offset);
+        let start = index
+            .checked_sub(1)
+            .map_or(0, |previous| self.ends[previous]);
+        let mut remaining = offset - start;
         let mut filled = 0usize;
-        for p in &self.parts {
+        for p in &self.parts[index..] {
             let size = p.size();
             if remaining >= size {
                 remaining -= size;
@@ -418,6 +507,11 @@ impl ByteBuffer for EndianBuffer {
             self.swapped.get().expect("swapped bytes just set"),
         ))
     }
+    fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let bytes = self.swapped.get()?;
+        Some(&bytes[checked_range(offset, len, bytes.len() as u64).ok()?])
+    }
+
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         // Bounds are an InvalidInput on both paths (§6); only the underlying
         // read may report an EOF.
@@ -441,6 +535,11 @@ impl ByteBuffer for EndianBuffer {
             .checked_mul(unit)
             .unwrap_or(self.size())
             .min(self.size());
+        if start == offset && aligned_end == end {
+            self.inner.get_byte_range(start, buf)?;
+            crate::model::endian::Endian::swap_buffer(buf, self.unit);
+            return Ok(());
+        }
         let span = match usize::try_from(aligned_end - start) {
             Ok(s) => s,
             Err(_) => {
@@ -716,6 +815,10 @@ impl ByteBuffer for FileWindow {
             .get_or_try_init(|| self.read_all().map(Bytes::from))?;
         Ok(std::borrow::Cow::Borrowed(bytes))
     }
+    fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        let bytes = self.cache.get()?;
+        bytes.get(checked_range(offset, len, self.len).ok()?)
+    }
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         checked_range(offset, buf.len(), self.len)?;
         self.read_into(offset, buf)
@@ -820,6 +923,9 @@ impl ByteBuffer for TempFileSpill {
     fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
         self.window.data()
     }
+    fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        self.window.borrowed_range(offset, len)
+    }
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         self.window.get_byte_range(offset, buf)
     }
@@ -904,6 +1010,9 @@ impl ByteBuffer for StreamWindow {
     }
     fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
         self.ensure()?.data()
+    }
+    fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+        self.spill.get()?.as_ref().ok()?.borrowed_range(offset, len)
     }
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         checked_range(offset, buf.len(), self.len)?;
@@ -1110,10 +1219,15 @@ mod tests {
         let payload: Vec<u8> = (0..100u8).collect();
         std::fs::write(&path, &payload).unwrap();
         {
-            let w = FileWindow::open(&path, 10, 20).unwrap();
+            let w = Arc::new(FileWindow::open(&path, 10, 20).unwrap());
             assert_eq!(w.size(), 20);
             assert!(!w.is_memory(), "a file window is not in memory");
+            let range = RangeBuffer::new(w.clone(), 3, 5);
+            assert_eq!(range.borrowed_range(0, 5), None);
             assert_eq!(&*w.data().unwrap(), &payload[10..30]);
+            assert!(
+                matches!(range.data().unwrap(), std::borrow::Cow::Borrowed(b) if b == &payload[13..18])
+            );
             assert_eq!(
                 &*w.data().unwrap(),
                 &payload[10..30],
@@ -1359,6 +1473,30 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         drop(window);
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn frame_window_does_not_materialize_its_file_backing() {
+        let spill = Arc::new(TempFileSpill::from_bytes([0, 1, 2, 3, 4, 5]).unwrap());
+        let frame = RangeBuffer::new(spill.clone(), 2, 2);
+        assert_eq!(frame.data().unwrap().as_ref(), &[2, 3]);
+        assert!(spill.window.cache.get().is_none());
+    }
+
+    #[test]
+    fn writing_a_composite_does_not_build_its_contiguous_copy() {
+        use crate::io::byte_source::ByteTargetWriter;
+        use crate::model::endian::Endian;
+
+        let composite = CompositeBuffer::new(vec![
+            EmptyBuffer::shared(),
+            shared(MemoryBuffer::from(vec![1, 2])),
+            shared(MemoryBuffer::from(vec![3, 4, 5])),
+        ]);
+        let mut writer = ByteTargetWriter::new(Vec::new(), Endian::Little);
+        assert_eq!(writer.write_buffer_with_chunk(&composite, 3).unwrap(), 5);
+        assert_eq!(writer.into_inner(), [1, 2, 3, 4, 5]);
+        assert!(composite.concat.get().is_none());
     }
 
     #[test]

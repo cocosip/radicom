@@ -272,7 +272,7 @@ impl DicomFile {
             }
         };
 
-        let (mut dataset, outcome) = if syntax.is_deflate() {
+        let (dataset, outcome) = if syntax.is_deflate() {
             // Stream the inflate straight from the file: the compressed body is
             // never held in memory, so the peak is one full (inflated) copy plus
             // the codec window rather than compressed + inflated.
@@ -313,7 +313,6 @@ impl DicomFile {
             let outcome = reader.read(&mut source, &syntax, &mut builder, stop)?;
             (builder.into_dataset(), outcome)
         };
-        dataset.set_transfer_syntax(syntax.clone());
 
         // the ACR-NEMA recognition code lives in the *dataset* (0008,0010)
         let format = match dataset.try_get_str_ref(Tag::RECOGNITION_CODE) {
@@ -401,8 +400,7 @@ impl DicomFile {
             None => dataset_syntax(format, dataset_bytes, dataset_bytes.len() as u64)?,
         };
 
-        let (mut dataset, outcome) = parse_dataset_with(dataset_bytes, &syntax, options)?;
-        dataset.set_transfer_syntax(syntax);
+        let (dataset, outcome) = parse_dataset_with(dataset_bytes, &syntax, options)?;
         // the ACR-NEMA recognition code lives in the *dataset* (0008,0010)
         let format = match dataset.try_get_str_ref(Tag::RECOGNITION_CODE) {
             Some(code) => match code.trim() {
@@ -440,8 +438,9 @@ impl DicomFile {
     pub fn save_with(&self, path: impl AsRef<Path>, options: &WriteOptions) -> Result<(), Error> {
         let path = path.as_ref();
         let dir = save_directory(path);
-        let (temp_path, mut file) = crate::io::temp::create_unique_file(dir, "radicom-save", "tmp")
+        let (temp_path, file) = crate::io::temp::create_unique_file(dir, "radicom-save", "tmp")
             .map_err(|e| file_err(path, "create", e))?;
+        let mut file = std::io::BufWriter::with_capacity(64 * 1024, file);
         let result = self
             .write_stream(&mut file, options)
             .and_then(|()| file.flush().map_err(|e| file_err(path, "write", e)));
@@ -673,7 +672,7 @@ fn policy_of(read: FileReadOption) -> LargeValuePolicy {
 /// file path uses [`crate::io::reader::inflate_stream_limited`] instead.
 fn parse_dataset_with(
     bytes: &[u8],
-    syntax: &TransferSyntax,
+    syntax: &Arc<TransferSyntax>,
     options: &ReadOptions,
 ) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
     if syntax.is_deflate() {
@@ -692,7 +691,7 @@ fn parse_dataset_with(
 /// (`Cursor<&[u8]>` borrows the bytes).
 fn parse_slice(
     bytes: &[u8],
-    syntax: &TransferSyntax,
+    syntax: &Arc<TransferSyntax>,
     options: &ReadOptions,
     stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
 ) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
@@ -704,7 +703,7 @@ fn parse_slice(
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
-        Arc::new(syntax.clone()),
+        syntax.clone(),
         options.fallback_encodings(),
     );
     let outcome = reader.read(&mut source, syntax, &mut builder, stop)?;
@@ -2172,6 +2171,39 @@ mod tests {
             }
             other => panic!("expected element, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_unexpected_string_vr_on_specific_character_set_stays_lazy() {
+        use crate::model::element::DicomElement;
+
+        let value = vec![b'X'; 2048];
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, "1.2.840.10008.5.1.4.1.1.2");
+        ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5.6");
+        ds.insert_or_update(DicomElement::new_bytes(
+            Tag::SPECIFIC_CHARACTER_SET,
+            Vr::Ut,
+            Arc::new(crate::model::buffer::MemoryBuffer::from(value.clone())),
+        ));
+        let path = temp_file("unexpected-charset-vr");
+        DicomFile::from_dataset(ds).save(&path).unwrap();
+        {
+            let options = ReadOptions {
+                large_object_size: 1024,
+                ..ReadOptions::default()
+            };
+            let file = DicomFile::open_with_options(&path, &options).unwrap();
+            let element = file
+                .dataset
+                .get_element(Tag::SPECIFIC_CHARACTER_SET)
+                .unwrap();
+            let buffer = element.value().as_buffer().unwrap();
+            assert_eq!(element.vr(), Vr::Ut);
+            assert!(!buffer.is_memory());
+            assert_eq!(buffer.data().unwrap().as_ref(), value);
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -119,6 +119,10 @@ impl DatasetBuilder {
 }
 
 impl ParseObserver for DatasetBuilder {
+    fn materializes_text(&self) -> bool {
+        true
+    }
+
     fn on_element(
         &mut self,
         _ctx: &ParseContext,

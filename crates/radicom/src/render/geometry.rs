@@ -73,22 +73,23 @@ impl FrameGeometry {
             .map(|s| s.trim().to_string())
             .unwrap_or_default();
 
-        let functional = functional_group_values(dataset, frame);
+        let functional = FunctionalGroupValues::new(dataset, frame);
+        let functional_string = |tag| functional.element(tag)?.get::<String>(None).ok();
 
         // spacing: top-level ImagerPixelSpacing, PixelSpacing, Nominal... , then
         // the flattened functional-group values (row, column order in each pair).
         let (spacing_between_rows, spacing_between_columns) =
-            read_pair(dataset, Tag::IMAGER_PIXEL_SPACING)
-                .or_else(|| read_pair(dataset, Tag::PIXEL_SPACING))
-                .or_else(|| read_pair(dataset, Tag::NOMINAL_SCANNED_PIXEL_SPACING))
-                .or_else(|| read_pair(&functional, Tag::PIXEL_SPACING))
-                .or_else(|| read_pair(&functional, Tag::IMAGER_PIXEL_SPACING))
+            read_pair(dataset.try_get_str(Tag::IMAGER_PIXEL_SPACING))
+                .or_else(|| read_pair(dataset.try_get_str(Tag::PIXEL_SPACING)))
+                .or_else(|| read_pair(dataset.try_get_str(Tag::NOMINAL_SCANNED_PIXEL_SPACING)))
+                .or_else(|| read_pair(functional_string(Tag::PIXEL_SPACING)))
+                .or_else(|| read_pair(functional_string(Tag::IMAGER_PIXEL_SPACING)))
                 .unwrap_or((0.0, 0.0));
 
-        let position = read_vector(dataset, Tag::IMAGE_POSITION_PATIENT)
-            .or_else(|| read_vector(&functional, Tag::IMAGE_POSITION_PATIENT));
-        let orientation = read_orientation(dataset, Tag::IMAGE_ORIENTATION_PATIENT)
-            .or_else(|| read_orientation(&functional, Tag::IMAGE_ORIENTATION_PATIENT));
+        let position = read_values(dataset.try_get_str(Tag::IMAGE_POSITION_PATIENT))
+            .or_else(|| read_values(functional_string(Tag::IMAGE_POSITION_PATIENT)));
+        let orientation = read_values(dataset.try_get_str(Tag::IMAGE_ORIENTATION_PATIENT))
+            .or_else(|| read_values(functional_string(Tag::IMAGE_ORIENTATION_PATIENT)));
 
         Ok(Self::build(
             frame_of_reference_uid,
@@ -482,79 +483,70 @@ fn no_geometry() -> Error {
     })
 }
 
-/// Flattens the shared `(5200,9229)` and per-frame `(5200,9230)` functional
-/// groups for `frame` into a plain dataset, mirroring fo-dicom
-/// `FunctionalGroupValues`: each functional-group macro's first item is expanded
-/// one level (so Pixel Measures `(0028,9110)` contributes its PixelSpacing),
-/// Shared first then Per-Frame so per-frame values win.
-pub(crate) fn functional_group_values(dataset: &Dataset, frame: u32) -> Dataset {
-    fn absorb(out: &mut Dataset, group_item: &Dataset) {
-        for item in group_item.items() {
-            match item {
-                DicomItem::Sequence(seq) => {
-                    if let Some(first) = seq.items().first() {
-                        for inner in first.items() {
-                            out.insert_or_update(inner.clone());
-                        }
-                    }
-                }
-                other => {
-                    out.insert_or_update(other.clone());
-                }
+/// Borrows shared and per-frame values, expanding each macro one level.
+pub(crate) struct FunctionalGroupValues<'a> {
+    shared: Option<&'a Dataset>,
+    per_frame: Option<&'a Dataset>,
+}
+
+impl<'a> FunctionalGroupValues<'a> {
+    pub(crate) fn new(dataset: &'a Dataset, frame: u32) -> Self {
+        Self {
+            shared: dataset
+                .try_get_sequence(Tag::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+                .and_then(|sequence| sequence.items().first()),
+            per_frame: dataset
+                .try_get_sequence(Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+                .and_then(|sequence| sequence.items().get(frame as usize)),
+        }
+    }
+
+    pub(crate) fn item(&self, tag: Tag) -> Option<&'a DicomItem> {
+        for group in [self.per_frame, self.shared].into_iter().flatten() {
+            // The flattened view used the last match in tag order.
+            if let Some(item) = group
+                .items()
+                .filter_map(|item| match item {
+                    DicomItem::Sequence(sequence) => sequence.items().first()?.item(&tag),
+                    item if *item.tag() == tag => Some(item),
+                    _ => None,
+                })
+                .last()
+            {
+                return Some(item);
             }
         }
+        None
     }
-    let mut out = Dataset::new();
-    if let Some(shared) = dataset.try_get_sequence(Tag::SHARED_FUNCTIONAL_GROUPS_SEQUENCE) {
-        if let Some(item) = shared.items().first() {
-            absorb(&mut out, item);
+
+    pub(crate) fn element(&self, tag: Tag) -> Option<&'a crate::model::element::DicomElement> {
+        match self.item(tag)? {
+            DicomItem::Element(element) => Some(element),
+            _ => None,
         }
     }
-    if let Some(per_frame) = dataset.try_get_sequence(Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE) {
-        if let Some(item) = per_frame.items().get(frame as usize) {
-            absorb(&mut out, item);
-        }
-    }
-    out
 }
 
 /// Reads a two-value DS attribute (e.g. PixelSpacing) into `(first, second)`.
-fn read_pair(dataset: &Dataset, tag: Tag) -> Option<(f64, f64)> {
-    let text = dataset.try_get_str(tag)?;
+fn read_pair(text: Option<String>) -> Option<(f64, f64)> {
+    let text = text?;
     let mut parts = text.split('\\');
     let first = parts.next()?.trim().parse::<f64>().ok()?;
     let second = parts.next()?.trim().parse::<f64>().ok()?;
     Some((first, second))
 }
 
-/// Reads three DS values (ImagePositionPatient).
-fn read_vector(dataset: &Dataset, tag: Tag) -> Option<[f64; 3]> {
-    let text = dataset.try_get_str(tag)?;
-    let values: Vec<f64> = text
+/// Reads the position or orientation's DS components.
+fn read_values<const N: usize>(text: Option<String>) -> Option<[f64; N]> {
+    let text = text?;
+    let mut values = text
         .split('\\')
-        .filter_map(|p| p.trim().parse::<f64>().ok())
-        .collect();
-    if values.len() >= 3 {
-        Some([values[0], values[1], values[2]])
-    } else {
-        None
+        .filter_map(|p| p.trim().parse::<f64>().ok());
+    let mut result = [0.0; N];
+    for value in &mut result {
+        *value = values.next()?;
     }
-}
-
-/// Reads six DS values (ImageOrientationPatient).
-fn read_orientation(dataset: &Dataset, tag: Tag) -> Option<[f64; 6]> {
-    let text = dataset.try_get_str(tag)?;
-    let values: Vec<f64> = text
-        .split('\\')
-        .filter_map(|p| p.trim().parse::<f64>().ok())
-        .collect();
-    if values.len() >= 6 {
-        Some([
-            values[0], values[1], values[2], values[3], values[4], values[5],
-        ])
-    } else {
-        None
-    }
+    Some(result)
 }
 
 #[cfg(test)]

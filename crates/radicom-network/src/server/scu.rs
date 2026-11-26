@@ -173,15 +173,16 @@ impl Association {
     /// (§6, §11.1). Messages that stay in memory are assembled inline.
     async fn push_pdata_offloaded(
         &mut self,
-        pdata: &crate::pdu::PData,
+        mut pdata: crate::pdu::PData,
     ) -> Result<Vec<crate::assembler::MessageUnit>> {
-        if !self.assembler.would_spill_pdata(pdata) {
-            return self.assembler.push_pdata(pdata);
+        if !self.assembler.would_spill_pdata(&pdata) {
+            return self.assembler.push_pdata(&pdata);
         }
+        self.pdu_reader
+            .coalesce_dataset(&mut self.stream, &mut pdata);
         let mut assembler = std::mem::take(&mut self.assembler);
-        let owned = pdata.clone();
         match tokio::task::spawn_blocking(move || {
-            let result = assembler.push_pdata(&owned);
+            let result = assembler.push_pdata(&pdata);
             (assembler, result)
         })
         .await
@@ -525,7 +526,7 @@ impl Association {
                 };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        for unit in self.push_pdata_offloaded(&pdata).await? {
+                        for unit in self.push_pdata_offloaded(pdata).await? {
                             // H2: answer an incoming N-EVENT-REPORT-RQ instead of
                             // dropping it, before the response filtering below
                             if self.intercept_event_report(&unit).await? {
@@ -914,7 +915,7 @@ impl Association {
                 };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        for unit in self.push_pdata_offloaded(&pdata).await? {
+                        for unit in self.push_pdata_offloaded(pdata).await? {
                             if self.intercept_event_report(&unit).await? {
                                 continue;
                             }
@@ -1862,7 +1863,7 @@ impl Association {
                 };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        for unit in self.push_pdata_offloaded(&pdata).await? {
+                        for unit in self.push_pdata_offloaded(pdata).await? {
                             // H2: answer an incoming N-EVENT-REPORT-RQ instead of
                             // mistaking it for a C-STORE response
                             if self.intercept_event_report(&unit).await? {
@@ -2018,7 +2019,7 @@ impl Association {
                 };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        for unit in self.push_pdata_offloaded(&pdata).await? {
+                        for unit in self.push_pdata_offloaded(pdata).await? {
                             if self.intercept_event_report(&unit).await? {
                                 continue;
                             }
@@ -2193,7 +2194,7 @@ impl Association {
                 };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        for unit in self.push_pdata_offloaded(&pdata).await? {
+                        for unit in self.push_pdata_offloaded(pdata).await? {
                             // H2: answer an incoming N-EVENT-REPORT-RQ instead of
                             // dropping it, before the response filtering below
                             if self.intercept_event_report(&unit).await? {
@@ -2345,7 +2346,7 @@ impl Association {
                 };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        for unit in self.push_pdata_offloaded(&pdata).await? {
+                        for unit in self.push_pdata_offloaded(pdata).await? {
                             // H2: answer an incoming N-EVENT-REPORT-RQ instead of
                             // dropping it, before the response filtering below
                             if self.intercept_event_report(&unit).await? {
@@ -2476,7 +2477,7 @@ impl Association {
                 };
                 match pdu {
                     Pdu::PData(pdata) => {
-                        for unit in self.push_pdata_offloaded(&pdata).await? {
+                        for unit in self.push_pdata_offloaded(pdata).await? {
                             // H2: answer an incoming N-EVENT-REPORT-RQ instead of
                             // dropping it, before the response filtering below
                             if self.intercept_event_report(&unit).await? {
@@ -2786,7 +2787,7 @@ impl Association {
             };
             match pdu {
                 Pdu::PData(pdata) => {
-                    for unit in self.push_pdata_offloaded(&pdata).await? {
+                    for unit in self.push_pdata_offloaded(pdata).await? {
                         // H2: answer an incoming N-EVENT-REPORT-RQ instead of
                         // dropping it, before the response filtering below
                         if self.intercept_event_report(&unit).await? {
@@ -3008,7 +3009,7 @@ impl Association {
             };
             match pdu {
                 Pdu::PData(pdata) => {
-                    for unit in self.push_pdata_offloaded(&pdata).await? {
+                    for unit in self.push_pdata_offloaded(pdata).await? {
                         // H2: answer an incoming N-EVENT-REPORT-RQ instead of
                         // dropping it, before the response filtering below
                         if self.intercept_event_report(&unit).await? {
@@ -3115,7 +3116,7 @@ impl Association {
                     })
                 }
                 Some(Pdu::PData(pdata)) => {
-                    for unit in self.push_pdata_offloaded(&pdata).await? {
+                    for unit in self.push_pdata_offloaded(pdata).await? {
                         if !self.intercept_event_report(&unit).await? {
                             return Err(NetworkError::protocol("expected A-RELEASE-RP"));
                         }
@@ -3149,7 +3150,7 @@ impl Association {
             };
             match pdu {
                 Some(Pdu::PData(pdata)) => {
-                    for unit in self.push_pdata_offloaded(&pdata).await? {
+                    for unit in self.push_pdata_offloaded(pdata).await? {
                         if !self.intercept_event_report(&unit).await? {
                             return Err(NetworkError::protocol(
                                 "unexpected PDU before the release request",

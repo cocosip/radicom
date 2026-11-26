@@ -11,7 +11,7 @@
 
 use super::layout::LayoutCell;
 use super::models::{FilmBox, FilmSession};
-use super::presentation_lut::{PresentationLut, PresentationLutShape, PresentationLutTable};
+use super::presentation_lut::{PresentationLut, PresentationLutShape};
 use crate::error::{DataError, Error};
 use crate::pixel::Color32;
 use crate::render::{bilinear_bgra32, render_frame, RawImage};
@@ -154,6 +154,9 @@ impl FilmBox {
         // Parse/validate once: a malformed shape or truncated LUT fails the render.
         let cells = self.layout(margins);
         let boxes = self.image_boxes();
+        let byte_lut = presentation_lut
+            .table()
+            .map(|table| std::array::from_fn(|gray| table.map_byte(gray as i32)));
         for (index, cell) in cells.iter().enumerate() {
             // PS3.3 C.11.1: ImageBoxPosition selects the cell (1-based). Fall back
             // to list order when a box omits the attribute.
@@ -179,7 +182,7 @@ impl FilmBox {
             // docs §10: a cell that cannot be rendered fails the film. Skipping it
             // left a blank cell indistinguishable from an empty image box.
             let mut patch = render_frame(source, 0)?;
-            if let Some(table) = presentation_lut.table() {
+            if let Some(table) = &byte_lut {
                 apply_lut(&mut patch, table);
             } else if presentation_lut.shape() == Some(PresentationLutShape::Inverse) {
                 invert(&mut patch);
@@ -222,9 +225,9 @@ impl FilmBox {
 
 /// Maps each pixel's grey channel through the presentation LUT in place (alpha
 /// preserved), avoiding a second full-image buffer per cell.
-fn apply_lut(image: &mut RawImage, table: &PresentationLutTable) {
+fn apply_lut(image: &mut RawImage, table: &[u8; 256]) {
     for px in image.as_bytes_mut().as_chunks_mut::<4>().0 {
-        let out = table.map_byte(px[2] as i32);
+        let out = table[px[2] as usize];
         px[0] = out;
         px[1] = out;
         px[2] = out;

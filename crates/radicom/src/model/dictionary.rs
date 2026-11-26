@@ -272,17 +272,22 @@ impl Dictionary {
     /// private sub-dictionary (exact → masked) → private creator placeholder
     /// → public exact → public masked (first match) → Unknown fallback.
     pub fn entry(&self, tag: &Tag) -> Arc<DictionaryEntry> {
+        self.find_entry(tag)
+            .unwrap_or_else(|| DictionaryEntry::unknown(tag.clone()))
+    }
+
+    pub(crate) fn find_entry(&self, tag: &Tag) -> Option<Arc<DictionaryEntry>> {
         if let Some(creator) = tag.private_creator() {
             let subs = self.private.read().expect("private lock");
             if let Some(sub) = subs.get(creator.as_str()) {
                 if let Some(e) = sub.exact.get(&tag.to_u32()) {
-                    return e.clone();
+                    return Some(e.clone());
                 }
                 // A row masked to the low byte applies to every block, so it wins
                 // over the canonical guess (fo-dicom tries the exact tag, then the
                 // masked patterns).
                 if let Some(e) = sub.masked.find(tag) {
-                    return e;
+                    return Some(e);
                 }
                 // A row defined only at its canonical block 0x10 (the private
                 // dictionary's fixed-offset rows) still answers blocks 0x11..0xFF
@@ -290,7 +295,7 @@ impl Dictionary {
                 // `(gggg,bbxx)` is addressing, not identity.
                 if let Some(canonical) = canonical_private_key(tag) {
                     if let Some(e) = sub.exact.get(&canonical) {
-                        return e.clone();
+                        return Some(e.clone());
                     }
                 }
             }
@@ -299,15 +304,12 @@ impl Dictionary {
         if tag.is_private_creator_slot() {
             // private creator placeholder: (gggg,00xx) LO VM 1 - applies by
             // tag shape regardless of whether a creator is attached yet
-            return private_creator_placeholder();
+            return Some(private_creator_placeholder());
         }
         if let Some(e) = self.exact.get(&tag.to_u32()) {
-            return e.clone();
+            return Some(e.clone());
         }
-        if let Some(e) = self.masked.find(tag) {
-            return e;
-        }
-        DictionaryEntry::unknown(tag.clone())
+        self.masked.find(tag)
     }
 
     /// Reverse lookup by keyword: public dictionary first, then private

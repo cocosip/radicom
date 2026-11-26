@@ -28,6 +28,12 @@ use std::sync::Arc;
 /// [`ParseObserver::on_begin_fragment`] instead of arriving as a fragment,
 /// so observers never special-case fragment index 0.
 pub trait ParseObserver {
+    /// Whether string values will be decoded as soon as they are observed.
+    #[doc(hidden)]
+    fn materializes_text(&self) -> bool {
+        false
+    }
+
     fn on_element(
         &mut self,
         ctx: &ParseContext,
@@ -207,6 +213,7 @@ enum Step {
 struct Parser<'a, R: Read + Seek> {
     source: &'a mut ByteSourceReader<R>,
     options: &'a DicomReader,
+    materializes_text: bool,
     depth: u32,
     /// Current VR explicitness: the transfer syntax default, overridden for
     /// one subtree by the T4 private-SQ probe.
@@ -269,7 +276,9 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         if tag.element() == 0x0000 {
             return Vr::Ul; // group length is always UL (T9 target)
         }
-        let entry = crate::model::dictionary::dictionary().entry(tag);
+        let Some(entry) = crate::model::dictionary::dictionary().find_entry(tag) else {
+            return Vr::Un;
+        };
         if entry.keyword == "Unknown" {
             return Vr::Un;
         }
@@ -436,13 +445,19 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
 
     /// Reads a value buffer, wrapping binary VRs so downstream typed reads
     /// are always native LE.
-    fn read_value_buffer(&mut self, vr: Vr, length: u64, at: u64) -> Result<SharedBuffer, Error> {
+    fn read_value_buffer(
+        &mut self,
+        vr: Vr,
+        length: u64,
+        at: u64,
+        decode_now: bool,
+    ) -> Result<SharedBuffer, Error> {
         if length == 0 {
             return Ok(EmptyBuffer::shared());
         }
         // `require` reports the real offset and byte count on truncation.
         self.source.require(length).map_err(Error::Reader)?;
-        let large = length >= self.options.large_object_size;
+        let large = length >= self.options.large_object_size && !decode_now;
         let raw = if large {
             match self.options.large_policy {
                 LargeValuePolicy::OnDemand => match self
@@ -813,7 +828,11 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         // A truncated *value* is a real error (its declared length is
         // known); only truncated headers end a level gracefully (T8).
         // Whole-file parsing may instead keep the readable prefix.
-        let buffer = match self.read_value_buffer(vr, length as u64, value_start) {
+        let decode_now = self.materializes_text
+            && vr.is_string()
+            && (tag.to_u32() != Tag::SPECIFIC_CHARACTER_SET.to_u32()
+                || matches!(vr, Vr::Cs | Vr::Lo | Vr::Sh));
+        let buffer = match self.read_value_buffer(vr, length as u64, value_start, decode_now) {
             Ok(buffer) => buffer,
             Err(Error::Reader(ReaderError::Eof { .. })) if self.options.partial_on_eof => {
                 self.suspended = true;
@@ -869,16 +888,27 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         // Item/delimiter tags follow the transfer syntax byte order; match both.
         let le = [0xFEu8, 0xFF, 0xDD, 0xE0];
         let be = [0xFFu8, 0xFE, 0xE0, 0xDD];
-        let mut window = [0u8; 4];
-        let mut filled = 0usize;
-        while let Ok(byte) = self.source.read_u8() {
-            window = [window[1], window[2], window[3], byte];
-            filled = (filled + 1).min(4);
-            if filled == 4 && (window == le || window == be) {
-                // the delimiter is tag(4) + length(4); consume its length too
+        let mut block = [0u8; 8192];
+        let mut overlap = 0usize;
+        while let Ok(n) = self.source.read_some(&mut block[overlap..]) {
+            if n == 0 {
+                break;
+            }
+            let end = overlap + n;
+            if let Some(i) = block[..end].windows(4).position(|w| w == le || w == be) {
+                let remaining = end - (i + 4);
+                if remaining != 0 {
+                    let delimiter_end = self.position()? - remaining as u64;
+                    self.source
+                        .goto(delimiter_end)
+                        .map_err(|e| io_err(e, delimiter_end))?;
+                }
+                // The delimiter is tag(4) + length(4); consume its length too.
                 let _ = self.source.read_u32();
                 break;
             }
+            overlap = end.min(3);
+            block.copy_within(end - overlap..end, 0);
         }
         Ok(EmptyBuffer::shared())
     }
@@ -934,7 +964,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                     // a big-endian host and corrupt the compressed frame, so
                     // both are read as OB (unit 1), matching the writer.
                     let read_vr = Vr::Ob;
-                    let buffer = match self.read_value_buffer(read_vr, length as u64, pos) {
+                    let buffer = match self.read_value_buffer(read_vr, length as u64, pos, false) {
                         Ok(buffer) => buffer,
                         Err(Error::Reader(ReaderError::Eof { .. }))
                             if self.options.partial_on_eof =>
@@ -1035,6 +1065,7 @@ impl DicomReader {
         let mut parser = Parser {
             source,
             options: self,
+            materializes_text: observer.materializes_text(),
             depth: 0,
             explicit_vr: syntax.is_explicit_vr(),
             big_endian: syntax.endian() == Endian::Big,
@@ -2053,7 +2084,7 @@ mod tests {
         let mut bytes = vec![
             0x09, 0x00, 0x01, 0x10, b'U', b'N', 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
         ];
-        bytes.extend_from_slice(b"junk");
+        bytes.extend(std::iter::repeat_n(b'X', 8190));
         bytes.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
         bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00, b'P', b'N', 0x02, 0x00, b'X', b' ']);
         let ds = read_with(&bytes, DicomReader::default()).unwrap();

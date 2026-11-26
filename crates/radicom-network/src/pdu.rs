@@ -736,11 +736,8 @@ fn decode_associate_rj(body: &[u8]) -> Result<AssociateRj> {
 }
 
 fn decode_pdata_bytes(body: Bytes) -> Result<PData> {
-    // The PDV count is bounded by the PDU length, but preallocation is capped
-    // so a large count cannot front-load a huge allocation; the vector grows as
-    // PDVs actually arrive.
-    const PDV_COUNT_PREALLOC_CAP: usize = 1024;
-    let mut pdvs = Vec::with_capacity((body.len() / 6).min(PDV_COUNT_PREALLOC_CAP));
+    // A streaming peer usually sends one PDV, even when its value fills the PDU.
+    let mut pdvs = Vec::with_capacity(1);
     let mut offset = 0usize;
     while offset < body.len() {
         let len = u32_at(body.as_ref(), offset)? as usize;
@@ -1062,6 +1059,23 @@ fn encode_pdata_into(p: &PData, out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_large_p_data_with_one_pdv_keeps_one_slot() {
+        let pdata = super::PData {
+            pdvs: vec![super::Pdv {
+                context_id: 1,
+                is_command: false,
+                is_last: true,
+                data: vec![0; 16 * 1024].into(),
+            }],
+        };
+        let encoded = super::encode(&super::Pdu::PData(pdata)).unwrap();
+        let super::Pdu::PData(decoded) = super::decode(&encoded).unwrap() else {
+            panic!("expected P-DATA");
+        };
+        assert_eq!(decoded.pdvs.capacity(), 1);
+    }
+
     use super::*;
 
     #[test]

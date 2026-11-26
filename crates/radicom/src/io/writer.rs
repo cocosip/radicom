@@ -176,13 +176,8 @@ impl DicomWriter {
                         Endian::Little => len.to_le_bytes(),
                         Endian::Big => len.to_be_bytes(),
                     };
-                    *written += self.write_leaf(
-                        &Tag::new(g, 0x0000),
-                        Vr::Ul,
-                        ValueRef::Bytes(&len_bytes),
-                        syntax,
-                        out,
-                    )?;
+                    *written +=
+                        self.write_leaf(&Tag::new(g, 0x0000), Vr::Ul, &len_bytes, syntax, out)?;
                 }
             }
             if is_group_length {
@@ -205,9 +200,7 @@ impl DicomWriter {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
                 match encode_value(e, charset)? {
-                    Some(value) => {
-                        self.write_leaf(e.tag(), e.vr(), ValueRef::Bytes(&value), syntax, out)
-                    }
+                    Some(value) => self.write_leaf(e.tag(), e.vr(), &value, syntax, out),
                     // binary VR: stream the buffer, swapping when the target
                     // byte order differs from the in-memory (native) order
                     None => self.write_binary(e, syntax, out),
@@ -322,17 +315,18 @@ impl DicomWriter {
         &self,
         tag: &Tag,
         vr: Vr,
-        value: ValueRef<'_>,
+        value: &[u8],
         syntax: &TransferSyntax,
         out: &mut ByteTargetWriter<W>,
     ) -> Result<u64, Error> {
-        let value_len = value.len();
-        let mut written = self.write_header(tag, vr, Some(value_len), syntax, out)?;
-        match value {
-            ValueRef::Bytes(b) => out.write_bytes(b).map_err(io_err)?,
+        let len = value.len() as u64;
+        let padded = len + len % 2;
+        let header = self.write_header(tag, vr, Some(padded), syntax, out)?;
+        out.write_bytes(value).map_err(io_err)?;
+        if len != padded {
+            out.write_u8(vr.padding()).map_err(io_err)?;
         }
-        written += value_len;
-        Ok(written)
+        Ok(header + padded)
     }
 
     /// A binary element streamed from its buffer.
@@ -451,7 +445,10 @@ impl DicomWriter {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
                 let value_len = match encode_value(e, charset)? {
-                    Some(bytes) => bytes.len() as u64,
+                    Some(bytes) => {
+                        let len = bytes.len() as u64;
+                        len + len % 2
+                    }
                     None => {
                         let size = e.value().as_buffer().map(|b| b.size()).unwrap_or(0);
                         size + size % 2
@@ -512,10 +509,7 @@ impl DicomWriter {
         charset: Option<&Charsets>,
     ) -> Result<u32, Error> {
         let mut total = 0u64;
-        for item in ds.items() {
-            if item.tag().group() != group || item.tag().element() == 0x0000 {
-                continue;
-            }
+        for item in ds.enumerate_group(group) {
             total += self.item_len(item, syntax, charset)?;
         }
         u32::try_from(total).map_err(|_| length_overflow(&Tag::new(group, 0x0000), total))
@@ -599,19 +593,6 @@ pub fn remove_group_lengths(ds: &mut Dataset, first_level_only: bool) {
     }
 }
 
-/// A materialized value being written.
-enum ValueRef<'a> {
-    Bytes(&'a [u8]),
-}
-
-impl ValueRef<'_> {
-    fn len(&self) -> u64 {
-        match self {
-            ValueRef::Bytes(b) => b.len() as u64,
-        }
-    }
-}
-
 /// Encodes a string value with the level's charset; `None` for binary VRs,
 /// which are streamed straight from their buffer.
 ///
@@ -620,52 +601,56 @@ impl ValueRef<'_> {
 /// empty for `Bytes`, the IO-01 root cause). Both the declared length
 /// (`item_len`) and the bytes actually written come from this one function, so
 /// they always agree.
-fn encode_value(e: &DicomElement, charset: Option<&Charsets>) -> Result<Option<Vec<u8>>, Error> {
+fn encode_value<'a>(
+    e: &'a DicomElement,
+    charset: Option<&Charsets>,
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>, Error> {
     if !e.vr().is_string() {
         return Ok(None);
     }
     match e.value() {
         ElementValue::Str(text) => {
-            let mut bytes = match charset {
-                Some(c) if e.vr().is_character_encoded() => encode_multi_charset_with_strict(
-                    text,
-                    c.first,
-                    &c.alternates,
-                    e.vr() == Vr::Pn,
-                    c.first_designator,
-                    c.strict_ascii,
-                ),
-                Some(_) => text.as_bytes().to_vec(),
+            let bytes = match charset {
+                // Every encoder preserves pure ASCII. UTF-8 without a
+                // designation also preserves the entire input byte-for-byte.
+                Some(c)
+                    if e.vr().is_character_encoded()
+                        && !(text.is_ascii()
+                            || (c.first == encoding_rs::UTF_8
+                                && c.first_designator.is_none()
+                                && !c.strict_ascii)) =>
+                {
+                    std::borrow::Cow::Owned(encode_multi_charset_with_strict(
+                        text,
+                        c.first,
+                        &c.alternates,
+                        e.vr() == Vr::Pn,
+                        c.first_designator,
+                        c.strict_ascii,
+                    ))
+                }
+                Some(_) => std::borrow::Cow::Borrowed(text.as_bytes()),
                 // No declared charset and no fallback encoding: the default
                 // repertoire is ISO-IR 6, so raw UTF-8 would be decoded as
                 // Latin-1 garbage. Refuse to write it (WR-03) instead of
                 // emitting bytes that no reader can recover.
                 None => {
-                    if e.vr().is_string() && !text.is_ascii() {
+                    if !text.is_ascii() {
                         return Err(Error::other(format!(
                             "{}: non-ASCII text requires a declared character set",
                             e.tag()
                         )));
                     }
-                    text.as_bytes().to_vec()
+                    std::borrow::Cow::Borrowed(text.as_bytes())
                 }
             };
-            if bytes.len() % 2 == 1 {
-                bytes.push(e.vr().padding());
-            }
             Ok(Some(bytes))
         }
         // Already encoded: write the buffer bytes, padding an odd length to even
         // so the emitted value stays a legal (even-length) DICOM string. An
         // unreadable lazy buffer is a real write failure, never a silent empty
         // value.
-        ElementValue::Bytes(buffer) => {
-            let mut bytes = buffer.data()?.into_owned();
-            if bytes.len() % 2 == 1 {
-                bytes.push(e.vr().padding());
-            }
-            Ok(Some(bytes))
-        }
+        ElementValue::Bytes(buffer) => Ok(Some(buffer.data()?)),
     }
 }
 
@@ -798,27 +783,10 @@ fn write_buffer<W: Write>(
     // IO-05: a chunk smaller than one VR unit can never hold a whole swap unit;
     // rounding it to the unit keeps `take` from collapsing to zero (which used to
     // slice past the end of `chunk`) and keeps the swap aligned across chunks.
-    let chunk_size = chunk_size.max(unit as u64).max(1);
-    let mut written = 0u64;
-    let mut offset = 0u64;
-    let mut chunk = vec![0u8; chunk_size as usize];
-    while offset < buffer.size() {
-        let take = (buffer.size() - offset).min(chunk_size);
-        // whole units only, so the swap stays aligned across chunks
-        let take = take - take % unit as u64;
-        let take = if take == 0 {
-            buffer.size() - offset
-        } else {
-            take
-        };
-        let slice = &mut chunk[..take as usize];
-        buffer.get_byte_range(offset, slice).map_err(io_err)?;
-        Endian::swap_buffer(slice, unit);
-        out.write_bytes(slice).map_err(io_err)?;
-        offset += take;
-        written += take;
-    }
-    Ok(written)
+    let chunk_size = usize::try_from(chunk_size.max(unit as u64)).unwrap_or(usize::MAX);
+    let aligned_chunk = chunk_size - chunk_size % unit;
+    out.write_buffer_chunks(buffer, aligned_chunk, unit)
+        .map_err(io_err)
 }
 
 /// Rounds `n` up to the next multiple of `unit` (used to keep chunked swaps aligned).

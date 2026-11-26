@@ -11,8 +11,10 @@ use crate::model::item::DicomItem;
 use crate::model::tag::Tag;
 use crate::model::transfer_syntax::TransferSyntax;
 use crate::model::vr::Vr;
-use crate::pixel::codec::{codec_registry, CodecParams};
+use crate::pixel::codec::{codec_registry, Codec, CodecParams};
 use crate::pixel::overlay::extract_overlays;
+#[cfg(feature = "render")]
+use crate::pixel::overlay::OverlayData;
 use crate::pixel::{PixelData, PixelDataRef, PixelDataVrMode, PIXEL_DATA};
 use std::sync::Arc;
 
@@ -173,28 +175,70 @@ impl Transcoder {
         }
         let codec = codec_registry().get_codec(&self.from)?;
         let bytes = self.read_frame(ds, frame)?;
+        let mut source = ds.clone_excluding(&[PIXEL_DATA, Tag::NUMBER_OF_FRAMES]);
+        PixelData::create_new(&mut source)?.add_frame_buffer(bytes)?;
+        let decoded = self.decode_native(&source, codec.as_ref())?;
+        PixelDataRef::from_dataset(&decoded)?.get_frame(0)
+    }
+
+    /// Decodes one frame and retains the pixel metadata supplied by the codec.
+    #[cfg(feature = "render")]
+    pub(crate) fn decode_frame_dataset(
+        &self,
+        ds: &Dataset,
+        frame: u32,
+    ) -> Result<Option<Dataset>, Error> {
+        // Independently encoded image frames can be submitted in isolation.
+        // Stream codecs (e.g. MPEG) and custom codecs keep the original input.
+        use crate::uids::*;
+        if !ds.contains(&PIXEL_DATA)
+            || !matches!(
+                self.from.uid(),
+                JPEG_BASELINE8_BIT
+                    | JPEG_EXTENDED12_BIT
+                    | JPEG_LOSSLESS
+                    | JPEG_LOSSLESS_SV1
+                    | JPEGLS_LOSSLESS
+                    | JPEGLS_NEAR_LOSSLESS
+                    | JPEG2000_LOSSLESS
+                    | JPEG2000
+                    | JPEG2000_MC_LOSSLESS
+                    | JPEG2000_MC
+                    | HTJ2_K_LOSSLESS
+                    | HTJ2_K_LOSSLESS_RPCL
+                    | HTJ2_K
+                    | RLE_LOSSLESS
+            )
+            || OverlayData::has_embedded(ds)
+        {
+            return Ok(None);
+        }
+        let pixel = PixelDataRef::from_dataset(ds)?;
+        if pixel.number_of_frames() <= 1 {
+            return Ok(None);
+        }
+        self.validate_pixel_data_read(ds)?;
+        pixel.uncompressed_frame_size()?;
+        let codec = codec_registry().get_codec(&self.from)?;
+        let bytes = self.read_frame(ds, frame)?;
 
         // Keep the isolated frame encapsulated: its length is codec-defined.
-        let mut source = ds.clone();
-        source.remove(PIXEL_DATA);
-        source.remove(Tag::NUMBER_OF_FRAMES);
-        PixelData::create_new(&mut source)?.add_frame_buffer(bytes)?;
-        let mut decoded = source.clone();
-        decoded.set_transfer_syntax(
-            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
-        );
-        decoded.remove(PIXEL_DATA);
-        decoded.remove(Tag::NUMBER_OF_FRAMES);
+        let per_frame = Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE;
+        let mut source = ds.clone_excluding(&[
+            PIXEL_DATA,
+            Tag::NUMBER_OF_FRAMES,
+            per_frame.clone(),
+            Tag::EXTENDED_OFFSET_TABLE,
+            Tag::EXTENDED_OFFSET_TABLE_LENGTHS,
+        ]);
+        if let Some(group) = ds
+            .try_get_sequence(&per_frame)
+            .and_then(|groups| groups.items().get(frame as usize))
         {
-            let src = PixelDataRef::from_dataset(&source)?;
-            let mut dst = PixelData::create_new(&mut decoded)?;
-            let params = self
-                .in_params
-                .clone()
-                .unwrap_or_else(|| codec.default_params());
-            codec.decode(&src, &mut dst, &params)?;
+            source.insert_sequence(per_frame).push(group.clone());
         }
-        PixelDataRef::from_dataset(&decoded)?.get_frame(0)
+        PixelData::create_new(&mut source)?.add_frame_buffer(bytes)?;
+        self.decode_native(&source, codec.as_ref()).map(Some)
     }
 
     // -- flows ---------------------------------------------------------------
@@ -246,22 +290,23 @@ impl Transcoder {
     /// Decode the original encapsulated source into a native destination.
     fn decode_to_uncompressed(&self, ds: &Dataset) -> Result<Dataset, Error> {
         let codec = codec_registry().get_codec(&self.from)?;
-        let mut decoded = ds.clone();
+        let mut decoded = self.decode_native(ds, codec.as_ref())?;
+        extract_overlays(&mut decoded)?;
+        Ok(decoded)
+    }
+
+    fn decode_native(&self, ds: &Dataset, codec: &dyn Codec) -> Result<Dataset, Error> {
+        let mut decoded = ds.clone_excluding(&[PIXEL_DATA, Tag::NUMBER_OF_FRAMES]);
         decoded.set_transfer_syntax(
             crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
         );
-        decoded.remove(PIXEL_DATA);
-        decoded.remove(Tag::NUMBER_OF_FRAMES);
-        {
-            let src = PixelDataRef::from_dataset(ds)?;
-            let mut dst = PixelData::create_new(&mut decoded)?;
-            let params = self
-                .in_params
-                .clone()
-                .unwrap_or_else(|| codec.default_params());
-            codec.decode(&src, &mut dst, &params)?;
-        }
-        extract_overlays(&mut decoded)?;
+        let src = PixelDataRef::from_dataset(ds)?;
+        let mut dst = PixelData::create_new(&mut decoded)?;
+        let params = self
+            .in_params
+            .clone()
+            .unwrap_or_else(|| codec.default_params());
+        codec.decode(&src, &mut dst, &params)?;
         Ok(decoded)
     }
 
@@ -568,6 +613,59 @@ mod tests {
         }
         crate::pixel::codec::reset_codec_registry();
     }
+    #[test]
+    #[cfg(feature = "render")]
+    fn render_one_compressed_frame_does_not_read_its_neighbour() {
+        #[derive(Debug)]
+        struct UnreadableFrame;
+        impl crate::model::buffer::ByteBuffer for UnreadableFrame {
+            fn size(&self) -> u64 {
+                2
+            }
+
+            fn is_memory(&self) -> bool {
+                false
+            }
+
+            fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+                Err(std::io::Error::other("another frame was read"))
+            }
+        }
+
+        let _guard = crate::pixel::codec::lock_registry();
+        set_codec_registry(Arc::new(MockRegistry {
+            syntaxes: vec![&syntaxes::JPEG_2000_LOSSLESS],
+        }));
+        let mut source = dataset(8, 1, 1);
+        source.set_transfer_syntax(syntaxes::JPEG_2000_LOSSLESS.clone());
+        let mut pixel = PixelData::create_new(&mut source).unwrap();
+        pixel.add_frame_buffer(Arc::new(UnreadableFrame)).unwrap();
+        pixel.add_frame([155, 0]).unwrap();
+
+        let groups = source.insert_sequence(Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE);
+        for (center, width) in [("100", "2"), ("0", "400")] {
+            let mut group = Dataset::new();
+            group.insert_str(Tag::WINDOW_CENTER, Vr::Ds, center);
+            group.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, width);
+            groups.push(group);
+        }
+        source.insert_value(Tag::new(0x6000, 0x0010), 1u16);
+        source.insert_value(Tag::new(0x6000, 0x0011), 1u16);
+        source.insert_str(Tag::new(0x6000, 0x0040), Vr::Cs, "G");
+        source.insert_value(Tag::new(0x6000, 0x0051), 2u16);
+        source.insert_value_with_vr(Tag::new(0x6000, 0x3000), Vr::Ob, vec![1u8, 0]);
+
+        let plain = crate::render::render_grayscale_frame(&source, 1);
+        let composited = crate::render::render_frame_with_overlays(
+            &source,
+            1,
+            crate::pixel::Color32::new(255, 0, 255),
+        );
+        crate::pixel::codec::reset_codec_registry();
+        assert_eq!(plain.unwrap().as_bytes(), &[191, 191, 191, 255]);
+        assert_eq!(composited.unwrap().as_bytes(), &[255, 191, 255, 255]);
+    }
+
     #[test]
     #[cfg(feature = "render")]
     fn public_rendering_uses_registered_decoder_and_its_rgb_metadata() {

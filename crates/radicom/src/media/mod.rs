@@ -80,7 +80,7 @@ pub mod tags {
 pub const MEDIA_STORAGE_DIRECTORY_SOP_CLASS: &str = crate::uids::MEDIA_STORAGE_DIRECTORY_STORAGE;
 
 /// Directory record types recognised at the leaf level (§12.2, PS3.3 F.5.1).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RecordType {
     Patient,
     Study,
@@ -278,6 +278,57 @@ pub struct DicomDirectory {
     /// order. Kept in sync at every internal `records` insertion so `children`
     /// is O(children) instead of a full-table scan (which made rebuild O(n²)).
     children_by_parent: HashMap<usize, Vec<usize>>,
+    record_index: RecordIndex,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RecordIndex {
+    file_ids: HashSet<String>,
+    levels: HashMap<RecordType, HashMap<String, usize>>,
+    children: HashMap<(usize, RecordType), HashMap<String, usize>>,
+}
+
+impl RecordIndex {
+    fn insert(&mut self, index: usize, record: &DirectoryRecord) {
+        if let Some(file_id) = record.dataset.try_get_str(tags::REFERENCED_FILE_ID) {
+            self.file_ids.insert(file_id);
+        }
+        let kind = record.record_type();
+        let (key, is_level) = match kind {
+            RecordType::Patient => (record.patient_id(), true),
+            RecordType::Study => (record.study_uid(), true),
+            RecordType::Series => (record.series_uid(), true),
+            RecordType::Image | RecordType::SrDocument | RecordType::Presentation => {
+                (record.sop_instance_uid(), false)
+            }
+            RecordType::Other(_) => return,
+        };
+        let Some(key) = key else { return };
+        if kind != RecordType::Patient {
+            if let Some(parent) = record.parent {
+                self.children
+                    .entry((parent, kind.clone()))
+                    .or_default()
+                    .entry(key.clone())
+                    .or_insert(index);
+            }
+        }
+        if is_level {
+            self.levels
+                .entry(kind)
+                .or_default()
+                .entry(key)
+                .or_insert(index);
+        }
+    }
+
+    fn find_level(&self, kind: RecordType, key: &str) -> Option<usize> {
+        self.levels.get(&kind)?.get(key).copied()
+    }
+
+    fn find_child(&self, parent: usize, kind: RecordType, uid: &str) -> Option<usize> {
+        self.children.get(&(parent, kind))?.get(uid).copied()
+    }
 }
 
 /// Builds the parent → children adjacency from the records' `parent` links.
@@ -343,6 +394,7 @@ impl DicomDirectory {
             records: Vec::new(),
             roots: Vec::new(),
             children_by_parent: HashMap::new(),
+            record_index: RecordIndex::default(),
         })
     }
 
@@ -385,11 +437,16 @@ impl DicomDirectory {
         }
         let (records, roots) = stitch(bytes, &file.dataset, little_endian);
         let children_by_parent = build_children_map(&records);
+        let mut record_index = RecordIndex::default();
+        for (index, record) in records.iter().enumerate() {
+            record_index.insert(index, record);
+        }
         Ok(DicomDirectory {
             file,
             records,
             roots,
             children_by_parent,
+            record_index,
         })
     }
 
@@ -517,24 +574,16 @@ impl DicomDirectory {
 
     /// The first record matching `kind` and `key`, searching level records.
     pub fn find_patient(&self, patient_id: &str) -> Option<usize> {
-        self.records.iter().position(|record| {
-            record.record_type() == RecordType::Patient
-                && record.patient_id().as_deref() == Some(patient_id)
-        })
+        self.record_index
+            .find_level(RecordType::Patient, patient_id)
     }
 
     pub fn find_study(&self, study_uid: &str) -> Option<usize> {
-        self.records.iter().position(|record| {
-            record.record_type() == RecordType::Study
-                && record.study_uid().as_deref() == Some(study_uid)
-        })
+        self.record_index.find_level(RecordType::Study, study_uid)
     }
 
     pub fn find_series(&self, series_uid: &str) -> Option<usize> {
-        self.records.iter().position(|record| {
-            record.record_type() == RecordType::Series
-                && record.series_uid().as_deref() == Some(series_uid)
-        })
+        self.record_index.find_level(RecordType::Series, series_uid)
     }
 
     /// Adds `file` to the hierarchy under `referenced_file_id` (§12.2).
@@ -612,7 +661,7 @@ impl DicomDirectory {
                 // indexed, and inventing one would put a fabricated key in the
                 // directory.
                 validate_type_one(&record.dataset, &RecordType::Patient)?;
-                self.push_root(record)
+                self.push_record(record)
             }
         };
 
@@ -622,7 +671,10 @@ impl DicomDirectory {
         // fo-dicom `CreateImageRecord`: an existing record for this SOP instance
         // is returned instead of appending a second one (FEAT-14).
         let category = StorageCategory::of_sop_class(&sop_class);
-        if let Some(instance) = self.find_leaf(series, category.record_type(), &sop_instance) {
+        if let Some(instance) =
+            self.record_index
+                .find_child(series, category.record_type(), &sop_instance)
+        {
             return Ok(DicomDirectoryEntry {
                 patient,
                 study,
@@ -633,13 +685,7 @@ impl DicomDirectory {
 
         // ReferencedFileID must identify one file: two records claiming the same
         // relative path would describe the same file twice.
-        if self.records.iter().any(|record| {
-            record
-                .dataset
-                .try_get_str(tags::REFERENCED_FILE_ID)
-                .as_deref()
-                == Some(file_id.as_str())
-        }) {
+        if self.record_index.file_ids.contains(&file_id) {
             return Err(record_error(format!(
                 "duplicate Referenced File ID {file_id}: another record already indexes that file"
             )));
@@ -691,32 +737,15 @@ impl DicomDirectory {
         // dataset itself has it as Type 3, so it is often absent; do not invent it.
         validate_type_one(&record, &category.record_type())?;
 
-        let instance = self.records.len();
-        self.records.push(DirectoryRecord {
+        let instance = self.push_record(DirectoryRecord {
             dataset: record,
             parent: Some(series),
         });
-        self.children_by_parent
-            .entry(series)
-            .or_default()
-            .push(instance);
         Ok(DicomDirectoryEntry {
             patient,
             study,
             series,
             instance,
-        })
-    }
-
-    /// An existing leaf record under `series` for `sop_instance` (FEAT-14).
-    ///
-    /// fo-dicom `CreateImageRecord` walks the current image records and returns
-    /// the matching one instead of creating a duplicate.
-    fn find_leaf(&self, series: usize, kind: RecordType, sop_instance: &str) -> Option<usize> {
-        self.children(series).into_iter().find(|index| {
-            let record = &self.records[*index];
-            record.record_type() == kind
-                && record.sop_instance_uid().as_deref() == Some(sop_instance)
         })
     }
 
@@ -728,18 +757,7 @@ impl DicomDirectory {
         uid: &str,
         source: &Dataset,
     ) -> Result<usize, Error> {
-        let existing = self.children(parent).into_iter().find(|index| {
-            let record = &self.records[*index];
-            if record.record_type() != kind {
-                return false;
-            }
-            match kind {
-                RecordType::Study => record.study_uid().as_deref() == Some(uid),
-                RecordType::Series => record.series_uid().as_deref() == Some(uid),
-                _ => false,
-            }
-        });
-        if let Some(index) = existing {
+        if let Some(index) = self.record_index.find_child(parent, kind.clone(), uid) {
             return Ok(index);
         }
         let mut record = level_record(kind.clone(), source);
@@ -751,36 +769,27 @@ impl DicomDirectory {
         // PS3.3 F.5-2/F.5-3: StudyDate/StudyTime/StudyID and Modality/SeriesNumber
         // are Type 1; the record can only be built when the source carries them.
         validate_type_one(&record.dataset, &kind)?;
-        let index = self.records.len();
-        self.records.push(DirectoryRecord {
-            dataset: record.dataset,
-            parent: Some(parent),
-        });
-        self.children_by_parent
-            .entry(parent)
-            .or_default()
-            .push(index);
-        Ok(index)
+        record.parent = Some(parent);
+        Ok(self.push_record(record))
     }
 
-    fn push_root(&mut self, mut record: DirectoryRecord) -> usize {
-        record.parent = None;
+    fn push_record(&mut self, record: DirectoryRecord) -> usize {
         let index = self.records.len();
+        self.record_index.insert(index, &record);
+        if let Some(parent) = record.parent {
+            self.children_by_parent
+                .entry(parent)
+                .or_default()
+                .push(index);
+        } else {
+            self.roots.push(index);
+        }
         self.records.push(record);
-        self.roots.push(index);
         index
     }
 
-    /// Computes offsets, then fills them into the already-built sequence (§12.2).
-    ///
-    /// PS3.3 F.2.2: every offset is an **absolute byte position in the file**.
-    /// One write with placeholder offsets fixes every element width (offsets are
-    /// fixed-width ULs), so the measured positions can be patched in place
-    /// instead of rebuilding the whole sequence a second time (review §3.5).
-    ///
-    /// Fills the record sequence once with placeholder offsets, measures the
-    /// resulting layout, then patches the offset values in place. One record
-    /// clone instead of two full sequences (review §3.5).
+    /// Measures the absolute positions with fixed-width placeholder offsets,
+    /// then patches the offsets in both views of the directory (§12.2).
     fn rebuild(&mut self) -> Result<(), Error> {
         // PS3.3 F.5.1: record items inherit the directory dataset's
         // SpecificCharacterSet. When saving, each item is measured and written as
@@ -789,7 +798,7 @@ impl DicomDirectory {
         // record the same declaration keeps the bytes and the measurement equal.
         if let Some(charset) = self.file.dataset.try_get_str(Tag::SPECIFIC_CHARACTER_SET) {
             if !charset.trim().is_empty() {
-                for record in &mut self.records {
+                for (index, record) in self.records.iter_mut().enumerate() {
                     if record
                         .dataset
                         .try_get_str(Tag::SPECIFIC_CHARACTER_SET)
@@ -800,6 +809,14 @@ impl DicomDirectory {
                             Vr::Cs,
                             charset.clone(),
                         );
+                        if let Some(item) = self
+                            .file
+                            .dataset
+                            .sequence_mut(tags::DIR_RECORD_SEQUENCE)
+                            .and_then(|sequence| sequence.items_mut().get_mut(index))
+                        {
+                            item.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, charset.clone());
+                        }
                     }
                 }
             }
@@ -828,64 +845,60 @@ impl DicomDirectory {
             })
             .collect();
 
+        // file() exposes the last saved or loaded sequence. Existing items
+        // need only offset updates; records appended since then need a copy.
+        if self
+            .file
+            .dataset
+            .sequence_mut(tags::DIR_RECORD_SEQUENCE)
+            .is_none()
+        {
+            self.file.dataset.insert_sequence(tags::DIR_RECORD_SEQUENCE);
+        }
+        let sequence = self
+            .file
+            .dataset
+            .sequence_mut(tags::DIR_RECORD_SEQUENCE)
+            .expect("record sequence exists");
+        let copied = sequence.len();
+        sequence.items_mut().extend(
+            self.records[copied..]
+                .iter()
+                .map(|record| record.dataset.clone()),
+        );
+
         let placeholders = vec![0u32; self.records.len()];
-        self.write_layout(&links, &placeholders)?;
+        self.patch_offsets(&links, &placeholders);
         let positions = self.record_positions()?;
         self.patch_offsets(&links, &positions);
         Ok(())
     }
 
-    /// Rewrites the offset values already present in the record datasets and
-    /// the sequence items built by [`Self::write_layout`].
+    /// Writes the offsets to the record datasets and file sequence items.
     fn patch_offsets(&mut self, links: &[(Option<usize>, Option<usize>)], positions: &[u32]) {
-        for (index, record) in self.records.iter_mut().enumerate() {
-            record.dataset.insert_value(tags::OFFSET_NEXT, 0u32);
-            record.dataset.insert_value(tags::OFFSET_LOWER, 0u32);
-            if let Some(next) = links[index].0 {
-                record
-                    .dataset
-                    .insert_value(tags::OFFSET_NEXT, positions[next]);
-            }
-            if let Some(child) = links[index].1 {
-                record
-                    .dataset
-                    .insert_value(tags::OFFSET_LOWER, positions[child]);
-            }
-        }
-        if let Some(sequence) = self.file.dataset.sequence_mut(tags::DIR_RECORD_SEQUENCE) {
-            for (index, item) in sequence.items_mut().iter_mut().enumerate() {
-                item.insert_value(tags::OFFSET_NEXT, 0u32);
-                item.insert_value(tags::OFFSET_LOWER, 0u32);
-                if let Some(next) = links[index].0 {
-                    item.insert_value(tags::OFFSET_NEXT, positions[next]);
-                }
-                if let Some(child) = links[index].1 {
-                    item.insert_value(tags::OFFSET_LOWER, positions[child]);
-                }
+        let sequence = self
+            .file
+            .dataset
+            .sequence_mut(tags::DIR_RECORD_SEQUENCE)
+            .expect("record sequence exists");
+        for ((record, item), &(next, child)) in
+            self.records.iter_mut().zip(sequence.items_mut()).zip(links)
+        {
+            let next = next.map_or(0, |index| positions[index]);
+            let child = child.map_or(0, |index| positions[index]);
+            for dataset in [&mut record.dataset, item] {
+                dataset.insert_value(tags::OFFSET_NEXT, next);
+                dataset.insert_value(tags::OFFSET_LOWER, child);
             }
         }
-        match self.roots.first().copied() {
-            Some(index) => {
-                self.file
-                    .dataset
-                    .insert_value(tags::OFFSET_FIRST_ROOT, positions[index]);
-            }
-            None => {
-                self.file
-                    .dataset
-                    .insert_value(tags::OFFSET_FIRST_ROOT, 0u32);
-            }
-        }
-        match self.roots.last().copied() {
-            Some(index) => {
-                self.file
-                    .dataset
-                    .insert_value(tags::OFFSET_LAST_ROOT, positions[index]);
-            }
-            None => {
-                self.file.dataset.insert_value(tags::OFFSET_LAST_ROOT, 0u32);
-            }
-        }
+        self.file.dataset.insert_value(
+            tags::OFFSET_FIRST_ROOT,
+            self.roots.first().map_or(0, |&index| positions[index]),
+        );
+        self.file.dataset.insert_value(
+            tags::OFFSET_LAST_ROOT,
+            self.roots.last().map_or(0, |&index| positions[index]),
+        );
     }
 
     /// Absolute byte position of every record item in the file about to be
@@ -935,59 +948,6 @@ impl DicomDirectory {
             cursor += 8 + writer.dataset_length(&record.dataset, &syntax)? + item_delimiter;
         }
         Ok(positions)
-    }
-
-    /// Writes the records, links and root offsets into the file dataset.
-    fn write_layout(
-        &mut self,
-        links: &[(Option<usize>, Option<usize>)],
-        positions: &[u32],
-    ) -> Result<(), Error> {
-        for (index, record) in self.records.iter_mut().enumerate() {
-            record.dataset.insert_value(tags::OFFSET_NEXT, 0u32);
-            record.dataset.insert_value(tags::OFFSET_LOWER, 0u32);
-            if let Some(next) = links[index].0 {
-                record
-                    .dataset
-                    .insert_value(tags::OFFSET_NEXT, positions[next]);
-            }
-            if let Some(child) = links[index].1 {
-                record
-                    .dataset
-                    .insert_value(tags::OFFSET_LOWER, positions[child]);
-            }
-        }
-        let items: Vec<Dataset> = self
-            .records
-            .iter()
-            .map(|record| record.dataset.clone())
-            .collect();
-        let sequence = self.file.dataset.insert_sequence(tags::DIR_RECORD_SEQUENCE);
-        *sequence.items_mut() = items;
-
-        match self.roots.first().copied() {
-            Some(index) => {
-                self.file
-                    .dataset
-                    .insert_value(tags::OFFSET_FIRST_ROOT, positions[index]);
-            }
-            None => {
-                self.file
-                    .dataset
-                    .insert_value(tags::OFFSET_FIRST_ROOT, 0u32);
-            }
-        }
-        match self.roots.last().copied() {
-            Some(index) => {
-                self.file
-                    .dataset
-                    .insert_value(tags::OFFSET_LAST_ROOT, positions[index]);
-            }
-            None => {
-                self.file.dataset.insert_value(tags::OFFSET_LAST_ROOT, 0u32);
-            }
-        }
-        Ok(())
     }
 
     /// Saves the directory, rebuilding the offsets first (§12.2).
@@ -1249,12 +1209,13 @@ fn stitch(
     // A zero link means "none" (PS3.3 F.4), so it never names a record. Without
     // this guard an index-order fallback (offset 0 == first record) would turn
     // every "no child" into a pointer at record 0.
-    let index_of = |offset: u32| {
-        if offset == 0 {
-            return None;
+    let mut by_offset = HashMap::with_capacity(offsets.len());
+    for (index, offset) in offsets.into_iter().enumerate() {
+        if offset != 0 {
+            by_offset.entry(offset).or_insert(index);
         }
-        offsets.iter().position(|o| *o == offset)
-    };
+    }
+    let index_of = |offset| by_offset.get(&offset).copied();
     let next_of = |index: usize| -> Option<usize> {
         items[index]
             .get::<u32>(tags::OFFSET_NEXT)
@@ -1301,11 +1262,13 @@ fn stitch(
 
     // roots: the stored first-root chain, else every unreached record
     if let Ok(first) = dataset.get::<u32>(tags::OFFSET_FIRST_ROOT) {
+        let mut seen = vec![false; items.len()];
         let mut cursor = index_of(first);
         while let Some(index) = cursor {
-            if roots.contains(&index) {
+            if seen[index] {
                 break;
             }
+            seen[index] = true;
             roots.push(index);
             reached[index] = true;
             cursor = next_of(index);
@@ -1344,14 +1307,9 @@ fn has_stored_links(dataset: &Dataset, items: &[Dataset]) -> bool {
 /// Positions of the record items in `bytes`, in sequence order (§12.2), plus
 /// whether they were matched exactly (false for the item-order fallback).
 ///
-/// A scan for item headers (`FFFE,E000` in the source's byte order) also finds
-/// the items nested inside a record — an `IconImageSequence (0088,0200)` adds one
-/// per leaf — so the scan is narrowed to the positions the stored links actually
-/// name. When that does not identify every record (a dirty file with a broken
-/// chain), the item headers are read structurally: only the items that are direct
-/// children of Directory Record Sequence (0004,1220) count. When the bytes carry
-/// no usable header at all (a dataset round-trip, a deflated payload), item order
-/// is used and the caller warns.
+/// Tests only the item positions named by stored links to avoid scanning value
+/// payloads, including icons. When links do not identify every record, the
+/// fallback walks the direct children of Directory Record Sequence (0004,1220).
 fn record_offsets(
     bytes: &[u8],
     dataset: &Dataset,
@@ -1365,13 +1323,6 @@ fn record_offsets(
     } else {
         [0xFF, 0xFE, 0xE0, 0x00]
     };
-    let mut scanned = Vec::new();
-    for index in 0..bytes.len().saturating_sub(4) {
-        if bytes[index..index + 4] == item_tag {
-            scanned.push(index as u32);
-        }
-    }
-
     let mut linked = HashSet::new();
     for item in items {
         for tag in [tags::OFFSET_NEXT, tags::OFFSET_LOWER] {
@@ -1388,12 +1339,16 @@ fn record_offsets(
         }
     }
 
-    let named: Vec<u32> = scanned
-        .iter()
-        .copied()
-        .filter(|position| linked.contains(position))
+    let mut named: Vec<u32> = linked
+        .into_iter()
+        .filter(|&position| {
+            bytes
+                .get(position as usize..)
+                .is_some_and(|tail| tail.len() > item_tag.len() && tail.starts_with(&item_tag))
+        })
         .collect();
     if named.len() == items.len() {
+        named.sort_unstable();
         return (named, true);
     }
     // A dirty file with a broken chain no longer names every record, so the raw
@@ -1426,8 +1381,9 @@ fn record_sequence_item_offsets(bytes: &[u8], little_endian: bool) -> Option<Vec
     } else {
         [0x00, 0x04, 0x12, 0x20, b'S', b'Q']
     };
-    let start = (0..bytes.len().saturating_sub(sequence_header.len()))
-        .find(|index| bytes[*index..*index + sequence_header.len()] == sequence_header)?;
+    let start = bytes
+        .windows(sequence_header.len())
+        .position(|window| window == sequence_header)?;
     // tag (4) + VR (2) + reserved (2) + length (4): the items start after all 12.
     let mut cursor = start + 12;
     let length = read_u32(bytes, start + 8, little_endian)?;
@@ -2130,6 +2086,72 @@ mod tests {
                 RecordType::Image
             ]
         );
+    }
+
+    #[test]
+    fn repeated_serialization_reuses_file_sequence_items() {
+        let mut directory = DicomDirectory::new("FS");
+        directory
+            .add_file(&instance("P1", "1.2.3", "1.2.4", CT, "1.2.5"), "IMG1")
+            .unwrap();
+        let bytes = directory.to_bytes().unwrap();
+        let items_address = directory
+            .file()
+            .dataset
+            .try_get_sequence(tags::DIR_RECORD_SEQUENCE)
+            .unwrap()
+            .items()
+            .as_ptr();
+
+        assert_eq!(directory.to_bytes().unwrap(), bytes);
+        assert_eq!(
+            directory
+                .file()
+                .dataset
+                .try_get_sequence(tags::DIR_RECORD_SEQUENCE)
+                .unwrap()
+                .items()
+                .as_ptr(),
+            items_address,
+            "saving an unchanged directory should reuse its existing sequence items"
+        );
+    }
+
+    #[test]
+    fn reopened_indexes_keep_uid_matching_scoped_to_the_parent() {
+        let mut directory = DicomDirectory::new("FS");
+        directory
+            .add_file(&instance("P1", "1.2.3", "1.2.4", CT, "1.2.5"), "IMG1")
+            .unwrap();
+        let mut reopened = DicomDirectory::from_bytes(&directory.to_bytes().unwrap()).unwrap();
+        let second = reopened
+            .add_file_entry(&instance("P2", "1.2.3", "1.2.4", CT, "1.2.5"), "IMG2")
+            .unwrap();
+        assert_eq!(
+            second,
+            DicomDirectoryEntry {
+                patient: 4,
+                study: 5,
+                series: 6,
+                instance: 7,
+            }
+        );
+        assert_eq!(reopened.find_study("1.2.3"), Some(1));
+        assert_eq!(reopened.find_series("1.2.4"), Some(2));
+        assert_eq!(
+            reopened
+                .add_file_entry(&instance("P1", "1.2.3", "1.2.4", CT, "1.2.5"), "IMG2")
+                .unwrap()
+                .instance,
+            3
+        );
+        assert!(reopened
+            .add_file_entry(&instance("P2", "1.2.3", "1.2.4", CT, "1.2.6"), "IMG1")
+            .is_err());
+        let reloaded = DicomDirectory::from_bytes(&reopened.to_bytes().unwrap()).unwrap();
+        assert_eq!(reloaded.roots(), &[0, 4]);
+        assert_eq!(reloaded.children(2), [3]);
+        assert_eq!(reloaded.children(6), [7]);
     }
 
     #[test]
