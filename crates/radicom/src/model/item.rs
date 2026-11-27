@@ -95,6 +95,12 @@ impl DicomFragmentSequence {
         self.vr
     }
 
+    pub(crate) fn with_vr(mut self, vr: Vr) -> Self {
+        debug_assert!(matches!(vr, Vr::Ob | Vr::Ow), "fragments are OB/OW only");
+        self.vr = vr;
+        self
+    }
+
     /// The basic offset table (byte offsets relative to the first
     /// fragment's first byte).
     pub fn offset_table(&self) -> &[u32] {

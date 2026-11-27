@@ -4,6 +4,7 @@ pub mod byte_source;
 pub mod dataset_builder;
 pub mod file;
 pub mod file_ref;
+mod pixel_replacement;
 pub mod reader;
 pub mod temp;
 pub mod trace;

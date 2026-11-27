@@ -343,6 +343,32 @@ impl DicomFile {
         Self::parse_raw(bytes, options)
     }
 
+    /// Replaces the top-level Pixel Data in the original file bytes.
+    ///
+    /// The preamble, file meta and all other data elements are copied byte for byte,
+    /// including text from legacy files with no declared character set. This does
+    /// not apply edits to the original metadata or perform de-identification.
+    ///
+    /// Both inputs must use the same, non-deflated Transfer Syntax. Supply a
+    /// replacement dataset with matching pixel layout, pixel padding, palette,
+    /// color profile, overlay data and lossy compression attributes, and pixel
+    /// data already encoded in that syntax.
+    /// Legacy encapsulated OW input is accepted and written as standard OB.
+    /// The caller is responsible for the pixel content, including compressed
+    /// bitstreams, embedded overlays and lossy history.
+    /// Signed instances and extended offset tables are not supported.
+    pub fn replace_pixel_data(source: &[u8], replacement: &Dataset) -> Result<Vec<u8>, Error> {
+        let (_, meta, body) = detect(source)?;
+        let meta = meta.ok_or_else(|| {
+            Error::other("replacing Pixel Data requires file meta with a Transfer Syntax UID")
+        })?;
+        let meta = parse_dataset_bytes(meta, &syntaxes::EXPLICIT_VR_LITTLE_ENDIAN)?;
+        let uid = meta.get_str(Tag::TRANSFER_SYNTAX_UID)?;
+        let syntax = crate::model::transfer_syntax::parse(uid.trim())?;
+        let prefix_len = source.len() - body.len();
+        crate::io::pixel_replacement::replace(&source[..prefix_len], body, &syntax, replacement)
+    }
+
     /// Parses from any reader (FILE-01, M2).
     ///
     /// A stream up to [`ReadOptions::stream_spool_threshold`] bytes is parsed
@@ -1211,6 +1237,232 @@ mod tests {
             source: None,
             spooled: None,
         }
+    }
+
+    fn pixel_replacement_file(syntax: Arc<TransferSyntax>, frame: &[u8]) -> DicomFile {
+        let mut file = sample_file();
+        let ds = &mut file.dataset;
+        ds.set_transfer_syntax(syntax);
+        ds.insert_value(Tag::ROWS, 1u16);
+        ds.insert_value(Tag::COLUMNS, 2u16);
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
+        ds.insert_value(Tag::BITS_STORED, 8u16);
+        ds.insert_value(Tag::HIGH_BIT, 7u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        crate::pixel::PixelData::create_new(ds)
+            .unwrap()
+            .add_frame(frame)
+            .unwrap();
+        file
+    }
+
+    #[test]
+    fn replace_pixel_data_preserves_undeclared_text_and_all_other_bytes() {
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut original = pixel_replacement_file(syntax.clone(), &[1, 2]);
+        original
+            .dataset
+            .insert_str(Tag::INSTITUTION_NAME, Vr::Lo, "NAME");
+        original.preamble.fill(0xA5);
+        let mut bytes = original.to_bytes(&WriteOptions::default()).unwrap();
+        let text = bytes.windows(4).position(|v| v == b"NAME").unwrap();
+        bytes[text..text + 4].copy_from_slice(&[0xD6, 0xD0, 0xCE, 0xC4]);
+        // A Data Set Trailing Padding element after Pixel Data.
+        let tail = [0xFC, 0xFF, 0xFC, 0xFF, b'O', b'B', 0, 0, 2, 0, 0, 0, 3, 4];
+        let pixel_end = bytes.len();
+        bytes.extend_from_slice(&tail);
+        let parsed = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+        assert!(parsed.to_bytes(&WriteOptions::default()).is_err());
+
+        let replacement = pixel_replacement_file(syntax, &[7, 8]);
+        let result = DicomFile::replace_pixel_data(&bytes, &replacement.dataset).unwrap();
+        let mut expected = bytes;
+        expected[pixel_end - 2..pixel_end].copy_from_slice(&[7, 8]);
+        assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn replace_pixel_data_uses_the_encapsulated_element_boundaries() {
+        let syntax = syntaxes::RLE_LOSSLESS.clone();
+        let original = pixel_replacement_file(syntax.clone(), &[1, 2]);
+        let mut bytes = original.to_bytes(&WriteOptions::default()).unwrap();
+        let unterminated = bytes[..bytes.len() - 8].to_vec();
+        let tail = [0xFC, 0xFF, 0xFC, 0xFF, b'O', b'B', 0, 0, 2, 0, 0, 0, 3, 4];
+        bytes.extend_from_slice(&tail);
+
+        let replacement = pixel_replacement_file(syntax, &[7, 8, 9, 10]);
+        let mut expected = replacement.to_bytes(&WriteOptions::default()).unwrap();
+        expected.extend_from_slice(&tail);
+        assert_eq!(
+            DicomFile::replace_pixel_data(&bytes, &replacement.dataset).unwrap(),
+            expected
+        );
+        assert!(DicomFile::replace_pixel_data(&unterminated, &replacement.dataset).is_err());
+    }
+
+    #[test]
+    fn replace_pixel_data_normalizes_legacy_encapsulated_ow_to_ob() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests-data/encapsulated/D_CLUNIE_CT1_RLE_FRAGS.dcm");
+        let bytes = std::fs::read(fixture).unwrap();
+        let source = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(source.dataset.item(&Tag::PIXEL_DATA).unwrap().vr(), Vr::Ow);
+        let mut expected = bytes.to_vec();
+        let pixel_header = [
+            0xE0, 0x7F, 0x10, 0, b'O', b'W', 0, 0, 0xFF, 0xFF, 0xFF, 0xFF,
+        ];
+        let start = expected
+            .windows(pixel_header.len())
+            .position(|header| header == pixel_header)
+            .unwrap();
+        expected[start + 5] = b'B';
+        let rewritten = DicomFile::replace_pixel_data(&bytes, &source.dataset).unwrap();
+        let result = DicomFile::from_bytes(&rewritten, &ReadOptions::default()).unwrap();
+        assert_eq!(result.dataset.item(&Tag::PIXEL_DATA).unwrap().vr(), Vr::Ob);
+        assert!(
+            rewritten == expected,
+            "only the encapsulated VR byte should change"
+        );
+    }
+
+    #[test]
+    fn replace_pixel_data_rejects_incompatible_syntax_and_image_attributes() {
+        let original = pixel_replacement_file(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(), &[1, 2]);
+        let bytes = original.to_bytes(&WriteOptions::default()).unwrap();
+        let mut replacement =
+            pixel_replacement_file(syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone(), &[1, 2]);
+        assert!(DicomFile::replace_pixel_data(&bytes, &replacement.dataset).is_err());
+        replacement
+            .dataset
+            .set_transfer_syntax(original.dataset.transfer_syntax());
+        replacement.dataset.insert_value(Tag::COLUMNS, 3u16);
+        assert!(DicomFile::replace_pixel_data(&bytes, &replacement.dataset).is_err());
+    }
+
+    #[test]
+    fn replace_pixel_data_rejects_changed_palette_and_padding() {
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut original = pixel_replacement_file(syntax, &[1, 2]);
+        original
+            .dataset
+            .insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "PALETTE COLOR");
+        original
+            .dataset
+            .insert_value_with_vr(Tag::PIXEL_PADDING_VALUE, Vr::Us, 1u16);
+        original.dataset.insert_value_with_vr(
+            Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            Vr::Ow,
+            vec![0u16, 255],
+        );
+        let bytes = original.to_bytes(&WriteOptions::default()).unwrap();
+        let mut replacement = original.dataset.clone();
+        replacement.insert_value_with_vr(Tag::PIXEL_PADDING_VALUE, Vr::Us, 2u16);
+        assert!(DicomFile::replace_pixel_data(&bytes, &replacement)
+            .unwrap_err()
+            .to_string()
+            .contains("(0028,0120)"));
+
+        let mut replacement = original.dataset;
+        replacement.insert_value_with_vr(
+            Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
+            Vr::Ow,
+            vec![255u16, 0],
+        );
+        assert!(DicomFile::replace_pixel_data(&bytes, &replacement)
+            .unwrap_err()
+            .to_string()
+            .contains("(0028,1201)"));
+    }
+
+    #[test]
+    fn replace_pixel_data_rejects_duplicate_pixels_and_stale_offset_tables() {
+        let syntax = syntaxes::RLE_LOSSLESS.clone();
+        let mut original = pixel_replacement_file(syntax.clone(), &[1, 2]);
+        let replacement = pixel_replacement_file(syntax, &[7, 8]);
+        let write = WriteOptions::default();
+        let mut bytes = original.to_bytes(&write).unwrap();
+        let (_, _, body) = detect(&bytes).unwrap();
+        let pixel_tag = [0xE0, 0x7F, 0x10, 0];
+        let pixel = body.windows(4).position(|tag| tag == pixel_tag).unwrap();
+        let pixel = bytes.len() - body.len() + pixel;
+        bytes.extend_from_within(pixel..);
+        assert!(DicomFile::replace_pixel_data(&bytes, &replacement.dataset)
+            .unwrap_err()
+            .to_string()
+            .contains("multiple top-level Pixel Data"));
+
+        original
+            .dataset
+            .insert_value_with_vr(Tag::EXTENDED_OFFSET_TABLE, Vr::Ov, 0u64);
+        let bytes = original.to_bytes(&write).unwrap();
+        assert!(DicomFile::replace_pixel_data(&bytes, &replacement.dataset)
+            .unwrap_err()
+            .to_string()
+            .contains("(7FE0,0001)"));
+    }
+
+    #[test]
+    fn replace_pixel_data_checks_native_packed_length_without_overflow() {
+        let syntax = syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut original = pixel_replacement_file(syntax, &[1, 2]);
+        let write = WriteOptions::default();
+        let mut replacement = original.dataset.clone();
+        replacement.insert_value_with_vr(Tag::PIXEL_DATA, Vr::Ob, vec![1u8]);
+        let bytes = original.to_bytes(&write).unwrap();
+        assert!(DicomFile::replace_pixel_data(&bytes, &replacement).is_err());
+
+        // Nine two-bit frames are stored in three bytes plus one final pad.
+        original.dataset.insert_value(Tag::BITS_ALLOCATED, 1u16);
+        original.dataset.insert_value(Tag::BITS_STORED, 1u16);
+        original.dataset.insert_value(Tag::HIGH_BIT, 0u16);
+        original.dataset.insert_value(Tag::NUMBER_OF_FRAMES, 9u32);
+        original
+            .dataset
+            .insert_value_with_vr(Tag::PIXEL_DATA, Vr::Ob, vec![1u8, 2, 3, 0]);
+        let bytes = original.to_bytes(&write).unwrap();
+        let mut replacement = original.dataset.clone();
+        replacement.insert_value_with_vr(Tag::PIXEL_DATA, Vr::Ob, vec![4u8, 5, 1]);
+        let result = DicomFile::replace_pixel_data(&bytes, &replacement).unwrap();
+        assert!(result.ends_with(&[4, 5, 1, 0]));
+
+        original.dataset.insert_value(Tag::ROWS, u16::MAX);
+        original.dataset.insert_value(Tag::COLUMNS, u16::MAX);
+        original
+            .dataset
+            .insert_value(Tag::SAMPLES_PER_PIXEL, u16::MAX);
+        original
+            .dataset
+            .insert_value(Tag::NUMBER_OF_FRAMES, i32::MAX);
+        let bytes = original.to_bytes(&write).unwrap();
+        assert!(DicomFile::replace_pixel_data(&bytes, &original.dataset)
+            .unwrap_err()
+            .to_string()
+            .contains("length overflows"));
+    }
+
+    #[test]
+    fn replace_pixel_data_allows_multiple_video_frames_in_one_fragment() {
+        let syntax = crate::model::transfer_syntax::parse(crate::uids::MPEG4_HP42_STEREO).unwrap();
+        let mut original = pixel_replacement_file(syntax, &[1, 2]);
+        let ds = &mut original.dataset;
+        ds.insert_value(Tag::NUMBER_OF_FRAMES, 2u32);
+        let fragments = ds.insert_fragments(Tag::PIXEL_DATA, Vr::Ob);
+        fragments.push_fragment_raw(Arc::new(MemoryBuffer::from(vec![1, 2])));
+        let write = WriteOptions::default();
+        let bytes = original.to_bytes(&write).unwrap();
+        let mut replacement = original.dataset.clone();
+        let fragments = replacement.insert_fragments(Tag::PIXEL_DATA, Vr::Ob);
+        fragments.push_fragment_raw(Arc::new(MemoryBuffer::from(vec![3, 4])));
+        let expected = DicomFile::from_dataset(replacement.clone())
+            .to_bytes(&write)
+            .unwrap();
+        assert_eq!(
+            DicomFile::replace_pixel_data(&bytes, &replacement).unwrap(),
+            expected
+        );
+        assert_ne!(expected, bytes);
     }
 
     #[test]

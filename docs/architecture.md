@@ -294,6 +294,12 @@ header is cut by the item boundary keeps the following element instead of consum
   already names the instance, as for a Media Storage Directory, which has no SOP Instance UID of its
   own; with neither present the save fails instead of inventing a UID that matches nothing in the data.
 - ACR-NEMA format is rejected on save.
+- `DicomFile::replace_pixel_data` uses the original file bytes for same-syntax
+  pixel replacement. It validates the top-level Pixel Data boundaries and
+  pixel layout, normalizes legacy encapsulated OW to OB, and
+  copies the surrounding bytes verbatim, including undeclared text encodings.
+  This operation is for pixel replacement on files whose metadata has already
+  been prepared for the output.
 - A file without `(0002,0010)` transfer syntax (a bare dataset) is probed: the first **two** element
   headers are validated under the candidate syntaxes, little endian first (ACR-NEMA 2.0 big endian first).
   One header is ambiguous — a `UL`/`OW` value whose bytes read the same under both byte orders, or a
