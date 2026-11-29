@@ -182,18 +182,27 @@ impl FilmBox {
             // docs §10: a cell that cannot be rendered fails the film. Skipping it
             // left a blank cell indistinguishable from an empty image box.
             let mut patch = render_frame(source, 0)?;
-            if let Some(table) = &byte_lut {
-                apply_lut(&mut patch, table);
-            } else if presentation_lut.shape() == Some(PresentationLutShape::Inverse) {
-                invert(&mut patch);
-            }
-            if image_box.polarity() {
-                invert(&mut patch);
-            }
+            // The Presentation LUT (or INVERSE shape), the image box polarity and
+            // the film density window are all pointwise maps of an 8-bit grey, so
+            // compose them into one table and touch each pixel once instead of
+            // running a full-image pass per stage. Smoothing stays its own pass:
+            // it is not pointwise.
+            //
             // Table C.13-3: Min/MaxDensity are *film box* attributes; they map the
             // rendered greys of every image. (The old image-box override used
             // attributes that Table C.13-5 does not define.)
-            apply_density_range(&mut patch, self.min_density(), self.max_density());
+            let inverse = byte_lut.is_none()
+                && presentation_lut.shape() == Some(PresentationLutShape::Inverse);
+            let table = pointwise_table(
+                byte_lut.as_ref(),
+                inverse,
+                image_box.polarity(),
+                self.min_density(),
+                self.max_density(),
+            );
+            // With a Presentation LUT the old pass read the grey channel and wrote
+            // it to all three; the stages without one were per channel.
+            apply_pointwise(&mut patch, &table, byte_lut.is_some());
             // Table C.13-5: an image box SmoothingType overrides the film box one.
             let smoothing = image_box.smoothing_type().or_else(|| self.smoothing_type());
             apply_smoothing(&mut patch, smoothing.as_deref());
@@ -223,14 +232,51 @@ impl FilmBox {
     }
 }
 
-/// Maps each pixel's grey channel through the presentation LUT in place (alpha
-/// preserved), avoiding a second full-image buffer per cell.
-fn apply_lut(image: &mut RawImage, table: &[u8; 256]) {
+/// Composes the print cell's pointwise stages, in their original order — the
+/// Presentation LUT (or the `INVERSE` shape when no table is present), the image
+/// box polarity, then the film box's density window — into one 8-bit table.
+///
+/// Every stage maps a byte to a byte, so a 256-entry table is exact for all
+/// inputs while touching the rendered cell once instead of three times.
+fn pointwise_table(
+    lut: Option<&[u8; 256]>,
+    inverse: bool,
+    polarity: bool,
+    min_density: Option<u16>,
+    max_density: Option<u16>,
+) -> [u8; 256] {
+    std::array::from_fn(|grey| {
+        let grey = grey as u8;
+        // PS3.3 C.11.3: the LUT and the shape are alternatives, the table wins.
+        let mut value = match lut {
+            Some(table) => table[grey as usize],
+            None if inverse => 255 - grey,
+            None => grey,
+        };
+        if polarity {
+            value = 255 - value;
+        }
+        density_level(value, min_density, max_density)
+    })
+}
+
+/// Applies a composed pointwise table in place (alpha preserved).
+///
+/// A Presentation LUT was applied by reading the grey channel and writing it to
+/// all three channels, so `from_grey` preserves that rule; the polarity and
+/// density stages map each channel on its own.
+fn apply_pointwise(image: &mut RawImage, table: &[u8; 256], from_grey: bool) {
     for px in image.as_bytes_mut().as_chunks_mut::<4>().0 {
-        let out = table[px[2] as usize];
-        px[0] = out;
-        px[1] = out;
-        px[2] = out;
+        if from_grey {
+            let out = table[px[2] as usize];
+            px[0] = out;
+            px[1] = out;
+            px[2] = out;
+        } else {
+            px[0] = table[px[0] as usize];
+            px[1] = table[px[1] as usize];
+            px[2] = table[px[2] as usize];
+        }
     }
 }
 
@@ -334,7 +380,7 @@ fn sharpen(image: &mut RawImage) {
     }
 }
 
-/// Maps the rendered greys into the film box's density window (PS3.3
+/// Maps one rendered grey into the film box's density window (PS3.3
 /// C.13.3.2), using the same optical-density convention as
 /// [`PrintDensity::background`]: a dark pixel (grey 0) prints at the **max**
 /// density and a bright pixel (grey 255) at the **min** density, and density is
@@ -345,21 +391,17 @@ fn sharpen(image: &mut RawImage) {
 /// `[0, 250]` sets a 2.5-OD maximum, which darkens midtones while leaving white
 /// at white and clipping the darkest pixels — the old map instead darkened white
 /// (255) to mid-grey.
-fn apply_density_range(image: &mut RawImage, min: Option<u16>, max: Option<u16>) {
+fn density_level(grey: u8, min: Option<u16>, max: Option<u16>) -> u8 {
     let min_od = min.unwrap_or(0) as f64 / 100.0;
     let max_od = max.unwrap_or(200) as f64 / 100.0;
     if max_od <= min_od {
-        return;
+        return grey;
     }
-    for px in image.as_bytes_mut().as_chunks_mut::<4>().0 {
-        for channel in &mut px[..3] {
-            // grey 0 (black) -> max density, grey 255 (white) -> min density
-            let grey = *channel as f64 / 255.0;
-            let density = max_od - grey * (max_od - min_od);
-            let level = 255.0 * (1.0 - density.clamp(0.0, 2.0) / 2.0);
-            *channel = level.round().clamp(0.0, 255.0) as u8;
-        }
-    }
+    // grey 0 (black) -> max density, grey 255 (white) -> min density
+    let grey = grey as f64 / 255.0;
+    let density = max_od - grey * (max_od - min_od);
+    let level = 255.0 * (1.0 - density.clamp(0.0, 2.0) / 2.0);
+    level.round().clamp(0.0, 255.0) as u8
 }
 
 /// A BGRA32 canvas under construction.
@@ -567,15 +609,6 @@ fn nearest_bgra32(
         }
     }
     output
-}
-
-fn invert(image: &mut RawImage) {
-    // map channels in place instead of rebuilding the whole buffer
-    for px in image.as_bytes_mut().as_chunks_mut::<4>().0 {
-        px[0] = 255 - px[0];
-        px[1] = 255 - px[1];
-        px[2] = 255 - px[2];
-    }
 }
 
 #[cfg(test)]
@@ -833,6 +866,105 @@ mod tests {
             .render_to_image(10.0, scale, PrintDensity::Black)
             .unwrap();
         assert_eq!(grey_at(&mid, 105, 148), 96);
+    }
+
+    /// The cell pipeline before the fusion: the same pointwise stages applied as
+    /// separate passes, in their original order, on one `[B, G, R]` pixel.
+    fn sequential_pointwise(
+        pixel: [u8; 3],
+        lut: Option<&[u8; 256]>,
+        inverse: bool,
+        polarity: bool,
+        min: Option<u16>,
+        max: Option<u16>,
+    ) -> [u8; 3] {
+        let mut px = pixel;
+        // Presentation LUT, else the INVERSE shape (a present table wins)
+        if let Some(table) = lut {
+            let out = table[px[2] as usize];
+            px = [out, out, out];
+        } else if inverse {
+            px = px.map(|channel| 255 - channel);
+        }
+        if polarity {
+            px = px.map(|channel| 255 - channel);
+        }
+        let min_od = min.unwrap_or(0) as f64 / 100.0;
+        let max_od = max.unwrap_or(200) as f64 / 100.0;
+        if max_od <= min_od {
+            return px;
+        }
+        for channel in &mut px {
+            let grey = *channel as f64 / 255.0;
+            let density = max_od - grey * (max_od - min_od);
+            let level = 255.0 * (1.0 - density.clamp(0.0, 2.0) / 2.0);
+            *channel = level.round().clamp(0.0, 255.0) as u8;
+        }
+        px
+    }
+
+    #[test]
+    fn the_fused_pointwise_table_matches_the_sequential_stages() {
+        let luts: [Option<[u8; 256]>; 3] = [
+            None,
+            Some(std::array::from_fn(|grey| 255 - grey as u8)),
+            Some(std::array::from_fn(|grey| (grey * grey / 255) as u8)),
+        ];
+        let densities: [(Option<u16>, Option<u16>); 4] = [
+            (None, None),           // 0..200 = identity
+            (Some(0), Some(250)),   // clip the top of the OD scale
+            (Some(50), Some(150)),  // a narrow window
+            (Some(200), Some(100)), // max <= min: no mapping
+        ];
+        for lut in &luts {
+            for inverse in [false, true] {
+                for polarity in [false, true] {
+                    for &(min, max) in &densities {
+                        let table = pointwise_table(lut.as_ref(), inverse, polarity, min, max);
+                        for grey in 0..=255u8 {
+                            let mut image = grey_image(1, &[grey]);
+                            apply_pointwise(&mut image, &table, lut.is_some());
+                            let expected = sequential_pointwise(
+                                [grey; 3],
+                                lut.as_ref(),
+                                inverse,
+                                polarity,
+                                min,
+                                max,
+                            );
+                            assert_eq!(
+                                &image.as_bytes()[..3],
+                                expected,
+                                "grey {grey}, lut {}, inverse {inverse}, polarity {polarity}, \
+                                 min {min:?}, max {max:?}",
+                                lut.is_some()
+                            );
+                        }
+                        // Non-grey pixels: the LUT drives all three channels from
+                        // the grey one, while the other stages stay per channel.
+                        for pixel in [[10u8, 200, 30], [0, 255, 128], [255, 0, 64]] {
+                            let mut image =
+                                RawImage::new(1, 1, vec![pixel[0], pixel[1], pixel[2], 0xFF]);
+                            apply_pointwise(&mut image, &table, lut.is_some());
+                            let expected = sequential_pointwise(
+                                pixel,
+                                lut.as_ref(),
+                                inverse,
+                                polarity,
+                                min,
+                                max,
+                            );
+                            assert_eq!(
+                                &image.as_bytes()[..3],
+                                expected,
+                                "pixel {pixel:?}, lut {}",
+                                lut.is_some()
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

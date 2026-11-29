@@ -6,13 +6,14 @@
 //! `OffsetOfReferencedLowerLevelDirectoryEntity` (0004,1420) the first child,
 //! and `OffsetOfFirstRootDirectoryRecord` (0004,1200) the first root record.
 //!
-//! Writing uses the two-pass scheme from §12.2: every record's encoded size is
-//! measured with the writer's length calculator, offsets are derived from the
-//! running total, the links are patched, and only then is the file serialized.
+//! Writing encodes the directory once (§12.2): the offsets start as fixed-width
+//! placeholders, the record items and offset attributes are located in the
+//! encoded bytes, and the values are patched in place. No pre-measure pass is
+//! needed, so every string value is charset-encoded only when it is written.
 
 use crate::error::{Error, FileError};
 use crate::io::file::{DicomFile, FileFormat, ReadOptions};
-use crate::io::writer::{DicomWriter, WriteOptions};
+use crate::io::writer::WriteOptions;
 use crate::model::dataset::Dataset;
 use crate::model::endian::Endian;
 use crate::model::tag::Tag;
@@ -790,14 +791,14 @@ impl DicomDirectory {
         index
     }
 
-    /// Measures the absolute positions with fixed-width placeholder offsets,
-    /// then patches the offsets in both views of the directory (§12.2).
+    /// Refreshes the record sequence and writes fixed-width placeholder offsets
+    /// (§12.2). The real values are patched into the single encoding by
+    /// [`Self::to_bytes`]; a `UL` keeps its width, so a zero placeholder cannot
+    /// shift anything else.
     fn rebuild(&mut self) -> Result<(), Error> {
         // PS3.3 F.5.1: record items inherit the directory dataset's
-        // SpecificCharacterSet. When saving, each item is measured and written as
-        // a dataset of its own, so a record without its own (0008,0005) priced
-        // non-ASCII text as ASCII and every offset after it was wrong. Giving the
-        // record the same declaration keeps the bytes and the measurement equal.
+        // SpecificCharacterSet. Giving a record without its own (0008,0005) the
+        // declaration keeps each item self-describing and a re-save byte-stable.
         if let Some(charset) = self.file.dataset.try_get_str(Tag::SPECIFIC_CHARACTER_SET) {
             if !charset.trim().is_empty() {
                 for (index, record) in self.records.iter_mut().enumerate() {
@@ -823,29 +824,6 @@ impl DicomDirectory {
                 }
             }
         }
-        // Refresh the adjacency once, then derive the link table in a single
-        // pass: the previous per-record sibling scan cloned and rescanned every
-        // sibling list, which made a large series quadratic.
-        self.children_by_parent = build_children_map(&self.records);
-        let mut next_sibling: Vec<Option<usize>> = vec![None; self.records.len()];
-        for children in self.children_by_parent.values() {
-            for pair in children.windows(2) {
-                next_sibling[pair[0]] = Some(pair[1]);
-            }
-        }
-        for pair in self.roots.windows(2) {
-            next_sibling[pair[0]] = Some(pair[1]);
-        }
-        let links: Vec<(Option<usize>, Option<usize>)> = (0..self.records.len())
-            .map(|index| {
-                (
-                    next_sibling[index],
-                    self.children_by_parent
-                        .get(&index)
-                        .and_then(|children| children.first().copied()),
-                )
-            })
-            .collect();
 
         // file() exposes the last saved or loaded sequence. Existing items
         // need only offset updates; records appended since then need a copy.
@@ -869,11 +847,37 @@ impl DicomDirectory {
                 .map(|record| record.dataset.clone()),
         );
 
+        // Refresh the adjacency once, then derive the link table in a single
+        // pass: the previous per-record sibling scan cloned and rescanned every
+        // sibling list, which made a large series quadratic.
+        self.children_by_parent = build_children_map(&self.records);
+        let links = self.links();
         let placeholders = vec![0u32; self.records.len()];
         self.patch_offsets(&links, &placeholders);
-        let positions = self.record_positions()?;
-        self.patch_offsets(&links, &positions);
         Ok(())
+    }
+
+    /// The next-sibling and first-child link of every record, as record indices.
+    fn links(&self) -> Vec<(Option<usize>, Option<usize>)> {
+        let mut next_sibling: Vec<Option<usize>> = vec![None; self.records.len()];
+        for children in self.children_by_parent.values() {
+            for pair in children.windows(2) {
+                next_sibling[pair[0]] = Some(pair[1]);
+            }
+        }
+        for pair in self.roots.windows(2) {
+            next_sibling[pair[0]] = Some(pair[1]);
+        }
+        (0..self.records.len())
+            .map(|index| {
+                (
+                    next_sibling[index],
+                    self.children_by_parent
+                        .get(&index)
+                        .and_then(|children| children.first().copied()),
+                )
+            })
+            .collect()
     }
 
     /// Writes the offsets to the record datasets and file sequence items.
@@ -903,55 +907,6 @@ impl DicomDirectory {
         );
     }
 
-    /// Absolute byte position of every record item in the file about to be
-    /// written (§12.2).
-    ///
-    /// The positions follow from the encoded layout — preamble, file meta, the
-    /// elements ahead of `(0004,1220)`, the sequence header, then one item per
-    /// record — rather than from scanning the serialized bytes. A scan cannot
-    /// tell a record item from an item nested inside a record: an
-    /// `IconImageSequence (0088,0200)` adds an item header and shifted every
-    /// offset by one record.
-    fn record_positions(&self) -> Result<Vec<u32>, Error> {
-        let options = WriteOptions::default();
-        let syntax = self.file.dataset.transfer_syntax();
-        if syntax.is_deflate() {
-            // PS3.10: the media storage directory is never compressed, and a
-            // deflated payload has no byte position to point at
-            return Err(record_error("a DICOMDIR cannot be deflated"));
-        }
-        let writer = DicomWriter::new(options.clone());
-
-        // elements ordered ahead of the record sequence
-        let mut ahead = Dataset::new();
-        for item in self.file.dataset.items() {
-            if item.tag() < &tags::DIR_RECORD_SEQUENCE {
-                ahead.insert_or_update(item.clone());
-            }
-        }
-        // preamble (128) + "DICM" (4) + file meta, computed without serializing
-        // the whole dataset (which would copy every record and icon)
-        let before_sequence = self.file.encoded_prefix_len(&options)?;
-        // an SQ header is tag(4) + VR(2) + reserved(2) + length(4) when explicit
-        let sequence_header = if syntax.is_explicit_vr() { 12 } else { 8 };
-        let mut cursor =
-            before_sequence + writer.dataset_length(&ahead, &syntax)? + sequence_header;
-
-        // an item is an 8-byte header, the record dataset and — for the default
-        // undefined-length items — an 8-byte item delimiter
-        let item_delimiter = if options.explicit_length_sequence_items {
-            0
-        } else {
-            8
-        };
-        let mut positions = Vec::with_capacity(self.records.len());
-        for record in &self.records {
-            positions.push(record_offset(cursor)?);
-            cursor += 8 + writer.dataset_length(&record.dataset, &syntax)? + item_delimiter;
-        }
-        Ok(positions)
-    }
-
     /// Saves the directory, rebuilding the offsets first (§12.2).
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
         let bytes = self.to_bytes()?;
@@ -960,9 +915,76 @@ impl DicomDirectory {
     }
 
     /// Serializes the directory, rebuilding the offsets first (§12.2).
+    ///
+    /// One encode: the offsets are written as zero placeholders (a `UL` keeps its
+    /// width), the record items and the offset attributes are located in the
+    /// encoded bytes, and the values are patched in place. Measuring the encoded
+    /// size of every record first, as the old scheme did, charset-encoded every
+    /// string value twice.
     pub fn to_bytes(&mut self) -> Result<Vec<u8>, Error> {
+        let options = WriteOptions::default();
+        let syntax = self.file.dataset.transfer_syntax();
+        if syntax.is_deflate() {
+            // PS3.10: the media storage directory is never compressed, and a
+            // deflated payload has no byte position to point at
+            return Err(record_error("a DICOMDIR cannot be deflated"));
+        }
         self.rebuild()?;
-        self.file.to_bytes(&WriteOptions::default())
+        let links = self.links();
+        // the dataset starts after the preamble (128), "DICM" (4) and the meta
+        let dataset_start = self.file.encoded_prefix_len(&options)? as usize;
+        let mut bytes = self.file.to_bytes(&options)?;
+        let layout = encoded_offsets(
+            &bytes,
+            dataset_start,
+            syntax.endian() == Endian::Little,
+            syntax.is_explicit_vr(),
+        )
+        .filter(|layout| layout.items.len() == self.records.len())
+        .ok_or_else(|| record_error("the encoded DICOMDIR record layout cannot be located"))?;
+        let positions: Vec<u32> = layout
+            .items
+            .iter()
+            .map(|&position| record_offset(position as u64))
+            .collect::<Result<_, _>>()?;
+
+        let little_endian = syntax.endian() == Endian::Little;
+        let record_position = |index: Option<usize>| -> u32 {
+            index
+                .and_then(|index| positions.get(index).copied())
+                .unwrap_or(0)
+        };
+        for (index, &(next, child)) in links.iter().enumerate() {
+            write_u32(
+                &mut bytes,
+                layout.next[index],
+                record_position(next),
+                little_endian,
+            );
+            write_u32(
+                &mut bytes,
+                layout.lower[index],
+                record_position(child),
+                little_endian,
+            );
+        }
+        write_u32(
+            &mut bytes,
+            layout.first_root,
+            record_position(self.roots.first().copied()),
+            little_endian,
+        );
+        write_u32(
+            &mut bytes,
+            layout.last_root,
+            record_position(self.roots.last().copied()),
+            little_endian,
+        );
+
+        // Keep the in-memory datasets in step with the bytes: callers read the
+        // offsets back through `file()` and `records()`.
+        self.patch_offsets(&links, &positions);
+        Ok(bytes)
     }
 }
 
@@ -1173,6 +1195,177 @@ fn record_offset(cursor: u64) -> Result<u32, Error> {
             "DICOMDIR record offset {cursor} does not fit the 32-bit UL range"
         ))
     })
+}
+
+/// Byte positions of a DICOMDIR's offset attributes in its own encoding.
+struct EncodedOffsets {
+    /// Absolute offset of every directory-record item header, in sequence order.
+    items: Vec<usize>,
+    /// Absolute offset of each record's next-sibling value.
+    next: Vec<usize>,
+    /// Absolute offset of each record's first-child value.
+    lower: Vec<usize>,
+    /// Absolute offset of the dataset's first and last root values.
+    first_root: usize,
+    last_root: usize,
+}
+
+/// Locates the directory-record items and the four offset attributes in an
+/// encoded DICOMDIR (§12.2).
+///
+/// This is a structural walk, not a byte search: elements are skipped by their
+/// own headers, so a tag-looking value is never mistaken for an element, and an
+/// item nested in a record (an `IconImageSequence`) is skipped with its sequence
+/// instead of counting as a record.
+fn encoded_offsets(
+    bytes: &[u8],
+    dataset_start: usize,
+    little_endian: bool,
+    explicit_vr: bool,
+) -> Option<EncodedOffsets> {
+    let mut cursor = dataset_start;
+    let (mut first_root, mut last_root) = (None, None);
+    let sequence = loop {
+        let (group, element) = read_tag(bytes, cursor, little_endian)?;
+        if (group, element)
+            == (
+                tags::DIR_RECORD_SEQUENCE.group(),
+                tags::DIR_RECORD_SEQUENCE.element(),
+            )
+        {
+            break cursor;
+        }
+        let (length, body, end) = element_span(bytes, cursor, little_endian, explicit_vr)?;
+        // a UL is four bytes; anything else cannot be the offset attribute
+        if length == 4 && group == tags::OFFSET_FIRST_ROOT.group() {
+            if element == tags::OFFSET_FIRST_ROOT.element() {
+                first_root = Some(body);
+            } else if element == tags::OFFSET_LAST_ROOT.element() {
+                last_root = Some(body);
+            }
+        }
+        cursor = end;
+    };
+
+    let (_, mut cursor, sequence_end) = element_span(bytes, sequence, little_endian, explicit_vr)?;
+    let mut items = Vec::new();
+    let mut next = Vec::new();
+    let mut lower = Vec::new();
+    while cursor + 8 <= sequence_end {
+        let (group, element) = read_tag(bytes, cursor, little_endian)?;
+        if (group, element) == (0xFFFE, 0xE0DD) {
+            break; // delimiter of the undefined-length sequence form
+        }
+        if (group, element) != (0xFFFE, 0xE000) {
+            return None;
+        }
+        let (item_next, item_lower, item_end) =
+            record_field_offsets(bytes, cursor, little_endian, explicit_vr)?;
+        items.push(cursor);
+        next.push(item_next);
+        lower.push(item_lower);
+        cursor = item_end;
+    }
+    Some(EncodedOffsets {
+        items,
+        next,
+        lower,
+        first_root: first_root?,
+        last_root: last_root?,
+    })
+}
+
+/// Scans one record item's own elements, returning the value offsets of its
+/// next-sibling and first-child links and the position just past the item.
+///
+/// Nested sequences are skipped by their headers, so a lookalike tag inside an
+/// icon cannot be mistaken for the record's own link.
+fn record_field_offsets(
+    bytes: &[u8],
+    item: usize,
+    little_endian: bool,
+    explicit_vr: bool,
+) -> Option<(usize, usize, usize)> {
+    let length = read_u32(bytes, item + 4, little_endian)?;
+    let defined_end = if length == u32::MAX {
+        None
+    } else {
+        Some((item + 8).checked_add(length as usize)?)
+    };
+    let mut cursor = item + 8;
+    let (mut next, mut lower) = (None, None);
+    loop {
+        if let Some(end) = defined_end {
+            if cursor >= end {
+                break;
+            }
+            if cursor + 8 > end {
+                return None;
+            }
+        }
+        let (group, element) = read_tag(bytes, cursor, little_endian)?;
+        if (group, element) == (0xFFFE, 0xE00D) {
+            cursor += 8;
+            break;
+        }
+        if group == 0xFFFE {
+            return None;
+        }
+        let (length, body, end) = element_span(bytes, cursor, little_endian, explicit_vr)?;
+        if length == 4 && group == tags::OFFSET_NEXT.group() {
+            if element == tags::OFFSET_NEXT.element() {
+                next = Some(body);
+            } else if element == tags::OFFSET_LOWER.element() {
+                lower = Some(body);
+            }
+        }
+        cursor = end;
+    }
+    Some((next?, lower?, cursor))
+}
+
+/// The length, value offset and end offset of the dataset element at `cursor`.
+fn element_span(
+    bytes: &[u8],
+    cursor: usize,
+    little_endian: bool,
+    explicit_vr: bool,
+) -> Option<(u32, usize, usize)> {
+    let (length, body) = if explicit_vr {
+        let vr = [*bytes.get(cursor + 4)?, *bytes.get(cursor + 5)?];
+        if has_long_length_field(&vr) {
+            (read_u32(bytes, cursor + 8, little_endian)?, cursor + 12)
+        } else {
+            let raw: [u8; 2] = bytes.get(cursor + 6..cursor + 8)?.try_into().ok()?;
+            let length = if little_endian {
+                u16::from_le_bytes(raw)
+            } else {
+                u16::from_be_bytes(raw)
+            };
+            (u32::from(length), cursor + 8)
+        }
+    } else {
+        // implicit VR: tag (4) + a 4-byte length for every element
+        (read_u32(bytes, cursor + 4, little_endian)?, cursor + 8)
+    };
+    let end = if length == u32::MAX {
+        // only a sequence uses the undefined length; skip to its delimiter
+        skip_sequence(bytes, body, little_endian)?
+    } else {
+        body.checked_add(length as usize)
+            .filter(|end| *end <= bytes.len())?
+    };
+    Some((length, body, end))
+}
+
+/// Writes a UL value in place, in the byte order the directory was encoded with.
+fn write_u32(bytes: &mut [u8], at: usize, value: u32, little_endian: bool) {
+    let raw = if little_endian {
+        value.to_le_bytes()
+    } else {
+        value.to_be_bytes()
+    };
+    bytes[at..at + 4].copy_from_slice(&raw);
 }
 
 /// Rebuilds the hierarchy from the record offsets (§12.2).
@@ -1517,6 +1710,7 @@ fn has_long_length_field(vr: &[u8; 2]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::io::writer::DicomWriter;
 
     const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
 
@@ -1848,6 +2042,128 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The absolute record positions the old two-pass scheme derived from the
+    /// writer's length calculator. It is the independent oracle for "encode once,
+    /// patch in place": the bytes must carry exactly these values.
+    fn pre_measure_positions(dir: &DicomDirectory) -> Vec<u32> {
+        let options = WriteOptions::default();
+        let syntax = dir.file.dataset.transfer_syntax();
+        let writer = DicomWriter::new(options.clone());
+        let mut ahead = Dataset::new();
+        for item in dir.file.dataset.items() {
+            if item.tag() < &tags::DIR_RECORD_SEQUENCE {
+                ahead.insert_or_update(item.clone());
+            }
+        }
+        let before_sequence = dir.file.encoded_prefix_len(&options).unwrap();
+        let sequence_header = if syntax.is_explicit_vr() { 12 } else { 8 };
+        let mut cursor =
+            before_sequence + writer.dataset_length(&ahead, &syntax).unwrap() + sequence_header;
+        let item_delimiter = if options.explicit_length_sequence_items {
+            0
+        } else {
+            8
+        };
+        let mut positions = Vec::with_capacity(dir.records.len());
+        for record in &dir.records {
+            positions.push(record_offset(cursor).unwrap());
+            cursor += 8 + writer.dataset_length(&record.dataset, &syntax).unwrap() + item_delimiter;
+        }
+        positions
+    }
+
+    /// Asserts every offset read back from `bytes` is the position the pre-measure
+    /// scheme derived for that link, and that the encoded tree is `dir`'s tree.
+    fn assert_patched_offsets(dir: &DicomDirectory, bytes: &[u8], expected: &[u32]) {
+        let reopened = DicomDirectory::from_bytes(bytes).unwrap();
+        assert_eq!(reopened.records().len(), dir.records().len());
+        let children = build_children_map(&dir.records);
+        let mut next_sibling = vec![None; dir.records.len()];
+        for list in children.values() {
+            for pair in list.windows(2) {
+                next_sibling[pair[0]] = Some(pair[1]);
+            }
+        }
+        for pair in dir.roots.windows(2) {
+            next_sibling[pair[0]] = Some(pair[1]);
+        }
+        for (index, record) in reopened.records().iter().enumerate() {
+            let expected_next = next_sibling[index].map_or(0, |target| expected[target]);
+            let expected_lower = children
+                .get(&index)
+                .and_then(|children| children.first())
+                .map_or(0, |&target| expected[target]);
+            assert_eq!(
+                record.dataset.get::<u32>(tags::OFFSET_NEXT).unwrap_or(0),
+                expected_next,
+                "record {index} next offset"
+            );
+            assert_eq!(
+                record.dataset.get::<u32>(tags::OFFSET_LOWER).unwrap_or(0),
+                expected_lower,
+                "record {index} lower offset"
+            );
+        }
+        let dataset = &reopened.file().dataset;
+        assert_eq!(
+            dataset.get::<u32>(tags::OFFSET_FIRST_ROOT).unwrap(),
+            dir.roots.first().map_or(0, |&target| expected[target]),
+            "first root offset"
+        );
+        assert_eq!(
+            dataset.get::<u32>(tags::OFFSET_LAST_ROOT).unwrap(),
+            dir.roots.last().map_or(0, |&target| expected[target]),
+            "last root offset"
+        );
+        assert_eq!(reopened.walk(), dir.walk());
+    }
+
+    #[test]
+    fn one_encode_patches_the_offsets_the_pre_measure_pass_derived() {
+        // Small directory: one patient chain with two image leaves.
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(
+            &instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.5"),
+            "IMG0001",
+        )
+        .unwrap();
+        dir.add_file(
+            &instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.6"),
+            "IMG0002",
+        )
+        .unwrap();
+        let bytes = dir.to_bytes().unwrap();
+        let expected = pre_measure_positions(&dir);
+        assert_patched_offsets(&dir, &bytes, &expected);
+
+        // Larger directory whose leaves carry icons: the nested items must not be
+        // counted as records and must not shift the patched offsets.
+        use crate::media::icon::BasicIconGenerator;
+        let mut with_icons = DicomDirectory::new("MYFS");
+        for index in 0..3u32 {
+            with_icons
+                .add_file_with_icon(
+                    &image_instance("P1", "1.2.3", "1.2.3.4", &format!("1.2.3.4.{}", index + 5)),
+                    format!("IMG{index:04}"),
+                    &BasicIconGenerator,
+                )
+                .unwrap();
+        }
+        let bytes = with_icons.to_bytes().unwrap();
+        let expected = pre_measure_positions(&with_icons);
+        assert_patched_offsets(&with_icons, &bytes, &expected);
+
+        // The real 80-record fixture written by another implementation: the
+        // re-encoded offsets must again be the ones the pre-measure scheme
+        // derived from the writer's own layout.
+        let path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests-data/media/DICOMDIR");
+        let mut fixture = DicomDirectory::open(&path).unwrap();
+        let bytes = fixture.to_bytes().unwrap();
+        let expected = pre_measure_positions(&fixture);
+        assert_patched_offsets(&fixture, &bytes, &expected);
     }
 
     #[test]
@@ -2265,9 +2581,17 @@ mod tests {
             .unwrap();
         }
         let record_count = dir.records().len();
-        // rebuild while readable, then deflate the dataset: the stored offsets
-        // still name the uncompressed layout the scan cannot find again
+        // rebuild while readable, write the positions the old scheme derived,
+        // then deflate the dataset: the stored offsets still name the
+        // uncompressed layout the scan cannot find again
         dir.rebuild().unwrap();
+        let positions = pre_measure_positions(&dir);
+        let links = dir.links();
+        assert!(
+            links.iter().any(|&(next, _)| next.is_some()),
+            "the deflated test must store at least one nonzero link"
+        );
+        dir.patch_offsets(&links, &positions);
         dir.file
             .dataset
             .set_transfer_syntax(syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone());
