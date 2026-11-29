@@ -927,24 +927,16 @@ impl ContentItem {
     }
 
     pub fn value_type(&self) -> Option<ValueType> {
-        self.dataset
-            .try_get_str(tags::VALUE_TYPE)
-            .and_then(|s| ValueType::parse(&s))
+        value_type_of(&self.dataset)
     }
 
     pub fn relationship(&self) -> Option<Relationship> {
-        self.dataset
-            .try_get_str(tags::RELATIONSHIP_TYPE)
-            .and_then(|s| Relationship::parse(&s))
+        relationship_of(&self.dataset)
     }
 
     /// The concept name code, when present.
     pub fn concept_name(&self) -> Option<CodeItem> {
-        let sequence = self.dataset.try_get_sequence(tags::CONCEPT_NAME)?;
-        sequence
-            .items()
-            .first()
-            .and_then(|item| CodeItem::read_from(item).ok())
+        concept_name_of(&self.dataset)
     }
 
     /// The text value, if this is a TEXT item.
@@ -1010,45 +1002,12 @@ impl ContentItem {
 
     /// The SCOORD value of a SCOORD item (PS3.3 C.18.6).
     pub fn scoord_value(&self) -> Option<SpatialCoordinates> {
-        let graphic_type = GraphicType::parse(&self.dataset.try_get_str(tags::GRAPHIC_TYPE)?)?;
-        let values = self.numbers(tags::GRAPHIC_DATA)?;
-        // a trailing half-pair is corrupt data: refusing it beats silently
-        // dropping the last coordinate
-        if !values.len().is_multiple_of(2) {
-            return None;
-        }
-        Some(SpatialCoordinates {
-            graphic_type,
-            points: values
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| (pair[0], pair[1]))
-                .collect(),
-        })
+        scoord_value_of(&self.dataset)
     }
 
     /// The SCOORD3D value of a SCOORD3D item (PS3.3 C.18.9).
     pub fn scoord3d_value(&self) -> Option<SpatialCoordinates3D> {
-        let graphic_type = GraphicType3D::parse(&self.dataset.try_get_str(tags::GRAPHIC_TYPE)?)?;
-        let values = self.numbers(tags::GRAPHIC_DATA)?;
-        // a trailing partial triplet is corrupt data: refuse it rather than
-        // dropping the last point
-        if !values.len().is_multiple_of(3) {
-            return None;
-        }
-        Some(SpatialCoordinates3D {
-            graphic_type,
-            points: values
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|triplet| (triplet[0], triplet[1], triplet[2]))
-                .collect(),
-            frame_of_reference_uid: self
-                .dataset
-                .try_get_str(tags::REFERENCED_FRAME_OF_REFERENCE_UID)?,
-        })
+        scoord3d_value_of(&self.dataset)
     }
 
     /// The TCOORD value of a TCOORD item (PS3.3 C.18.7).
@@ -1056,88 +1015,13 @@ impl ContentItem {
     /// Exactly one of the three reference lists is required, so an item carrying
     /// two of them is malformed rather than ambiguously readable.
     pub fn tcoord_value(&self) -> Option<TemporalCoordinates> {
-        let range_type =
-            TemporalRangeType::parse(&self.dataset.try_get_str(tags::TEMPORAL_RANGE_TYPE)?)?;
-        let present = [
-            tags::REFERENCED_SAMPLE_POSITIONS,
-            tags::REFERENCED_TIME_OFFSETS,
-            tags::REFERENCED_DATE_TIME,
-        ]
-        .into_iter()
-        .filter(|tag| self.dataset.contains(tag))
-        .count();
-        if present != 1 {
-            return None;
-        }
-        let range = if self.dataset.contains(&tags::REFERENCED_SAMPLE_POSITIONS) {
-            TemporalRange::SamplePositions(
-                self.numbers(tags::REFERENCED_SAMPLE_POSITIONS)?
-                    .into_iter()
-                    .map(unsigned::<u32>)
-                    .collect::<Option<Vec<u32>>>()?,
-            )
-        } else if let Some(text) = self.dataset.try_get_str(tags::REFERENCED_TIME_OFFSETS) {
-            let mut offsets = Vec::new();
-            for part in text.split('\\') {
-                offsets.push(crate::model::person_name::parse_ds(part).ok()?);
-            }
-            TemporalRange::TimeOffsets(offsets)
-        } else {
-            let text = self.dataset.try_get_str(tags::REFERENCED_DATE_TIME)?;
-            TemporalRange::DateTimes(text.split('\\').map(str::to_string).collect())
-        };
-        Some(TemporalCoordinates { range_type, range })
+        tcoord_value_of(&self.dataset)
     }
 
     /// Channel selections grouped by their referenced SOP, preserving their identity.
     /// `None` means a malformed reference or channel list.
     pub fn waveform_references(&self) -> Option<Vec<WaveformReference>> {
-        let sequence = self
-            .dataset
-            .try_get_sequence(tags::REFERENCED_SOP_SEQUENCE)?;
-        sequence
-            .items()
-            .iter()
-            .map(|dataset| {
-                let reference = ReferencedSop::read_from(dataset).ok()?;
-                let mut channels = Vec::new();
-                if dataset.contains(&tags::REFERENCED_WAVEFORM_CHANNELS) {
-                    let element = dataset
-                        .get_element(tags::REFERENCED_WAVEFORM_CHANNELS)
-                        .ok()?;
-                    if element.vr() != Vr::Us {
-                        return None;
-                    }
-                    if let crate::model::element::ElementValue::Bytes(buffer) = element.value() {
-                        if !buffer.size().is_multiple_of(4) {
-                            return None;
-                        }
-                    }
-                    let count = dataset
-                        .value_count(&tags::REFERENCED_WAVEFORM_CHANNELS)
-                        .ok()?;
-                    if count == 0 || !count.is_multiple_of(2) {
-                        return None;
-                    }
-                    for index in (0..count).step_by(2) {
-                        let group = dataset
-                            .get_at::<u16>(&tags::REFERENCED_WAVEFORM_CHANNELS, index)
-                            .ok()?;
-                        let channel = dataset
-                            .get_at::<u16>(&tags::REFERENCED_WAVEFORM_CHANNELS, index + 1)
-                            .ok()?;
-                        if group == 0 {
-                            return None;
-                        }
-                        channels.push((group, channel));
-                    }
-                }
-                Some(WaveformReference {
-                    reference,
-                    channels,
-                })
-            })
-            .collect()
+        waveform_references_of(&self.dataset)
     }
 
     /// All channel pairs flattened across references. Use [`Self::waveform_references`]
@@ -1189,75 +1073,13 @@ impl ContentItem {
         })
     }
 
-    /// Whether the item carries the value its ValueType requires (§12.3).
-    ///
-    /// A CONTAINER needs no value tag (children are optional), but every
-    /// sequence-valued item needs a non-empty sequence, since an empty one
-    /// carries nothing.
-    pub(crate) fn has_value(&self, value_type: ValueType) -> bool {
-        let has = |tag: crate::model::tag::Tag| self.dataset.contains(&tag);
-        let has_items = |tag: crate::model::tag::Tag| {
-            self.dataset.value_count(&tag).is_ok_and(|count| count > 0)
-        };
-        match value_type {
-            ValueType::Container => true,
-            ValueType::Text => has(tags::TEXT_VALUE),
-            ValueType::Code => has_items(tags::CONCEPT_CODE_SEQUENCE),
-            // Table C.18.1-1 makes MeasuredValueSequence Type 2: present, but
-            // legitimately empty when the value is unknown or a failure
-            ValueType::Num => has(tags::MEASURED_VALUE_SEQUENCE),
-            ValueType::PersonName => has(tags::PERSON_NAME),
-            ValueType::Date => has(tags::DATE),
-            ValueType::Time => has(tags::TIME),
-            ValueType::DateTime => has(tags::DATE_TIME),
-            ValueType::UidRef => has(tags::UID),
-            ValueType::Composite | ValueType::Image | ValueType::Waveform => {
-                has_items(tags::REFERENCED_SOP_SEQUENCE)
-            }
-            ValueType::Scoord => has(tags::GRAPHIC_DATA) && has(tags::GRAPHIC_TYPE),
-            ValueType::Scoord3D => {
-                has(tags::GRAPHIC_DATA)
-                    && has(tags::GRAPHIC_TYPE)
-                    && has(tags::REFERENCED_FRAME_OF_REFERENCE_UID)
-            }
-            ValueType::Tcoord => {
-                let lists = [
-                    tags::REFERENCED_SAMPLE_POSITIONS,
-                    tags::REFERENCED_TIME_OFFSETS,
-                    tags::REFERENCED_DATE_TIME,
-                ]
-                .into_iter()
-                .filter(|tag| self.dataset.contains(tag))
-                .count();
-                has(tags::TEMPORAL_RANGE_TYPE) && lists == 1
-            }
-        }
-    }
-
-    /// Every value of a numeric element as `f64` (FL/UL/US/...).
-    fn numbers(&self, tag: crate::model::tag::Tag) -> Option<Vec<f64>> {
-        let count = self.dataset.value_count(&tag).ok()?;
-        let mut values = Vec::with_capacity(count);
-        for index in 0..count {
-            values.push(self.dataset.get_at::<f64>(&tag, index).ok()?);
-        }
-        Some(values)
-    }
-
     /// The children of a container, read from ContentSequence (§12.3).
     pub fn children(&self) -> Vec<ContentItem> {
-        self.dataset
-            .try_get_sequence(tags::CONTENT_SEQUENCE)
-            .map(|sequence| {
-                sequence
-                    .items()
-                    .iter()
-                    .map(|item| ContentItem {
-                        dataset: item.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        children_of(&self.dataset)
+            .iter()
+            .cloned()
+            .map(ContentItem::from_dataset)
+            .collect()
     }
 
     /// Appends a child item to a container's ContentSequence (§12.3).
@@ -1293,6 +1115,217 @@ impl ContentItem {
         dataset.insert_sequence(tags::CONCEPT_NAME).push(concept);
         ContentItem { dataset }
     }
+}
+
+// Borrowed readers over a content-item dataset. Validation walks a whole tree,
+// so it uses these instead of [`ContentItem::children`], which owns (and deep
+// clones) every child.
+
+/// Reads the ValueType (0040,A040) of a content-item dataset (PS3.3 C.18.1).
+pub(crate) fn value_type_of(dataset: &Dataset) -> Option<ValueType> {
+    dataset
+        .try_get_str(tags::VALUE_TYPE)
+        .and_then(|s| ValueType::parse(&s))
+}
+
+/// Reads the RelationshipType (0040,A010) of a content-item dataset.
+pub(crate) fn relationship_of(dataset: &Dataset) -> Option<Relationship> {
+    dataset
+        .try_get_str(tags::RELATIONSHIP_TYPE)
+        .and_then(|s| Relationship::parse(&s))
+}
+
+/// Reads the ConceptNameCodeSequence (0040,A043) of a content-item dataset.
+pub(crate) fn concept_name_of(dataset: &Dataset) -> Option<CodeItem> {
+    let sequence = dataset.try_get_sequence(tags::CONCEPT_NAME)?;
+    sequence
+        .items()
+        .first()
+        .and_then(|item| CodeItem::read_from(item).ok())
+}
+
+/// Whether the dataset carries the value `value_type` requires (§12.3).
+///
+/// A CONTAINER needs no value tag (children are optional), but every
+/// sequence-valued item needs a non-empty sequence, since an empty one carries
+/// nothing.
+pub(crate) fn has_value_of(dataset: &Dataset, value_type: ValueType) -> bool {
+    let has = |tag: crate::model::tag::Tag| dataset.contains(&tag);
+    let has_items =
+        |tag: crate::model::tag::Tag| dataset.value_count(&tag).is_ok_and(|count| count > 0);
+    match value_type {
+        ValueType::Container => true,
+        ValueType::Text => has(tags::TEXT_VALUE),
+        ValueType::Code => has_items(tags::CONCEPT_CODE_SEQUENCE),
+        // Table C.18.1-1 makes MeasuredValueSequence Type 2: present, but
+        // legitimately empty when the value is unknown or a failure
+        ValueType::Num => has(tags::MEASURED_VALUE_SEQUENCE),
+        ValueType::PersonName => has(tags::PERSON_NAME),
+        ValueType::Date => has(tags::DATE),
+        ValueType::Time => has(tags::TIME),
+        ValueType::DateTime => has(tags::DATE_TIME),
+        ValueType::UidRef => has(tags::UID),
+        ValueType::Composite | ValueType::Image | ValueType::Waveform => {
+            has_items(tags::REFERENCED_SOP_SEQUENCE)
+        }
+        ValueType::Scoord => has(tags::GRAPHIC_DATA) && has(tags::GRAPHIC_TYPE),
+        ValueType::Scoord3D => {
+            has(tags::GRAPHIC_DATA)
+                && has(tags::GRAPHIC_TYPE)
+                && has(tags::REFERENCED_FRAME_OF_REFERENCE_UID)
+        }
+        ValueType::Tcoord => {
+            let lists = [
+                tags::REFERENCED_SAMPLE_POSITIONS,
+                tags::REFERENCED_TIME_OFFSETS,
+                tags::REFERENCED_DATE_TIME,
+            ]
+            .into_iter()
+            .filter(|tag| dataset.contains(tag))
+            .count();
+            has(tags::TEMPORAL_RANGE_TYPE) && lists == 1
+        }
+    }
+}
+
+/// Every value of a numeric element as `f64` (FL/UL/US/...).
+fn numbers(dataset: &Dataset, tag: crate::model::tag::Tag) -> Option<Vec<f64>> {
+    let count = dataset.value_count(&tag).ok()?;
+    let mut values = Vec::with_capacity(count);
+    for index in 0..count {
+        values.push(dataset.get_at::<f64>(&tag, index).ok()?);
+    }
+    Some(values)
+}
+
+/// The SCOORD value of a SCOORD dataset (PS3.3 C.18.6).
+pub(crate) fn scoord_value_of(dataset: &Dataset) -> Option<SpatialCoordinates> {
+    let graphic_type = GraphicType::parse(&dataset.try_get_str(tags::GRAPHIC_TYPE)?)?;
+    let values = numbers(dataset, tags::GRAPHIC_DATA)?;
+    // a trailing half-pair is corrupt data: refusing it beats silently dropping
+    // the last coordinate
+    if !values.len().is_multiple_of(2) {
+        return None;
+    }
+    Some(SpatialCoordinates {
+        graphic_type,
+        points: values
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| (pair[0], pair[1]))
+            .collect(),
+    })
+}
+
+/// The SCOORD3D value of a SCOORD3D dataset (PS3.3 C.18.9).
+pub(crate) fn scoord3d_value_of(dataset: &Dataset) -> Option<SpatialCoordinates3D> {
+    let graphic_type = GraphicType3D::parse(&dataset.try_get_str(tags::GRAPHIC_TYPE)?)?;
+    let values = numbers(dataset, tags::GRAPHIC_DATA)?;
+    // a trailing partial triplet is corrupt data: refuse it rather than dropping
+    // the last point
+    if !values.len().is_multiple_of(3) {
+        return None;
+    }
+    Some(SpatialCoordinates3D {
+        graphic_type,
+        points: values
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|triplet| (triplet[0], triplet[1], triplet[2]))
+            .collect(),
+        frame_of_reference_uid: dataset.try_get_str(tags::REFERENCED_FRAME_OF_REFERENCE_UID)?,
+    })
+}
+
+/// The TCOORD value of a TCOORD dataset (PS3.3 C.18.7).
+///
+/// Exactly one of the three reference lists is required, so a dataset carrying
+/// two of them is malformed rather than ambiguously readable.
+pub(crate) fn tcoord_value_of(dataset: &Dataset) -> Option<TemporalCoordinates> {
+    let range_type = TemporalRangeType::parse(&dataset.try_get_str(tags::TEMPORAL_RANGE_TYPE)?)?;
+    let present = [
+        tags::REFERENCED_SAMPLE_POSITIONS,
+        tags::REFERENCED_TIME_OFFSETS,
+        tags::REFERENCED_DATE_TIME,
+    ]
+    .into_iter()
+    .filter(|tag| dataset.contains(tag))
+    .count();
+    if present != 1 {
+        return None;
+    }
+    let range = if dataset.contains(&tags::REFERENCED_SAMPLE_POSITIONS) {
+        TemporalRange::SamplePositions(
+            numbers(dataset, tags::REFERENCED_SAMPLE_POSITIONS)?
+                .into_iter()
+                .map(unsigned::<u32>)
+                .collect::<Option<Vec<u32>>>()?,
+        )
+    } else if let Some(text) = dataset.try_get_str(tags::REFERENCED_TIME_OFFSETS) {
+        let mut offsets = Vec::new();
+        for part in text.split('\\') {
+            offsets.push(crate::model::person_name::parse_ds(part).ok()?);
+        }
+        TemporalRange::TimeOffsets(offsets)
+    } else {
+        let text = dataset.try_get_str(tags::REFERENCED_DATE_TIME)?;
+        TemporalRange::DateTimes(text.split('\\').map(str::to_string).collect())
+    };
+    Some(TemporalCoordinates { range_type, range })
+}
+
+/// The channel selections of a WAVEFORM dataset, grouped by referenced SOP.
+pub(crate) fn waveform_references_of(dataset: &Dataset) -> Option<Vec<WaveformReference>> {
+    let sequence = dataset.try_get_sequence(tags::REFERENCED_SOP_SEQUENCE)?;
+    sequence
+        .items()
+        .iter()
+        .map(|item| {
+            let reference = ReferencedSop::read_from(item).ok()?;
+            let mut channels = Vec::new();
+            if item.contains(&tags::REFERENCED_WAVEFORM_CHANNELS) {
+                let element = item.get_element(tags::REFERENCED_WAVEFORM_CHANNELS).ok()?;
+                if element.vr() != Vr::Us {
+                    return None;
+                }
+                if let crate::model::element::ElementValue::Bytes(buffer) = element.value() {
+                    if !buffer.size().is_multiple_of(4) {
+                        return None;
+                    }
+                }
+                let count = item.value_count(&tags::REFERENCED_WAVEFORM_CHANNELS).ok()?;
+                if count == 0 || !count.is_multiple_of(2) {
+                    return None;
+                }
+                for index in (0..count).step_by(2) {
+                    let group = item
+                        .get_at::<u16>(&tags::REFERENCED_WAVEFORM_CHANNELS, index)
+                        .ok()?;
+                    let channel = item
+                        .get_at::<u16>(&tags::REFERENCED_WAVEFORM_CHANNELS, index + 1)
+                        .ok()?;
+                    if group == 0 {
+                        return None;
+                    }
+                    channels.push((group, channel));
+                }
+            }
+            Some(WaveformReference {
+                reference,
+                channels,
+            })
+        })
+        .collect()
+}
+
+/// The child datasets of a container, borrowed from its ContentSequence.
+pub(crate) fn children_of(dataset: &Dataset) -> &[Dataset] {
+    dataset
+        .try_get_sequence(tags::CONTENT_SEQUENCE)
+        .map(|sequence| sequence.items())
+        .unwrap_or_default()
 }
 
 /// Writes a binary VR value from little-endian bytes (the in-memory order the

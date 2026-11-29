@@ -301,10 +301,11 @@ header is cut by the item boundary keeps the following element instead of consum
   This operation is for pixel replacement on files whose metadata has already
   been prepared for the output.
 - A file without `(0002,0010)` transfer syntax (a bare dataset) is probed: the first **two** element
-  headers are validated under the candidate syntaxes, little endian first (ACR-NEMA 2.0 big endian first).
-  One header is ambiguous — a `UL`/`OW` value whose bytes read the same under both byte orders, or a
-  zero-length element such as a group length — so the second header is what tells a big-endian file from a
-  little-endian one instead of committing to a wrong byte order from a single field.
+  headers are validated under the candidate syntaxes, little endian first. One header is ambiguous — a
+  `UL`/`OW` value whose bytes read the same under both byte orders, or a zero-length element such as a
+  group length — so the second header is what tells a big-endian file from a little-endian one instead of
+  committing to a wrong byte order from a single field. (An ACR-NEMA recognition code is assigned only
+  after that parse, so it does not choose the probe order.)
 
 ---
 
@@ -547,7 +548,8 @@ client/server. One tokio task per association. Locks must not be held across `.a
   tolerated only for C-ECHO, and a response dataset on the wrong context is a protocol error.
 - A peer cannot hold an association by stalling *inside* a message: while a command still awaits its
   dataset, or a command/dataset PDU sequence is only partly received, the wait for the next PDU is
-  bounded by `progress_timeout` (default 60 s; `None` disables it). The bound is per PDU, so a slow but
+  bounded by `progress_timeout` (`ServerOptions::progress_timeout` /
+  `ClientOptions::progress_timeout`; default 60 s, `None` disables it). The bound is per PDU, so a slow but
   progressing transfer is never cut off, and an idle association stays unbounded. The stalled
   association is ended with A-ABORT.
 - TLS client trust is platform-first: with no CA bundle the client trusts the OS root store
@@ -573,9 +575,11 @@ client/server. One tokio task per association. Locks must not be held across `.a
   Exactly one of the three carriers may be present; `InlineBinary` is rejected for a text VR, and a
   `BulkDataURI` must be non-empty. When a provider supplies a value it is consulted for every
   allow-listed VR (including DS), so a provided value is not silently re-derived.
-- The writer refuses a value that is only a `BulkDataURI` (nobody hosts those bytes for a DICOM file),
-  a duplicate `(group,element)`, and non-ASCII text with no declared charset; those are typed errors
-  rather than zero-length or `?`-masked output.
+- The **DICOM file writer** (not the JSON writer) refuses a value that is only a `BulkDataURI` (nobody
+  hosts those bytes for a DICOM file), a duplicate `(group,element)`, and non-ASCII text with no declared
+  charset; those are typed errors rather than zero-length or `?`-masked output. The file writer rejects
+  two values for one `(group,element)` wire tag, including a creator-less and a creator-bound key; the
+  JSON writer re-checks key collisions so its output never emits a duplicate key.
 - Native XML (PS3.19) carries `xml:space="preserve"` on the root and never encodes Group Length.
 - A private data element is written as `gggg00ee` with its `privateCreator` attribute; one without a
   creator is an error. A `<Fragment>` has no Native XML representation and is a typed error.

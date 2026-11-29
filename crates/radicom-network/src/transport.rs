@@ -13,6 +13,23 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// The 6-byte PDU header: type, reserved, length.
 pub const HEADER_LEN: usize = 6;
 
+/// The typed error a stalled peer produces (§11.4).
+///
+/// Shared by the SCP and the SCU so both report the same failure for a peer that
+/// stops in the middle of a message, and so the SCU can recognise the error and
+/// end the association with A-ABORT.
+pub(crate) const PROGRESS_STALL: &str = "peer stalled inside an unfinished message";
+
+/// [`PROGRESS_STALL`] as the protocol error both sides return (§11.4).
+pub(crate) fn progress_stall_error() -> NetworkError {
+    NetworkError::protocol(PROGRESS_STALL)
+}
+
+/// True for an error produced by [`progress_stall_error`].
+pub(crate) fn is_progress_stall(error: &NetworkError) -> bool {
+    matches!(error, NetworkError::Protocol(message) if *message == PROGRESS_STALL)
+}
+
 #[cfg(test)]
 mod body_boundary_regression {
     use super::*;
@@ -362,7 +379,20 @@ pub struct PduReader {
     /// The largest PDU variable field this side will accept: the configured
     /// (clamped) `max_pdu_length` we advertised as Maximum-length-received.
     max_pdu: u32,
+    /// Bounds one socket read that starts with a frame partly buffered (§11.4).
+    ///
+    /// A peer that sends half a PDU header and then stops would otherwise park
+    /// the association inside a socket read that never returns. The bound is per
+    /// read, so a slow but progressing frame is never cut off, and the first
+    /// read of an idle association stays unbounded.
+    progress_timeout: Option<Duration>,
 }
+
+/// Bytes reserved when the frame buffer has no spare capacity.
+///
+/// One read's worth: the buffer then grows by doubling from here, so a large
+/// PDU costs a handful of reallocations instead of one per `read` chunk.
+const FRAME_GROWTH: usize = 8 * 1024;
 
 impl Default for PduReader {
     fn default() -> Self {
@@ -376,6 +406,7 @@ impl PduReader {
             buf: bytes::BytesMut::new(),
             deferred: None,
             max_pdu: MAX_PDU_SIZE,
+            progress_timeout: None,
         }
     }
 
@@ -390,10 +421,24 @@ impl PduReader {
             buf: bytes::BytesMut::new(),
             deferred: None,
             max_pdu,
+            progress_timeout: None,
         }
     }
 
+    /// Bounds each read that starts with a partial frame already buffered.
+    ///
+    /// On expiry the read fails with [`PROGRESS_STALL`]; a caller that ends the
+    /// association on it must send A-ABORT (§11.4). `None` leaves reads
+    /// unbounded, which is what the SCP's own `progress_timeout` wrapper wants.
+    pub(crate) fn with_progress_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.progress_timeout = timeout;
+        self
+    }
+
     /// Reads one PDU, buffering across cancellation (§11.2, review #13).
+    ///
+    /// Each read fills the buffer's spare capacity directly, so a PDU is read
+    /// once instead of through a fixed-size chunk that is copied into `buf`.
     pub async fn read_pdu<R: AsyncRead + Unpin>(&mut self, reader: &mut R) -> Result<Option<Pdu>> {
         if let Some(pdu) = self.deferred.take() {
             return pdu.map(Some);
@@ -402,10 +447,24 @@ impl PduReader {
             if let Some(pdu) = self.take_frame()? {
                 return Ok(Some(pdu));
             }
-            let mut chunk = [0u8; 8192];
-            // `AsyncReadExt::read` is cancel safe: a dropped future consumes
-            // nothing, so the partial frame in `buf` stays valid.
-            let n = reader.read(&mut chunk).await.map_err(NetworkError::Io)?;
+            // The bytes of a partly received frame are in flight: bound the read
+            // that waits for the rest of it (§11.4).
+            let partial = !self.buf.is_empty();
+            if self.buf.capacity() == self.buf.len() {
+                self.buf.reserve(FRAME_GROWTH);
+            }
+            // `read_buf` is cancel safe: a dropped future consumes nothing, so
+            // the partial frame in `buf` stays valid. It appends into the spare
+            // capacity, so the received bytes are never copied a second time.
+            let read = reader.read_buf(&mut self.buf);
+            let n = match self.progress_timeout {
+                Some(limit) if partial => match tokio::time::timeout(limit, read).await {
+                    Ok(result) => result,
+                    Err(_) => return Err(progress_stall_error()),
+                },
+                _ => read.await,
+            }
+            .map_err(NetworkError::Io)?;
             if n == 0 {
                 if self.buf.is_empty() {
                     return Ok(None);
@@ -415,7 +474,6 @@ impl PduReader {
                     "early eof inside a PDU frame",
                 )));
             }
-            self.buf.extend_from_slice(&chunk[..n]);
         }
     }
 
@@ -807,6 +865,89 @@ mod tests {
             None,
             "clean eof after the last frame"
         );
+    }
+
+    #[tokio::test]
+    async fn a_partly_received_pdu_is_bounded_by_the_progress_timeout() {
+        // §11.4: a peer that sends half a PDU and stops must not hold the
+        // association; the framer bounds the read that waits for the rest and
+        // keeps the received bytes so the frame can still be completed.
+        let pdu = Pdu::PData(PData {
+            pdvs: vec![Pdv {
+                context_id: 1,
+                is_command: true,
+                is_last: true,
+                data: vec![9u8; 10].into(),
+            }],
+        });
+        let wire = pdu::encode(&pdu).unwrap();
+        let (mut sender, mut receiver) = duplex(64);
+        sender.write_all(&wire[..8]).await.unwrap();
+        let mut framer = PduReader::new().with_progress_timeout(Some(Duration::from_millis(50)));
+        let error = framer
+            .read_pdu(&mut receiver)
+            .await
+            .expect_err("the rest of the frame never arrives");
+        assert!(
+            is_progress_stall(&error),
+            "the stall is the typed progress error: {error:?}"
+        );
+        sender.write_all(&wire[8..]).await.unwrap();
+        assert_eq!(
+            framer.read_pdu(&mut receiver).await.unwrap(),
+            Some(pdu),
+            "the partly received frame is not lost"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_large_multi_pdv_p_data_frame_is_framed_exactly_as_before() {
+        // Reading straight into the buffer's spare capacity must not change
+        // framing: a 256 KiB P-DATA with four PDVs keeps its boundaries, context
+        // ids, flags and order even when the socket delivers it in small pieces.
+        // Each PDV costs 6 bytes of framing (4-byte length, context id, control).
+        let last = MAX_PDU_SIZE as usize - (6 * 4 + 8 + 65536 + 65536);
+        let pdu = Pdu::PData(PData {
+            pdvs: vec![
+                Pdv {
+                    context_id: 1,
+                    is_command: true,
+                    is_last: false,
+                    data: vec![0x11; 8].into(),
+                },
+                Pdv {
+                    context_id: 1,
+                    is_command: false,
+                    is_last: false,
+                    data: vec![0x22; 65536].into(),
+                },
+                Pdv {
+                    context_id: 3,
+                    is_command: false,
+                    is_last: false,
+                    data: vec![0x33; 65536].into(),
+                },
+                Pdv {
+                    context_id: 3,
+                    is_command: false,
+                    is_last: true,
+                    data: vec![0x44; last].into(),
+                },
+            ],
+        });
+        let wire = pdu::encode(&pdu).unwrap();
+        assert_eq!(
+            wire.len(),
+            HEADER_LEN + MAX_PDU_SIZE as usize,
+            "the frame fills the receive ceiling"
+        );
+        let (mut sender, mut receiver) = duplex(4096);
+        let writer = tokio::spawn(async move {
+            sender.write_all(&wire).await.unwrap();
+        });
+        let mut framer = PduReader::with_max_pdu(MAX_PDU_SIZE);
+        assert_eq!(framer.read_pdu(&mut receiver).await.unwrap(), Some(pdu));
+        writer.await.unwrap();
     }
 
     #[tokio::test]

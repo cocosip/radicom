@@ -12,8 +12,10 @@ use crate::model::tag::Tag;
 use crate::model::vr::Vr;
 use crate::sr::code_item::CodeItem;
 use crate::sr::content_item::{
-    tags, ContentItem, MeasuredValue, ReferencedSop, SpatialCoordinates, SpatialCoordinates3D,
-    TemporalCoordinates, ValueType,
+    children_of, concept_name_of, has_value_of, relationship_of, scoord3d_value_of,
+    scoord_value_of, tags, tcoord_value_of, value_type_of, waveform_references_of, ContentItem,
+    MeasuredValue, ReferencedSop, SpatialCoordinates, SpatialCoordinates3D, TemporalCoordinates,
+    ValueType,
 };
 use std::path::Path;
 
@@ -353,7 +355,7 @@ impl StructuredReport {
             0,
             None,
         )?;
-        for (index, item) in self.content_items().iter().enumerate() {
+        for (index, item) in children_of(dataset).iter().enumerate() {
             validate_item(item, dataset, &[1, index as u32 + 1])?;
         }
         Ok(())
@@ -482,21 +484,18 @@ fn concept_name_required(value_type: ValueType) -> bool {
 /// each one needs a RelationshipType, the concept name the standard makes
 /// conditional and the value its ValueType requires. Any item may carry children
 /// (Table C.17-6), and a CONTAINER must state its ContinuityOfContent.
-fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(), Error> {
-    required_text(item.dataset(), tags::RELATIONSHIP_TYPE, Vr::Cs)
+fn validate_item(item: &Dataset, root: &Dataset, path: &[u32]) -> Result<(), Error> {
+    required_text(item, tags::RELATIONSHIP_TYPE, Vr::Cs)
         .map_err(|error| invalid(format!("invalid RelationshipType: {error}")))?;
     // Table C.17-6: a by-reference target carries only a RelationshipType and the
     // identifier of the target item - no ValueType, concept name or value.
-    if item
-        .dataset()
-        .contains(&tags::REFERENCED_CONTENT_ITEM_IDENTIFIER)
-    {
-        if item.relationship().is_none() {
+    if item.contains(&tags::REFERENCED_CONTENT_ITEM_IDENTIFIER) {
+        if relationship_of(item).is_none() {
             return Err(invalid(
                 "a by-reference content item lacks a RelationshipType".into(),
             ));
         }
-        let dataset = item.dataset();
+        let dataset = item;
         for field in dataset.items() {
             if field.tag() != &tags::RELATIONSHIP_TYPE
                 && field.tag() != &tags::REFERENCED_CONTENT_ITEM_IDENTIFIER
@@ -534,23 +533,22 @@ fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(),
         }
         return Ok(());
     }
-    let value_type = item
-        .value_type()
+    let value_type = value_type_of(item)
         .ok_or_else(|| invalid("a content item lacks a known ValueType".into()))?;
-    required_text(item.dataset(), tags::VALUE_TYPE, Vr::Cs)?;
+    required_text(item, tags::VALUE_TYPE, Vr::Cs)?;
     let name = value_type.as_str();
-    if concept_name_required(value_type) && item.concept_name().is_none() {
+    if concept_name_required(value_type) && concept_name_of(item).is_none() {
         return Err(invalid(format!(
             "a {name} item lacks a ConceptNameCodeSequence"
         )));
     }
-    if item.relationship().is_none() {
+    if relationship_of(item).is_none() {
         return Err(invalid(format!("a {name} item lacks a RelationshipType")));
     }
-    if !item.has_value(value_type) {
+    if !has_value_of(item, value_type) {
         return Err(invalid(format!("a {name} item lacks its value tag")));
     }
-    let dataset = item.dataset();
+    let dataset = item;
     if dataset.contains(&tags::CONCEPT_NAME) {
         validate_code_sequence(dataset, tags::CONCEPT_NAME)?;
     }
@@ -598,7 +596,7 @@ fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(),
             }
             if value_type == ValueType::Waveform
                 && (dataset.contains(&tags::REFERENCED_WAVEFORM_CHANNELS)
-                    || item.waveform_references().is_none())
+                    || waveform_references_of(dataset).is_none())
             {
                 return Err(invalid("malformed WAVEFORM channels".into()));
             }
@@ -614,9 +612,8 @@ fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(),
                     required_numeric(dataset, tag, vr)?;
                 }
             }
-            let value = item
-                .tcoord_value()
-                .ok_or_else(|| invalid("malformed TCOORD".into()))?;
+            let value =
+                tcoord_value_of(dataset).ok_or_else(|| invalid("malformed TCOORD".into()))?;
             TemporalCoordinates::new(value.range_type, value.range)?;
         }
         _ => {}
@@ -628,8 +625,7 @@ fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(),
         ValueType::Scoord => {
             required_text(dataset, tags::GRAPHIC_TYPE, Vr::Cs)?;
             required_numeric(dataset, tags::GRAPHIC_DATA, Vr::Fl)?;
-            let value = item
-                .scoord_value()
+            let value = scoord_value_of(dataset)
                 .ok_or_else(|| invalid("a SCOORD item has malformed GraphicData".into()))?;
             SpatialCoordinates::new(value.graphic_type, &value.points)?;
         }
@@ -637,8 +633,7 @@ fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(),
             required_text(dataset, tags::GRAPHIC_TYPE, Vr::Cs)?;
             required_text(dataset, tags::REFERENCED_FRAME_OF_REFERENCE_UID, Vr::Ui)?;
             required_numeric(dataset, tags::GRAPHIC_DATA, Vr::Fl)?;
-            let value = item
-                .scoord3d_value()
+            let value = scoord3d_value_of(dataset)
                 .ok_or_else(|| invalid("a SCOORD3D item has malformed GraphicData".into()))?;
             SpatialCoordinates3D::new(
                 value.graphic_type,
@@ -648,14 +643,10 @@ fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(),
         }
         _ => {}
     }
-    let children = item.children();
+    let children = children_of(dataset);
     if value_type == ValueType::Container {
         required_text(dataset, tags::CONTINUITY_OF_CONTENT, Vr::Cs)?;
-        match item
-            .dataset()
-            .try_get_str(tags::CONTINUITY_OF_CONTENT)
-            .as_deref()
-        {
+        match dataset.try_get_str(tags::CONTINUITY_OF_CONTENT).as_deref() {
             Some("SEPARATE") | Some("CONTINUOUS") => {}
             Some(other) => {
                 return Err(invalid(format!(
@@ -670,7 +661,7 @@ fn validate_item(item: &ContentItem, root: &Dataset, path: &[u32]) -> Result<(),
         }
     }
     // Table C.17-6: a ContentSequence holds one or more items
-    if item.dataset().contains(&tags::CONTENT_SEQUENCE) && children.is_empty() {
+    if dataset.contains(&tags::CONTENT_SEQUENCE) && children.is_empty() {
         return Err(invalid(format!(
             "a {name} item has an empty ContentSequence"
         )));

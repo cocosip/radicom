@@ -3510,7 +3510,7 @@ async fn loopback_c_get_c_cancel_during_reverse_store_preserves_progress() {
 
     let mut assembler = PdvAssembler::new();
     loop {
-        let Some(pdu) = association.read_request_pdu(1).await.unwrap() else {
+        let Some(pdu) = association.read_request_pdu(1, false).await.unwrap() else {
             panic!("association closed before reverse C-STORE request");
         };
         let Pdu::PData(pdata) = pdu else { continue };

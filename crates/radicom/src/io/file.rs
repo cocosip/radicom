@@ -268,20 +268,22 @@ impl DicomFile {
             Some(syntax) => syntax,
             None => {
                 let probe = read_probe(&mut file, dataset_offset, file_len);
-                dataset_syntax(format, &probe, file_len - dataset_offset)?
+                dataset_syntax(&probe, file_len - dataset_offset)?
             }
         };
 
         let (dataset, outcome) = if syntax.is_deflate() {
             // Stream the inflate straight from the file: the compressed body is
             // never held in memory, so the peak is one full (inflated) copy plus
-            // the codec window rather than compressed + inflated.
+            // the codec window rather than compressed + inflated. The inflated
+            // allocation is then shared with the parser, so a large value is a
+            // window over it instead of a second copy.
             let plain = crate::io::reader::inflate_stream_limited(
                 &mut file,
                 dataset_offset,
                 options.max_inflated_bytes,
             )?;
-            parse_slice(&plain, &syntax, options, stop)?
+            parse_inflated(plain, &syntax, options, stop)?
         } else {
             file.seek(SeekFrom::Start(dataset_offset))
                 .map_err(|e| file_err(path, "seek", e))?;
@@ -394,13 +396,15 @@ impl DicomFile {
             return Ok(file);
         }
         let (path, len) = spool_stream(&head, reader)?;
+        // Own the temp file from here on: every error return below drops the
+        // guard and deletes it. Only a successful parse transfers it into the
+        // returned file's `spooled` field.
+        let spill = crate::model::buffer::TempFileSpill::from_temp_file(path.clone(), len)
+            .map_err(|e| Error::File(FileError::Other(format!("spool: {e}"))))?;
         let mut file = Self::open_with_options(&path, options)?;
         // a stream has no path of its own: the spool is an implementation detail
         file.source = None;
-        file.spooled = Some(Arc::new(
-            crate::model::buffer::TempFileSpill::from_temp_file(path, len)
-                .map_err(|e| Error::File(FileError::Other(format!("spool: {e}"))))?,
-        ));
+        file.spooled = Some(Arc::new(spill));
         Ok(file)
     }
 
@@ -423,7 +427,7 @@ impl DicomFile {
             .and_then(|uid| crate::model::transfer_syntax::parse(uid.trim()).ok())
         {
             Some(syntax) => syntax,
-            None => dataset_syntax(format, dataset_bytes, dataset_bytes.len() as u64)?,
+            None => dataset_syntax(dataset_bytes, dataset_bytes.len() as u64)?,
         };
 
         let (dataset, outcome) = parse_dataset_with(dataset_bytes, &syntax, options)?;
@@ -692,10 +696,12 @@ fn policy_of(read: FileReadOption) -> LargeValuePolicy {
 }
 
 /// Parses a dataset byte slice honoring the large-value policy (FILE-02).
-/// Deflated bodies are inflated first; there is no window source here, so
-/// `ReadLargeOnDemand` falls back to materializing. The caller-owned slice stays
-/// live alongside the inflated copy here (slice input cannot be freed); the
-/// file path uses [`crate::io::reader::inflate_stream_limited`] instead.
+///
+/// A deflated body has no file to window, so it is inflated into an owned
+/// allocation and parsed with that allocation as the window source: an
+/// `OnDemand` large value is a zero-copy range over the inflated bytes. A
+/// non-deflated slice is caller-owned and cannot be owned by the windows, so
+/// `ReadLargeOnDemand` still falls back to materializing there.
 fn parse_dataset_with(
     bytes: &[u8],
     syntax: &Arc<TransferSyntax>,
@@ -707,10 +713,30 @@ fn parse_dataset_with(
             0,
             options.max_inflated_bytes,
         )?;
-        parse_slice(&plain, syntax, options, None)
+        parse_inflated(plain, syntax, options, None)
     } else {
         parse_slice(bytes, syntax, options, None)
     }
+}
+
+/// Parses an inflated deflated body while sharing its allocation with the
+/// large-value windows (RD-04/T10).
+///
+/// The [`bytes::Bytes`] move keeps the allocation, and every `RangeBuffer`
+/// produced by the parser points into it; the dataset therefore owns the body
+/// for as long as it holds a window, with no per-value copy. The trade-off is
+/// retention: keeping one large value keeps the whole inflated body resident,
+/// whereas a copy would have released it once parsing ended.
+fn parse_inflated(
+    plain: Vec<u8>,
+    syntax: &Arc<TransferSyntax>,
+    options: &ReadOptions,
+    stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
+) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
+    let bytes = bytes::Bytes::from(plain);
+    let shared: crate::model::buffer::SharedBuffer =
+        Arc::new(crate::model::buffer::MemoryBuffer::new(bytes.clone()));
+    parse_slice_with_window(&bytes, syntax, options, stop, Some(shared))
 }
 
 /// Parses an already-inflated dataset slice without copying it again
@@ -721,7 +747,21 @@ fn parse_slice(
     options: &ReadOptions,
     stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
 ) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
+    parse_slice_with_window(bytes, syntax, options, stop, None)
+}
+
+/// [`parse_slice`] with an optional in-memory window source for large values.
+fn parse_slice_with_window(
+    bytes: &[u8],
+    syntax: &Arc<TransferSyntax>,
+    options: &ReadOptions,
+    stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
+    window: Option<crate::model::buffer::SharedBuffer>,
+) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
     let mut source = ByteSourceReader::new(Cursor::new(bytes), syntax.endian());
+    if let Some(window) = window {
+        source = source.with_shared_window(window);
+    }
     let reader = DicomReader {
         large_object_size: options.large_object_size,
         large_policy: policy_of(options.read),
@@ -976,19 +1016,12 @@ fn split_meta(raw: &[u8]) -> Result<(Option<&[u8]>, &[u8]), Error> {
 /// group, which a "group > 0x00FF ⇒ Big Endian" heuristic misreads and turns
 /// into an empty dataset. Instead, each plausible syntax is checked against the
 /// first element header; an unparsable bare dataset is an explicit error.
-fn dataset_syntax(
-    format: FileFormat,
-    dataset: &[u8],
-    total_len: u64,
-) -> Result<Arc<TransferSyntax>, Error> {
+fn dataset_syntax(dataset: &[u8], total_len: u64) -> Result<Arc<TransferSyntax>, Error> {
     let explicit = looks_explicit(dataset);
-    // ACR-NEMA 2.0 is big-endian; otherwise little-endian is the norm.
-    let order = if format == FileFormat::AcrNema2 {
-        [true, false]
-    } else {
-        [false, true]
-    };
-    for big_endian in order {
+    // Probe little endian first: the format is only known after the dataset has
+    // been parsed, so an ACR-NEMA big-endian order here would never be reached.
+    // The two-header plausibility check below still finds a big-endian file.
+    for big_endian in [false, true] {
         let syntax = match (explicit, big_endian) {
             (true, true) => syntaxes::EXPLICIT_VR_BIG_ENDIAN.clone(),
             (true, false) => syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
@@ -1463,6 +1496,32 @@ mod tests {
             expected
         );
         assert_ne!(expected, bytes);
+    }
+
+    #[test]
+    fn replace_pixel_data_handles_a_large_native_value_without_materializing_it() {
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let big: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut original = pixel_replacement_file(syntax, &big);
+        original.dataset.insert_value(Tag::ROWS, 1024u16);
+        original.dataset.insert_value(Tag::COLUMNS, 1024u16);
+        let write = WriteOptions::default();
+        let bytes = original.to_bytes(&write).unwrap();
+
+        let replacement_pixels: Vec<u8> = (0..1024 * 1024).map(|i| (i % 97) as u8).collect();
+        let mut replacement = original.dataset.clone();
+        replacement.insert_value_with_vr(Tag::PIXEL_DATA, Vr::Ob, replacement_pixels.clone());
+        let result = DicomFile::replace_pixel_data(&bytes, &replacement).unwrap();
+        assert_eq!(
+            result.len(),
+            bytes.len(),
+            "the fixed Pixel Data length is preserved"
+        );
+        assert!(
+            result.ends_with(&replacement_pixels),
+            "the >1 MiB Pixel Data value is replaced in place"
+        );
+        assert_ne!(result, bytes);
     }
 
     #[test]
@@ -2162,6 +2221,85 @@ mod tests {
     }
 
     #[test]
+    fn a_deflated_large_value_is_an_in_memory_window() {
+        // 1 MiB value >= large_object_size: parsing the deflated body must keep
+        // it memory-backed over the inflated allocation, not copy it again.
+        let big: Vec<u8> = (0..1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let mut ds = Dataset::new();
+        ds.insert_or_update(crate::model::element::DicomElement::new_bytes(
+            Tag::new(0x0009, 0x1001),
+            Vr::Ob,
+            Arc::new(MemoryBuffer::from(big.clone())),
+        ));
+        ds.insert_str(Tag::PATIENT_ID, Vr::Lo, "PID-1");
+        ds.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, "1.2.840.10008.5.1.4.1.1.2");
+        ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5.6");
+        ds.set_transfer_syntax(syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone());
+        let bytes = DicomFile::from_dataset(ds)
+            .to_bytes(&WriteOptions::default())
+            .unwrap();
+
+        let options = ReadOptions {
+            read: FileReadOption::ReadLargeOnDemand,
+            large_object_size: 1024,
+            ..ReadOptions::default()
+        };
+        let back = DicomFile::from_bytes(&bytes, &options).unwrap();
+        let buffer = large_value_buffer(&back.dataset);
+        assert!(
+            buffer.is_memory(),
+            "a deflated large value stays memory-backed"
+        );
+        assert!(
+            buffer.as_slice().is_some(),
+            "the value borrows the inflated bytes instead of copying them"
+        );
+        assert_eq!(buffer.size(), big.len() as u64);
+        assert_eq!(&*buffer.data().unwrap(), &big[..]);
+        assert_eq!(back.get_str(Tag::PATIENT_ID), "PID-1");
+    }
+
+    #[test]
+    fn parse_slice_with_window_points_large_values_into_the_shared_body() {
+        // Prove the zero-copy claim directly: with an explicit shared window
+        // source, the stored value's pointer range lies inside that allocation.
+        let big: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let mut ds = Dataset::new();
+        ds.insert_or_update(crate::model::element::DicomElement::new_bytes(
+            Tag::new(0x0009, 0x1001),
+            Vr::Ob,
+            Arc::new(MemoryBuffer::from(big.clone())),
+        ));
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        ds.set_transfer_syntax(syntax.clone());
+        let mut body = Vec::new();
+        DicomWriter::new(WriteOptions::default())
+            .write_dataset(&ds, &syntax, &mut body)
+            .unwrap();
+
+        let bytes = bytes::Bytes::from(body);
+        let shared: crate::model::buffer::SharedBuffer = Arc::new(MemoryBuffer::new(bytes.clone()));
+        let options = ReadOptions {
+            read: FileReadOption::ReadLargeOnDemand,
+            large_object_size: 1024,
+            ..ReadOptions::default()
+        };
+        let (parsed, _) =
+            parse_slice_with_window(&bytes, &syntax, &options, None, Some(shared.clone())).unwrap();
+
+        let window = large_value_buffer(&parsed);
+        assert_eq!(&*window.data().unwrap(), &big[..]);
+        let whole = shared.as_slice().expect("the shared body is memory");
+        let value = window.as_slice().expect("the window borrows memory");
+        let whole = whole.as_ptr_range();
+        let value = value.as_ptr_range();
+        assert!(
+            whole.start <= value.start && value.end <= whole.end,
+            "the value points into the shared body"
+        );
+    }
+
+    #[test]
     fn deflated_file_opens_from_disk_like_its_uncompressed_twin() {
         let dir = std::env::temp_dir().join(format!("radicom-deflate-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2573,6 +2711,16 @@ mod tests {
         }
     }
 
+    /// The spool tests count files in the shared temp dir; serialize them so a
+    /// concurrent spool from the other test cannot be mistaken for a leak.
+    static SPOOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn spool_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        SPOOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     fn spool_files() -> Vec<PathBuf> {
         std::fs::read_dir(std::env::temp_dir())
             .into_iter()
@@ -2589,6 +2737,7 @@ mod tests {
 
     #[test]
     fn from_reader_spools_a_non_seekable_stream() {
+        let _guard = spool_test_guard();
         // (b) M2: no Seek bound, no read_to_end; large streams spool to a temp
         // file and window their large values out of it
         let (file, big) = large_file(256 * 1024);
@@ -2637,6 +2786,43 @@ mod tests {
         let parsed = DicomFile::from_reader(&mut stream, &ReadOptions::default()).unwrap();
         assert_eq!(parsed.get_str(Tag::PATIENT_ID), "PID-1");
         assert_eq!(spool_files().len(), before, "small streams stay in memory");
+    }
+
+    #[test]
+    fn a_failed_spooled_parse_deletes_the_temp_file() {
+        let _guard = spool_test_guard();
+        // A valid 132-byte preamble + DICM and an invalid meta VR ("ZZ"): the
+        // stream is over the threshold, so it is spooled before the parse fails.
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        bytes.extend_from_slice(&0x0002u16.to_le_bytes());
+        bytes.extend_from_slice(&0x0010u16.to_le_bytes());
+        bytes.extend_from_slice(b"ZZ");
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(bytes.len(), 140);
+
+        let before = spool_files();
+        let options = ReadOptions {
+            stream_spool_threshold: 8,
+            ..ReadOptions::default()
+        };
+        let mut stream = StreamOnly {
+            inner: Cursor::new(bytes.as_slice()),
+        };
+        let error = DicomFile::from_reader(&mut stream, &options).unwrap_err();
+        assert!(
+            error.to_string().contains("meta group"),
+            "the parse fails after spooling: {error}"
+        );
+
+        let leaked: Vec<PathBuf> = spool_files()
+            .into_iter()
+            .filter(|path| !before.contains(path))
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "a failed spooled parse must delete its temp file: {leaked:?}"
+        );
     }
 
     #[test]

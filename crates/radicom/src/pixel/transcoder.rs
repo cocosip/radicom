@@ -112,7 +112,6 @@ impl Transcoder {
         if !self.from.is_encapsulated() {
             extract_overlays(&mut source)?;
         }
-        let original_bytes = PixelDataRef::from_dataset(ds)?.uncompressed_frame_size()?;
         let mut out = match (self.from.is_encapsulated(), self.to.is_encapsulated()) {
             (false, false) => {
                 let frames = self.read_frames(&source)?;
@@ -140,8 +139,12 @@ impl Transcoder {
         // (0028,2110) marks the output lossy when the target syntax compresses
         // with loss (PS3.3 C.7.6.4; fo-dicom Transcoder write-lossy bookkeeping).
         if self.to.is_lossy() {
-            // Only a lossy target needs the encoded size, and materialising one
-            // frame is not free (a 1-bit frame is re-aligned on read).
+            // Only a lossy target needs the original uncompressed size; a
+            // lossless rewrite must not reject a decodable-but-nonconformant
+            // allocation (e.g. BitsAllocated not a multiple of 8).
+            let original_bytes = PixelDataRef::from_dataset(ds)?.uncompressed_frame_size()?;
+            // Materialising one encoded frame is not free either (a 1-bit frame
+            // is re-aligned on read).
             let encoded_bytes = PixelDataRef::from_dataset(&out)?.get_frame(0)?.size();
             let method = self.to.lossy_compression_method().unwrap_or("UNKNOWN");
             Self::mark_lossy(&mut out, method, original_bytes, encoded_bytes);
@@ -1160,6 +1163,54 @@ mod tests {
             "decode restores the payload"
         );
         assert_eq!(out.transfer_syntax().uid(), "1.2.840.10008.1.2.1");
+        crate::pixel::codec::reset_codec_registry();
+    }
+
+    #[test]
+    fn lossless_transcoding_does_not_compute_the_frame_size() {
+        let _guard = crate::pixel::codec::lock_registry();
+        set_codec_registry(Arc::new(MockRegistry {
+            syntaxes: vec![&syntaxes::JPEG_2000_LOSSLESS, &syntaxes::JPEG_PROCESS_1],
+        }));
+        // Decodable but nonconformant: no geometry, so `uncompressed_frame_size`
+        // rejects it. (A non-byte-aligned BitsAllocated is rejected even earlier
+        // by `PixelData::add_frame`, so zero dimensions is the observable case.)
+        let mut ds = dataset(8, 0, 0);
+        ds.set_transfer_syntax(syntaxes::JPEG_2000_LOSSLESS.clone());
+        ds.insert_fragments(PIXEL_DATA, Vr::Ob)
+            .push_fragment(Arc::new(MemoryBuffer::from(vec![0xFEu8, 0xFD, 0xFC, 0xFB])));
+
+        let lossless = Transcoder::new(
+            syntaxes::JPEG_2000_LOSSLESS.clone(),
+            syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+            None,
+            None,
+        );
+        let out = lossless
+            .transcode_dataset(&ds)
+            .expect("a lossless target must not compute the frame size");
+        assert_eq!(out.transfer_syntax().uid(), "1.2.840.10008.1.2.1");
+        match out.item(&PIXEL_DATA) {
+            Some(DicomItem::Element(e)) => assert_eq!(
+                e.value().as_buffer().unwrap().data().unwrap().as_ref(),
+                &[1, 2, 3, 4],
+                "the decoder ran even without a usable frame size"
+            ),
+            other => panic!("expected native pixel bytes, got {other:?}"),
+        }
+
+        // A lossy target still reports the same frame-size guard.
+        let lossy = Transcoder::new(
+            syntaxes::JPEG_2000_LOSSLESS.clone(),
+            syntaxes::JPEG_PROCESS_1.clone(),
+            None,
+            None,
+        );
+        let err = lossy.transcode_dataset(&ds).unwrap_err().to_string();
+        assert!(
+            err.contains("zero dimensions"),
+            "the lossy target keeps the guard error: {err}"
+        );
         crate::pixel::codec::reset_codec_registry();
     }
 

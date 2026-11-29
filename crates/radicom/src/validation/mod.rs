@@ -61,14 +61,30 @@ pub fn should_validate(dataset_flag: bool) -> bool {
 
 fn fail(vr: Vr, content: &str, reason: impl Into<String>) -> String {
     // include the VR and a bounded prefix of the value: "not a valid DA value"
-    // alone does not tell a caller which element or what was in it
-    let shown: String = content.chars().take(32).collect();
-    let ellipsis = if content.chars().count() > 32 {
-        "…"
-    } else {
-        ""
-    };
-    format!("{vr:?} \"{shown}{ellipsis}\": {}", reason.into())
+    // alone does not tell a caller which element or what was in it.
+    // One pass: cut at the 33rd character (if any) and reuse that as the
+    // ellipsis signal, instead of counting the value twice.
+    const SHOWN_CHARS: usize = 32;
+    let mut end = content.len();
+    let mut truncated = false;
+    for (count, (index, _)) in content.char_indices().enumerate() {
+        if count == SHOWN_CHARS {
+            end = index;
+            truncated = true;
+            break;
+        }
+    }
+    let ellipsis = if truncated { "…" } else { "" };
+    format!(
+        "{vr:?} \"{}{ellipsis}\": {}",
+        &content[..end],
+        reason.into()
+    )
+}
+
+/// True when `s` has more than `limit` characters, stopped at `limit + 1`.
+fn longer_than(s: &str, limit: usize) -> bool {
+    s.chars().take(limit + 1).count() > limit
 }
 
 /// DA per PS3.3 C.3.1 / fo-dicom `ValidateDA`: one or two `YYYYMMDD`
@@ -446,7 +462,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
     let no_backslash = |s: &str| !s.contains('\\');
     match vr {
         Vr::Ae => {
-            if content.chars().count() > 16 {
+            if longer_than(content, 16) {
                 return Err(fail(vr, content, "length exceeds 16"));
             }
             if content.trim().is_empty() {
@@ -469,7 +485,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             }
         }
         Vr::Cs => {
-            if content.chars().count() > 16 {
+            if longer_than(content, 16) {
                 return Err(fail(vr, content, "length exceeds 16"));
             }
             if !content
@@ -482,7 +498,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
         }
         Vr::Da => validate_da(content).map_err(|reason| fail(vr, content, reason)),
         Vr::Ds => {
-            if content.chars().count() > 16 {
+            if longer_than(content, 16) {
                 return Err(fail(vr, content, "length exceeds 16"));
             }
             validate_ds(content).map_err(|reason| fail(vr, content, reason))
@@ -490,7 +506,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
         Vr::Dt => validate_dt(content).map_err(|reason| fail(vr, content, reason)),
         Vr::Is => validate_is(content).map_err(|reason| fail(vr, content, reason)),
         Vr::Lo => {
-            if content.chars().count() > 64 {
+            if longer_than(content, 64) {
                 return Err(fail(vr, content, "length exceeds 64"));
             }
             if !no_backslash(content) || has_control(content, true) {
@@ -499,7 +515,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             Ok(())
         }
         Vr::Lt => {
-            if content.chars().count() > 10240 {
+            if longer_than(content, 10240) {
                 return Err(fail(vr, content, "length exceeds 10240"));
             }
             validate_text_controls(vr, content)
@@ -510,7 +526,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
                 return Err(fail(vr, content, "more than three name groups"));
             }
             for g in &groups {
-                if g.chars().count() > 64 {
+                if longer_than(g, 64) {
                     return Err(fail(vr, content, "group length exceeds 64"));
                 }
                 let comps: Vec<&str> = g.split('^').collect();
@@ -524,7 +540,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             Ok(())
         }
         Vr::Sh => {
-            if content.chars().count() > 16 {
+            if longer_than(content, 16) {
                 return Err(fail(vr, content, "length exceeds 16"));
             }
             if !no_backslash(content) || has_control(content, true) {
@@ -533,7 +549,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             Ok(())
         }
         Vr::St => {
-            if content.chars().count() > 1024 {
+            if longer_than(content, 1024) {
                 return Err(fail(vr, content, "length exceeds 1024"));
             }
             validate_text_controls(vr, content)
@@ -541,7 +557,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
         Vr::Ut => validate_text_controls(vr, content),
         Vr::Tm => validate_tm(content).map_err(|reason| fail(vr, content, reason)),
         Vr::Ui => {
-            if content.chars().count() > 64 {
+            if longer_than(content, 64) {
                 return Err(fail(vr, content, "length exceeds 64"));
             }
             if !crate::model::uid::Uid::is_valid(content) {
@@ -695,7 +711,7 @@ pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
         Error::Validation(ValidationFailure {
             tag: tag_ref,
             vr: element.vr().code(),
-            content: element.string_value().to_string(),
+            content: element.text_value().into_owned(),
             reason,
         })
     })
@@ -935,6 +951,35 @@ mod tests {
         let message = validate_single(Vr::Is, "3.0").unwrap_err();
         assert!(message.contains("Is"), "VR in message: {message}");
         assert!(message.contains("3.0"), "value in message: {message}");
+    }
+
+    #[test]
+    fn a_failure_message_shows_at_most_32_characters() {
+        let exactly = "A".repeat(32);
+        let message = validate_single(Vr::Is, &exactly).unwrap_err();
+        assert!(
+            message.contains(&exactly),
+            "32 characters are shown in full: {message}"
+        );
+        assert!(
+            !message.contains('…'),
+            "no ellipsis at the limit: {message}"
+        );
+
+        let longer = "A".repeat(33);
+        let message = validate_single(Vr::Is, &longer).unwrap_err();
+        assert!(
+            message.contains(&"A".repeat(32)),
+            "the first 32 characters are shown: {message}"
+        );
+        assert!(
+            !message.contains(&longer),
+            "the 33rd character is elided: {message}"
+        );
+        assert!(
+            message.contains('…'),
+            "a truncated value carries the ellipsis: {message}"
+        );
     }
 
     #[test]

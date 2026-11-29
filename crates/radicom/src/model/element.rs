@@ -24,6 +24,7 @@ pub enum ElementValue {
 }
 
 impl ElementValue {
+    #[inline]
     pub fn as_str(&self) -> Option<&str> {
         match self {
             ElementValue::Str(s) => Some(s),
@@ -31,6 +32,7 @@ impl ElementValue {
         }
     }
 
+    #[inline]
     pub fn as_buffer(&self) -> Option<&SharedBuffer> {
         match self {
             ElementValue::Bytes(b) => Some(b),
@@ -84,6 +86,7 @@ impl DicomElement {
         }
     }
 
+    #[inline]
     pub fn tag(&self) -> &Tag {
         &self.tag
     }
@@ -93,10 +96,12 @@ impl DicomElement {
         self
     }
 
+    #[inline]
     pub fn vr(&self) -> Vr {
         self.vr
     }
 
+    #[inline]
     pub fn value(&self) -> &ElementValue {
         &self.value
     }
@@ -129,15 +134,11 @@ impl DicomElement {
                     } else if self.vr.is_multi_value() {
                         // UTF-8 text splits on `\`; a byte-backed value in
                         // another charset does not decode, so count separators on
-                        // the raw bytes instead of under-reporting the count.
-                        let parts = self.string_parts();
-                        if !parts.is_empty() {
-                            parts.len()
-                        } else {
-                            b.as_slice()
-                                .map(|raw| raw.iter().filter(|&&x| x == b'\\').count() + 1)
-                                .unwrap_or(1)
-                        }
+                        // the raw bytes instead. No Vec and no materialization:
+                        // a non-contiguous value stays a single value.
+                        b.as_slice()
+                            .map(|raw| raw.iter().filter(|&&x| x == b'\\').count() + 1)
+                            .unwrap_or(1)
                     } else {
                         1
                     }
@@ -150,10 +151,43 @@ impl DicomElement {
         }
     }
 
-    /// The raw string form (joined multi-value), empty string for
-    /// non-string VRs.
+    /// The stored lazy string form (joined multi-value); empty for a
+    /// byte-backed or non-string value.
+    ///
+    /// Kept for compatibility with callers that only handle
+    /// [`ElementValue::Str`]. Use [`Self::text_value`] to also see a text VR
+    /// stored through the public `new_bytes` API.
     pub fn string_value(&self) -> &str {
         self.value.as_str().unwrap_or("")
+    }
+
+    /// A lossy text view of the value: the stored string, or a UTF-8 decoding
+    /// of a byte-backed text VR.
+    ///
+    /// The byte form is legal through [`DicomElement::new_bytes`], but the
+    /// parser and JSON always produce [`ElementValue::Str`], so this is the
+    /// accessor for internal consumers that must not silently see `""` for it.
+    /// Contiguous UTF-8 is borrowed; other bytes (or a lazy value) are decoded
+    /// lossily without caching. A non-string VR or an unreadable buffer yields
+    /// `""`.
+    pub fn text_value(&self) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
+        match &self.value {
+            ElementValue::Str(text) => Cow::Borrowed(text.as_str()),
+            ElementValue::Bytes(buffer) if self.vr.is_string() => match buffer.as_slice() {
+                Some(bytes) => match std::str::from_utf8(bytes) {
+                    Ok(text) => Cow::Borrowed(text),
+                    Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
+                },
+                None => Cow::Owned(
+                    buffer
+                        .data()
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                        .unwrap_or_default(),
+                ),
+            },
+            ElementValue::Bytes(_) => Cow::Borrowed(""),
+        }
     }
 
     /// Splits a multi-value string into its `\`-separated parts.
@@ -225,10 +259,16 @@ fn select(e: &DicomElement, index: Option<usize>) -> Result<String, Error> {
     use std::borrow::Cow;
     let value: Cow<'_, str> = match &e.value {
         ElementValue::Str(s) => Cow::Borrowed(s.as_str()),
-        ElementValue::Bytes(b) => {
-            // lossy text view over binary data (documented lenient read)
-            Cow::Owned(String::from_utf8_lossy(&b.data()?).into_owned())
-        }
+        ElementValue::Bytes(b) => match b.as_slice() {
+            // Borrow the contiguous valid-UTF-8 form: an indexed read then copies
+            // only the selected part instead of the whole value.
+            Some(bytes) => match std::str::from_utf8(bytes) {
+                Ok(text) => Cow::Borrowed(text),
+                // lossy text view over non-UTF-8 data (documented lenient read)
+                Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
+            },
+            None => Cow::Owned(String::from_utf8_lossy(&b.data()?).into_owned()),
+        },
     };
     match index {
         None => Ok(value.into_owned()),
@@ -242,17 +282,16 @@ fn select(e: &DicomElement, index: Option<usize>) -> Result<String, Error> {
             }
             // Only string VRs are `\`-separated; a binary VR's bytes are not text,
             // so is_multi_value must not split them on a stray 0x5C byte.
+            let separator = |c: char| c == '\\' && e.vr.is_string() && e.vr.is_multi_value();
             value
-                .split(|c| c == '\\' && e.vr.is_string() && e.vr.is_multi_value())
+                .split(separator)
                 .nth(i)
                 .map(str::to_string)
                 .ok_or_else(|| {
                     Error::Data(DataError::IndexOutOfRange {
                         tag: (&e.tag).into(),
                         index: i,
-                        count: value
-                            .split(|c| c == '\\' && e.vr.is_string() && e.vr.is_multi_value())
-                            .count(),
+                        count: value.split(separator).count(),
                     })
                 })
         }
@@ -659,6 +698,14 @@ mod tests {
         DicomElement::new_str(Tag::PATIENT_NAME, vr, text)
     }
 
+    fn bytes(vr: Vr, b: &[u8]) -> DicomElement {
+        DicomElement::new_bytes(
+            Tag::PATIENT_NAME,
+            vr,
+            Arc::new(MemoryBuffer::from(b.to_vec())),
+        )
+    }
+
     #[test]
     fn numeric_reads_on_a_zero_unit_vr_are_type_errors() {
         // A sequence-like VR has unit_size 0; reading it as a number must not
@@ -705,6 +752,71 @@ mod tests {
         assert_eq!(el(Vr::Lo, "single").count(), 1);
         // LT is single-value: the backslash is literal
         assert_eq!(el(Vr::Lt, "a\\b").count(), 1);
+    }
+
+    #[test]
+    fn byte_backed_text_has_a_lossy_text_view() {
+        let bytes = DicomElement::new_bytes(
+            Tag::PATIENT_ID,
+            Vr::Lo,
+            Arc::new(MemoryBuffer::from(b"PID-1".to_vec())),
+        );
+        assert_eq!(
+            bytes.text_value(),
+            "PID-1",
+            "byte-backed LO yields its text"
+        );
+        assert_eq!(
+            bytes.string_value(),
+            "",
+            "the legacy accessor stays byte-blind"
+        );
+
+        let invalid = DicomElement::new_bytes(
+            Tag::PATIENT_ID,
+            Vr::Lo,
+            Arc::new(MemoryBuffer::from(vec![b'A', 0xFF, b'B'])),
+        );
+        assert_eq!(invalid.text_value(), "A\u{FFFD}B", "lossy decoding");
+
+        // A binary VR is not text, and a text VR stored as Str is borrowed.
+        let binary = DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            Arc::new(MemoryBuffer::from(vec![1u8, 2])),
+        );
+        assert_eq!(binary.text_value(), "");
+        let text = DicomElement::new_str(Tag::PATIENT_ID, Vr::Lo, "PID-1");
+        assert!(matches!(
+            text.text_value(),
+            std::borrow::Cow::Borrowed("PID-1")
+        ));
+    }
+
+    #[test]
+    fn byte_backed_multi_value_selects_without_joining() {
+        let multi = bytes(Vr::Lo, b"Alpha\\Beta\\Gamma");
+        assert_eq!(multi.count(), 3);
+        assert_eq!(
+            multi.get::<String>(None).unwrap(),
+            "Alpha\\Beta\\Gamma",
+            "None still joins"
+        );
+        assert_eq!(multi.get::<String>(Some(1)).unwrap(), "Beta");
+        assert!(
+            multi.get::<String>(Some(3)).is_err(),
+            "index past the last value"
+        );
+
+        let empty = bytes(Vr::Lo, b"");
+        assert_eq!(empty.count(), 0);
+        assert_eq!(empty.get::<String>(None).unwrap(), "");
+        assert!(empty.get::<String>(Some(0)).is_err());
+
+        // A single-value text VR keeps its backslash literal.
+        let single = bytes(Vr::Lt, b"A\\B");
+        assert_eq!(single.count(), 1);
+        assert_eq!(single.get::<String>(Some(0)).unwrap(), "A\\B");
     }
 
     #[test]

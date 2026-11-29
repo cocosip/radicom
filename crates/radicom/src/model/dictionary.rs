@@ -28,6 +28,46 @@ pub struct DictionaryEntry {
     pub retired: bool,
 }
 
+/// Every standard VR; the unknown fallback accepts any of them.
+static ALL_VRS: Lazy<Box<[Vr]>> = Lazy::new(|| {
+    Box::from([
+        Vr::Un,
+        Vr::Ae,
+        Vr::As,
+        Vr::At,
+        Vr::Cs,
+        Vr::Da,
+        Vr::Ds,
+        Vr::Dt,
+        Vr::Fd,
+        Vr::Fl,
+        Vr::Is,
+        Vr::Lo,
+        Vr::Lt,
+        Vr::Ob,
+        Vr::Od,
+        Vr::Of,
+        Vr::Ol,
+        Vr::Ov,
+        Vr::Ow,
+        Vr::Pn,
+        Vr::Sh,
+        Vr::Sl,
+        Vr::Sq,
+        Vr::Ss,
+        Vr::St,
+        Vr::Sv,
+        Vr::Tm,
+        Vr::Uc,
+        Vr::Ui,
+        Vr::Ul,
+        Vr::Ur,
+        Vr::Us,
+        Vr::Ut,
+        Vr::Uv,
+    ])
+});
+
 impl DictionaryEntry {
     /// Fallback entry for tags unknown to the dictionary: accepts any VR,
     /// VM 1-n (spec §2 step 4). `UN` comes first so a value written without an
@@ -35,44 +75,6 @@ impl DictionaryEntry {
     /// rather than `AE`, whose 16-byte limit and restricted alphabet would
     /// silently truncate/reject it.
     pub fn unknown(tag: Tag) -> Arc<DictionaryEntry> {
-        static ALL_VRS: Lazy<Box<[Vr]>> = Lazy::new(|| {
-            Box::from([
-                Vr::Un,
-                Vr::Ae,
-                Vr::As,
-                Vr::At,
-                Vr::Cs,
-                Vr::Da,
-                Vr::Ds,
-                Vr::Dt,
-                Vr::Fd,
-                Vr::Fl,
-                Vr::Is,
-                Vr::Lo,
-                Vr::Lt,
-                Vr::Ob,
-                Vr::Od,
-                Vr::Of,
-                Vr::Ol,
-                Vr::Ov,
-                Vr::Ow,
-                Vr::Pn,
-                Vr::Sh,
-                Vr::Sl,
-                Vr::Sq,
-                Vr::Ss,
-                Vr::St,
-                Vr::Sv,
-                Vr::Tm,
-                Vr::Uc,
-                Vr::Ui,
-                Vr::Ul,
-                Vr::Ur,
-                Vr::Us,
-                Vr::Ut,
-                Vr::Uv,
-            ])
-        });
         Arc::new(DictionaryEntry {
             tag,
             mask: None,
@@ -87,6 +89,18 @@ impl DictionaryEntry {
             },
             retired: false,
         })
+    }
+
+    /// The shared unknown fallback, allocated once.
+    ///
+    /// Its `tag` is the sentinel [`Tag::UNKNOWN`] rather than the queried tag:
+    /// no caller of [`Dictionary::entry`] reads the returned tag, and callers
+    /// that need it use [`Dictionary::find_entry`], which returns `None` for an
+    /// unknown look-up.
+    fn shared_unknown() -> Arc<DictionaryEntry> {
+        static SHARED: Lazy<Arc<DictionaryEntry>> =
+            Lazy::new(|| DictionaryEntry::unknown(Tag::UNKNOWN));
+        SHARED.clone()
     }
 }
 
@@ -271,9 +285,14 @@ impl Dictionary {
     /// Resolves a tag to its dictionary entry, never failing (DICT-02):
     /// private sub-dictionary (exact → masked) → private creator placeholder
     /// → public exact → public masked (first match) → Unknown fallback.
+    ///
+    /// The Unknown fallback is one shared entry (its `tag` is [`Tag::UNKNOWN`]),
+    /// so an unknown look-up allocates nothing. Callers that need the queried
+    /// tag use `find_entry`, which returns `None` for an unknown tag, or
+    /// [`DictionaryEntry::unknown`] with the tag.
     pub fn entry(&self, tag: &Tag) -> Arc<DictionaryEntry> {
         self.find_entry(tag)
-            .unwrap_or_else(|| DictionaryEntry::unknown(tag.clone()))
+            .unwrap_or_else(DictionaryEntry::shared_unknown)
     }
 
     pub(crate) fn find_entry(&self, tag: &Tag) -> Option<Arc<DictionaryEntry>> {
@@ -668,6 +687,28 @@ mod tests {
         let unknown = dict.entry(&Tag::new(0x0043, 0x9999));
         assert_eq!(unknown.keyword, "Unknown");
         assert_eq!(unknown.vrs.len(), 34, "fallback accepts every VR");
+    }
+
+    #[test]
+    fn unknown_lookups_share_one_entry_and_allocate_nothing() {
+        let dict = Dictionary::with_generated().unwrap();
+        let first = dict.entry(&Tag::new(0x0043, 0x9999));
+        let second = dict.entry(&Tag::new(0x0055, 0x1234));
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "an unknown look-up returns the shared fallback"
+        );
+        assert_eq!(first.keyword, "Unknown");
+        assert_eq!(first.vrs.len(), 34, "the fallback accepts every VR");
+        assert_eq!(
+            first.tag,
+            Tag::UNKNOWN,
+            "the shared entry uses the sentinel tag"
+        );
+        assert!(
+            dict.find_entry(&Tag::new(0x0043, 0x9999)).is_none(),
+            "callers that need the real tag still see an unknown lookup as None"
+        );
     }
 
     #[test]

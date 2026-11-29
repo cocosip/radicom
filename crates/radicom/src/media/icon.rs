@@ -101,14 +101,19 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
             .unwrap_or(0)
             .wrapping_shr(down as u32)
     };
-    // decode samples to 16-bit values in the low `stored` bits
-    let samples: Vec<u16> = if bits == 8 {
-        raw.iter().map(|&b| normalise(b as u16)).collect()
+    // decode samples to i32 values in the low `stored` bits, sign-extending when
+    // the image is signed: (0028,0103) PixelRepresentation 1 means each stored
+    // sample is two's complement, not a large unsigned number
+    let signed = pixel.pixel_representation() != 0;
+    let samples: Vec<i32> = if bits == 8 {
+        raw.iter()
+            .map(|&b| sample_value(normalise(b as u16), stored, signed))
+            .collect()
     } else {
         raw.as_chunks::<2>()
             .0
             .iter()
-            .map(|c| normalise(u16::from_ne_bytes([c[0], c[1]])))
+            .map(|c| sample_value(normalise(u16::from_ne_bytes([c[0], c[1]])), stored, signed))
             .collect()
     };
     let expected = (width as usize) * (height as usize);
@@ -117,10 +122,32 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
     }
 
     let (icon_w, icon_h) = icon_dimensions(width, height);
-    // scale the full stored range (max 255 for 8-bit, 65535 for 16-bit) to 8-bit;
-    // clamping (the old behaviour) left every 16-bit source above 255 pure white.
-    let scale = 255.0 / ((1u32 << stored) - 1).max(1) as f64;
-    let icon_pixels = downsample(&samples, width, height, icon_w, icon_h, scale);
+    // Scale the samples to 8 bits. An unsigned image uses the full stored range
+    // (max 255 for 8-bit, 65535 for 16-bit); a signed one is mapped from its
+    // actual min/max, like the renderer's automatic window, so negative values
+    // are not turned into huge positives.
+    let (offset, scale) = if signed {
+        let min = samples.iter().copied().min().unwrap_or(0);
+        let max = samples.iter().copied().max().unwrap_or(0);
+        if max == min {
+            (min, 0.0)
+        } else {
+            (min, 255.0 / f64::from(max - min))
+        }
+    } else {
+        (0, 255.0 / ((1u32 << stored) - 1).max(1) as f64)
+    };
+    let mut icon_pixels = downsample(&samples, width, height, icon_w, icon_h, offset, scale);
+    // MONOCHROME1 displays the minimum as white, so invert after scaling (the
+    // icon itself is always MONOCHROME2).
+    if dataset
+        .try_get_str(Tag::PHOTOMETRIC_INTERPRETATION)
+        .is_some_and(|pi| pi.trim() == "MONOCHROME1")
+    {
+        for pixel in &mut icon_pixels {
+            *pixel = 255 - *pixel;
+        }
+    }
 
     Ok(Some(icon_dataset(
         width,
@@ -130,6 +157,23 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
         bits,
         &icon_pixels,
     )))
+}
+
+/// Interprets one normalised sample as signed when `PixelRepresentation` is 1.
+fn sample_value(normalised: u16, stored: u16, signed: bool) -> i32 {
+    if !signed {
+        return i32::from(normalised);
+    }
+    // a 16-bit stored value is already the i16 two's complement
+    if stored == 0 || stored >= 16 {
+        return i32::from(normalised as i16);
+    }
+    let sign = 1u16 << (stored - 1);
+    if normalised & sign != 0 {
+        i32::from(normalised) - (1i32 << stored)
+    } else {
+        i32::from(normalised)
+    }
 }
 
 /// The frame to preview: RepresentativeFrameNumber in range, else the midpoint.
@@ -156,12 +200,16 @@ fn icon_dimensions(width: u32, height: u32) -> (u32, u32) {
 }
 
 /// Box-averages the source into the target size (§12.2, a simple downscale).
+///
+/// `offset`/`scale` map the averaged stored value to 8 bits: unsigned samples
+/// use the full stored range (offset 0), signed samples their actual min/max.
 fn downsample(
-    samples: &[u16],
+    samples: &[i32],
     width: u32,
     height: u32,
     target_w: u32,
     target_h: u32,
+    offset: i32,
     scale: f64,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity((target_w * target_h) as usize);
@@ -175,17 +223,17 @@ fn downsample(
             let x1 = (((tx + 1) as u64 * width as u64 / target_w as u64) as u32)
                 .max(x0 + 1)
                 .min(width);
-            let mut sum = 0u64;
+            let mut sum = 0i64;
             let mut count = 0u64;
             for y in y0..y1 {
                 for x in x0..x1 {
-                    sum += samples[(y * width + x) as usize] as u64;
+                    sum += i64::from(samples[(y * width + x) as usize]);
                     count += 1;
                 }
             }
             let average = sum as f64 / count.max(1) as f64;
-            // scale the stored value range to 8-bit (16-bit sources must not clip)
-            out.push((average * scale).round().clamp(0.0, 255.0) as u8);
+            // map the stored value to 8-bit (16-bit sources must not clip)
+            out.push((((average - f64::from(offset)) * scale).round()).clamp(0.0, 255.0) as u8);
         }
     }
     out
@@ -319,6 +367,60 @@ mod tests {
         assert_eq!(
             bytes[0], 4,
             "16-bit value scales to 8-bit, not clipped white"
+        );
+    }
+
+    #[test]
+    fn a_signed_source_is_scaled_from_its_actual_min_and_max() {
+        // 2x2 signed 16-bit: -1000, -500 / 0, 500. Read as unsigned they would
+        // be huge positives; the icon maps the real range to 0..255 instead.
+        let mut ds = source(2, 2, 1, 16, |x, y| {
+            [(-1000i16) as u16, (-500i16) as u16, 0, 500][(y * 2 + x) as usize]
+        });
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 1u16);
+        let icon = BasicIconGenerator.generate(&ds).unwrap().unwrap();
+        assert_eq!(
+            icon.try_get::<u16>(Tag::PIXEL_REPRESENTATION),
+            Some(0),
+            "the icon itself is unsigned"
+        );
+        let bytes = icon
+            .get_element(Tag::PIXEL_DATA)
+            .unwrap()
+            .value()
+            .as_buffer()
+            .unwrap()
+            .data()
+            .unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            &[0u8, 85, 170, 255][..],
+            "-1000..500 maps linearly to 0..255"
+        );
+    }
+
+    #[test]
+    fn a_monochrome1_source_is_inverted_after_scaling() {
+        let mut ds = source(2, 2, 1, 8, |x, y| ((y * 2 + x) * 85) as u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME1");
+        let icon = BasicIconGenerator.generate(&ds).unwrap().unwrap();
+        assert_eq!(
+            icon.try_get_str(Tag::PHOTOMETRIC_INTERPRETATION).as_deref(),
+            Some("MONOCHROME2"),
+            "the icon is always MONOCHROME2"
+        );
+        let bytes = icon
+            .get_element(Tag::PIXEL_DATA)
+            .unwrap()
+            .value()
+            .as_buffer()
+            .unwrap()
+            .data()
+            .unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            &[255u8, 170, 85, 0][..],
+            "MONOCHROME1 displays the minimum as white"
         );
     }
 

@@ -93,7 +93,7 @@ impl Charsets {
             }
             return inherit();
         };
-        let text = element.string_value();
+        let text = element.text_value();
         // PS3.5 §6.1.2.5.4 / CP-965: a leading empty term declares the default
         // repertoire (not "inherit the parent"); the remaining terms are the
         // alternates an escape may switch into.
@@ -199,11 +199,15 @@ impl DicomWriter {
         match item {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
-                match encode_value(e, charset)? {
-                    Some(value) => self.write_leaf(e.tag(), e.vr(), &value, syntax, out),
-                    // binary VR: stream the buffer, swapping when the target
-                    // byte order differs from the in-memory (native) order
-                    None => self.write_binary(e, syntax, out),
+                // A byte-backed value (binary or text VR) is streamed from its
+                // buffer, never materialized: only a lazily stored string needs
+                // the charset encoder.
+                match e.value() {
+                    ElementValue::Bytes(_) => self.write_binary(e, syntax, out),
+                    ElementValue::Str(_) => match encode_value(e, charset)? {
+                        Some(value) => self.write_leaf(e.tag(), e.vr(), &value, syntax, out),
+                        None => self.write_binary(e, syntax, out),
+                    },
                 }
             }
             DicomItem::Sequence(seq) => self.write_sequence(seq, syntax, charset, out),
@@ -444,15 +448,20 @@ impl DicomWriter {
         Ok(match item {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
-                let value_len = match encode_value(e, charset)? {
-                    Some(bytes) => {
-                        let len = bytes.len() as u64;
-                        len + len % 2
-                    }
-                    None => {
-                        let size = e.value().as_buffer().map(|b| b.size()).unwrap_or(0);
+                // Measuring a byte-backed value uses `size()`; only a lazy
+                // string is encoded (and therefore materialized) here.
+                let value_len = match e.value() {
+                    ElementValue::Bytes(buffer) => {
+                        let size = buffer.size();
                         size + size % 2
                     }
+                    ElementValue::Str(_) => match encode_value(e, charset)? {
+                        Some(bytes) => {
+                            let len = bytes.len() as u64;
+                            len + len % 2
+                        }
+                        None => 0,
+                    },
                 };
                 // A value longer than the 32-bit length field cannot be encoded;
                 // `write_header` already rejects it, so the length API must too.
@@ -593,14 +602,12 @@ pub fn remove_group_lengths(ds: &mut Dataset, first_level_only: bool) {
     }
 }
 
-/// Encodes a string value with the level's charset; `None` for binary VRs,
-/// which are streamed straight from their buffer.
+/// Encodes a lazily stored string with the level's charset; `None` for a
+/// non-string VR.
 ///
-/// A byte-backed string VR passes its buffer bytes through (padded to an even
-/// length like a text value) instead of going through `string_value()` (which is
-/// empty for `Bytes`, the IO-01 root cause). Both the declared length
-/// (`item_len`) and the bytes actually written come from this one function, so
-/// they always agree.
+/// A byte-backed string VR (legal through [`DicomElement::new_bytes`]) is not
+/// routed here at all: the writer streams its buffer, so the declared length
+/// (`item_len`) and the written bytes always agree without materialization.
 fn encode_value<'a>(
     e: &'a DicomElement,
     charset: Option<&Charsets>,
@@ -608,50 +615,45 @@ fn encode_value<'a>(
     if !e.vr().is_string() {
         return Ok(None);
     }
-    match e.value() {
-        ElementValue::Str(text) => {
-            let bytes = match charset {
-                // Every encoder preserves pure ASCII. UTF-8 without a
-                // designation also preserves the entire input byte-for-byte.
-                Some(c)
-                    if e.vr().is_character_encoded()
-                        && !(text.is_ascii()
-                            || (c.first == encoding_rs::UTF_8
-                                && c.first_designator.is_none()
-                                && !c.strict_ascii)) =>
-                {
-                    std::borrow::Cow::Owned(encode_multi_charset_with_strict(
-                        text,
-                        c.first,
-                        &c.alternates,
-                        e.vr() == Vr::Pn,
-                        c.first_designator,
-                        c.strict_ascii,
-                    ))
-                }
-                Some(_) => std::borrow::Cow::Borrowed(text.as_bytes()),
-                // No declared charset and no fallback encoding: the default
-                // repertoire is ISO-IR 6, so raw UTF-8 would be decoded as
-                // Latin-1 garbage. Refuse to write it (WR-03) instead of
-                // emitting bytes that no reader can recover.
-                None => {
-                    if !text.is_ascii() {
-                        return Err(Error::other(format!(
-                            "{}: non-ASCII text requires a declared character set",
-                            e.tag()
-                        )));
-                    }
-                    std::borrow::Cow::Borrowed(text.as_bytes())
-                }
-            };
-            Ok(Some(bytes))
+    let ElementValue::Str(text) = e.value() else {
+        // Unreachable from the writer: both call sites stream `Bytes` first.
+        return Ok(None);
+    };
+    let bytes = match charset {
+        // Every encoder preserves pure ASCII. UTF-8 without a
+        // designation also preserves the entire input byte-for-byte.
+        Some(c)
+            if e.vr().is_character_encoded()
+                && !(text.is_ascii()
+                    || (c.first == encoding_rs::UTF_8
+                        && c.first_designator.is_none()
+                        && !c.strict_ascii)) =>
+        {
+            std::borrow::Cow::Owned(encode_multi_charset_with_strict(
+                text,
+                c.first,
+                &c.alternates,
+                e.vr() == Vr::Pn,
+                c.first_designator,
+                c.strict_ascii,
+            ))
         }
-        // Already encoded: write the buffer bytes, padding an odd length to even
-        // so the emitted value stays a legal (even-length) DICOM string. An
-        // unreadable lazy buffer is a real write failure, never a silent empty
-        // value.
-        ElementValue::Bytes(buffer) => Ok(Some(buffer.data()?)),
-    }
+        Some(_) => std::borrow::Cow::Borrowed(text.as_bytes()),
+        // No declared charset and no fallback encoding: the default
+        // repertoire is ISO-IR 6, so raw UTF-8 would be decoded as
+        // Latin-1 garbage. Refuse to write it (WR-03) instead of
+        // emitting bytes that no reader can recover.
+        None => {
+            if !text.is_ascii() {
+                return Err(Error::other(format!(
+                    "{}: non-ASCII text requires a declared character set",
+                    e.tag()
+                )));
+            }
+            std::borrow::Cow::Borrowed(text.as_bytes())
+        }
+    };
+    Ok(Some(bytes))
 }
 
 /// A `BulkDataURI` carrier holds no bytes until the caller resolves it; writing
@@ -1337,6 +1339,98 @@ mod tests {
         assert_eq!(back.get_str(Tag::PATIENT_ID).unwrap(), "PID-1");
     }
 
+    /// A byte-backed value that can only be read through `get_byte_range`;
+    /// `data()` panics so a materializing length/write path fails loudly.
+    #[derive(Debug)]
+    struct StreamOnlyBuffer(Vec<u8>);
+
+    impl ByteBuffer for StreamOnlyBuffer {
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn is_memory(&self) -> bool {
+            false
+        }
+        fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+            panic!("a byte-backed value must be measured and written by streaming");
+        }
+        fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            let start = offset as usize;
+            buf.copy_from_slice(&self.0[start..start + buf.len()]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_large_byte_backed_text_value_is_measured_and_streamed_without_data() {
+        // > one 4 KiB write chunk and an odd length, so the chunked path and the
+        // text-VR space padding are both exercised.
+        let text: Vec<u8> = (0..50_001u32).map(|i| b'A' + (i % 26) as u8).collect();
+        let mut ds = Dataset::new();
+        // Write-time validation reads text content; this test is about the length
+        // and write paths, so keep the value opaque.
+        ds.set_validation(false);
+        ds.insert_or_update(DicomElement::new_bytes(
+            Tag::PATIENT_ID,
+            Vr::Lo,
+            Arc::new(StreamOnlyBuffer(text.clone())),
+        ));
+        let writer = DicomWriter::new(WriteOptions {
+            large_object_size: 4096,
+            ..Default::default()
+        });
+        let declared = writer.dataset_length(&ds, &le()).unwrap();
+        let mut bytes = Vec::new();
+        writer.write_dataset(&ds, &le(), &mut bytes).unwrap();
+        assert_eq!(declared, bytes.len() as u64, "length and write agree");
+        assert_eq!(
+            &bytes[8..bytes.len() - 1],
+            &text[..],
+            "the buffer bytes are streamed verbatim"
+        );
+        assert_eq!(
+            *bytes.last().unwrap(),
+            b' ',
+            "a text VR pads an odd length with a space"
+        );
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(
+            back.get_str(Tag::PATIENT_ID).unwrap(),
+            String::from_utf8(text).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_large_byte_backed_text_value_round_trips_across_chunks() {
+        let text: String = (0..60_001u32)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomElement::new_bytes(
+            Tag::PATIENT_ID,
+            Vr::Lo,
+            Arc::new(MemoryBuffer::from(text.as_bytes().to_vec())),
+        ));
+        let options = WriteOptions {
+            large_object_size: 4096,
+            ..Default::default()
+        };
+        let bytes = encode(&ds, &le(), options.clone());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::PATIENT_ID).unwrap(), text);
+        assert_eq!(
+            DicomWriter::new(options.clone())
+                .dataset_length(&ds, &le())
+                .unwrap(),
+            bytes.len() as u64
+        );
+        assert_eq!(
+            encode(&back, &le(), options),
+            bytes,
+            "a re-write is byte-identical"
+        );
+    }
+
     #[test]
     fn charset_is_used_for_encoding() {
         // (0008,0005) selects the charset for character-encoded VRs
@@ -1363,6 +1457,31 @@ mod tests {
             "王^小明",
             "UTF-8 round-trip"
         );
+    }
+
+    #[test]
+    fn a_byte_backed_charset_selects_the_encoding() {
+        // A text VR stored through `new_bytes` is still text for charset
+        // resolution; `string_value()` alone would read it as empty and write
+        // "Müller" under the default repertoire.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomElement::new_bytes(
+            Tag::SPECIFIC_CHARACTER_SET,
+            Vr::Cs,
+            Arc::new(MemoryBuffer::from(b"ISO_IR 100".to_vec())),
+        ));
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Müller");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        assert!(
+            bytes.contains(&0xFC),
+            "Latin-1 ü must be written as 0xFC: {bytes:02X?}"
+        );
+        assert!(
+            !bytes.windows(2).any(|w| w == "ü".as_bytes()),
+            "the value must not stay raw UTF-8"
+        );
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::PATIENT_NAME).unwrap(), "Müller");
     }
 
     /// Records the length of each `get_byte_range` request, proving how the

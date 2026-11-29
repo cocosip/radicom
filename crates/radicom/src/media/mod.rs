@@ -482,9 +482,9 @@ impl DicomDirectory {
     pub fn walk(&self) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
         let mut visited = vec![false; self.records.len()];
-        // Build from the current parent links so a hand-edited/corrupt tree is
-        // walked correctly even if the cached adjacency is stale.
-        let children = build_children_map(&self.records);
+        // The adjacency is maintained on every mutation (`push_record`/`rebuild`),
+        // so rebuilding it here would only rescan the records.
+        let children = &self.children_by_parent;
         // An explicit stack instead of recursion: a crafted chain of N nested
         // records would otherwise consume N stack frames (a deep file overflows
         // the default thread stack). Children are pushed in reverse so the pop
@@ -541,7 +541,9 @@ impl DicomDirectory {
         }
         // 0 = unvisited, 1 = on the current path, 2 = finished
         let mut state = vec![0u8; count];
-        let children = build_children_map(&self.records);
+        // The adjacency is maintained on every mutation, so it already reflects
+        // `records`; rescanning them here would be redundant.
+        let children = &self.children_by_parent;
         // Iterative DFS (enter/leave marks) keeps a crafted deep tree off the
         // call stack; the recursion used one frame per level.
         let mut stack: Vec<(usize, bool)> = Vec::new();
@@ -1196,19 +1198,30 @@ fn stitch(
     // positions of the record items in the file; fall back to item order when
     // the raw bytes cannot be scanned (e.g. round-tripped through a dataset)
     let (offsets, matched) = record_offsets(bytes, dataset, &items, little_endian);
-    if !matched && has_stored_links(dataset, &items) {
-        // A deflated payload has no byte positions to point at, and a source
-        // whose layout does not match the stored links cannot be stitched: the
-        // records stay in file order and the hierarchy is flat. Say so instead of
-        // silently handing back a tree the file does not describe.
-        tracing::warn!(
-            target: "radicom::media",
-            "DICOMDIR record offsets do not match the file layout; the directory hierarchy is flattened",
-        );
+    if !matched {
+        // The stored links are absolute file offsets, but the fallback positions
+        // are record indices, not offsets. A stored value that happens to land in
+        // 0..count (a deflated payload, or a layout-incompatible source with more
+        // records than the smallest offset) would then name the wrong record.
+        // Keep the records in file order and flatten the hierarchy (§12.2); only
+        // a directory that *stores* links is worth the warning.
+        if has_stored_links(dataset, &items) {
+            tracing::warn!(
+                target: "radicom::media",
+                "DICOMDIR record offsets do not match the file layout; the directory hierarchy is flattened",
+            );
+        }
+        let count = items.len();
+        let records = items
+            .into_iter()
+            .map(|dataset| DirectoryRecord {
+                dataset,
+                parent: None,
+            })
+            .collect();
+        return (records, (0..count).collect());
     }
-    // A zero link means "none" (PS3.3 F.4), so it never names a record. Without
-    // this guard an index-order fallback (offset 0 == first record) would turn
-    // every "no child" into a pointer at record 0.
+    // A zero link means "none" (PS3.3 F.4), so it never names a record.
     let mut by_offset = HashMap::with_capacity(offsets.len());
     for (index, offset) in offsets.into_iter().enumerate() {
         if offset != 0 {
@@ -2231,6 +2244,57 @@ mod tests {
     }
 
     #[test]
+    fn a_deflated_directory_keeps_file_order_and_flattens_the_tree() {
+        // A deflated payload has no byte positions the stored offsets can name,
+        // so the records cannot be stitched (§12.2). Enough records also make
+        // some absolute offsets small enough to be mistaken for record indices;
+        // trusting them used to invent parents and skip roots, corrupting the
+        // tree instead of flattening it.
+        let mut dir = DicomDirectory::new("MYFS");
+        for index in 0..800u32 {
+            dir.add_file(
+                &instance(
+                    "P1",
+                    "1.2.3",
+                    "1.2.3.4",
+                    CT,
+                    &format!("1.2.3.4.{}", index + 5),
+                ),
+                format!("IMG{index:04}"),
+            )
+            .unwrap();
+        }
+        let record_count = dir.records().len();
+        // rebuild while readable, then deflate the dataset: the stored offsets
+        // still name the uncompressed layout the scan cannot find again
+        dir.rebuild().unwrap();
+        dir.file
+            .dataset
+            .set_transfer_syntax(syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone());
+        let bytes = dir.file.to_bytes(&WriteOptions::default()).unwrap();
+
+        let reopened = DicomDirectory::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            reopened.records().len(),
+            record_count,
+            "every record survived"
+        );
+        assert_eq!(
+            reopened.roots(),
+            (0..record_count).collect::<Vec<_>>(),
+            "an unmatched layout keeps file order and flattens the hierarchy"
+        );
+        assert!(
+            reopened
+                .records()
+                .iter()
+                .all(|record| record.parent.is_none()),
+            "no record gets a parent it cannot prove"
+        );
+        reopened.validate().expect("a flat directory is valid");
+    }
+
+    #[test]
     fn a_deep_record_chain_walks_and_validates_without_recursion() {
         // A crafted directory can nest tens of thousands of levels; walk() and
         // validate() used one stack frame per level and overflowed the thread
@@ -2631,10 +2695,20 @@ mod tests {
         let mut dir = DicomDirectory::new("MYFS");
         dir.add_file(&instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.5"), "A")
             .unwrap();
+        dir.add_file(&instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.6"), "B")
+            .unwrap();
         let visited = dir.walk();
-        assert_eq!(visited.len(), 4);
+        assert_eq!(visited.len(), 5);
         assert_eq!(visited[0], (0, 0), "the patient is a root");
         assert_eq!(visited[3], (3, 3), "the image sits three levels down");
+        assert_eq!(
+            visited[4],
+            (4, 3),
+            "a record added later hangs under the same series"
+        );
+        // walk and validate read the adjacency maintained by the mutations
+        dir.validate()
+            .expect("the maintained adjacency is consistent");
     }
 
     #[test]
@@ -2734,9 +2808,12 @@ mod tests {
         let mut dir = DicomDirectory::new("MYFS");
         dir.add_file(&instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.5"), "A")
             .unwrap();
-        // records 2 (series) and 3 (image) link to each other, forming a cycle
+        // records 2 (series) and 3 (image) link to each other, forming a cycle.
+        // The adjacency is a maintained cache, so a direct record edit must
+        // refresh it the way a mutation would.
         dir.records[2].parent = Some(3);
         dir.records[3].parent = Some(2);
+        dir.children_by_parent = build_children_map(&dir.records);
         let error = dir.validate().unwrap_err();
         assert!(
             format!("{error:?}").contains("not reachable"),

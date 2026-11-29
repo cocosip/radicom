@@ -779,67 +779,57 @@ impl<'a> PixelData<'a> {
                     _ => Vr::Ob,
                 };
                 let bytes = data.as_ref();
-                if self.bits_allocated()? != 1 && bytes.len().is_multiple_of(2) {
+                if self.bits_allocated()? == 1 {
+                    self.append_native_bits(bytes, index, vr)?;
+                } else {
                     let buffer: SharedBuffer = Arc::new(MemoryBuffer::from(bytes.to_vec()));
                     self.append_native_parts(buffer, index, vr)?;
-                } else {
-                    let mut combined = match self.dataset.item(&PIXEL_DATA) {
-                        Some(DicomItem::Element(e)) => match e.value().as_buffer() {
-                            Some(b) => b.data()?.to_vec(),
-                            None => Vec::new(),
-                        },
-                        _ => Vec::new(),
-                    };
-                    if self.bits_allocated()? == 1 {
-                        // PS3.5 §8.1.1 Note 2: 1-bit native frames are bit-continuous,
-                        // so frame `index` starts at bit `index * rows * cols` and may
-                        // share a byte with the previous/next frame. Keep the bytes
-                        // already written (including a shared first byte), extend the
-                        // value, then OR this frame's bits into place.
-                        let frame_bits = (self.width() as usize)
-                            * (self.height() as usize)
-                            * (self.samples_per_pixel() as usize);
-                        let start_bit =
-                            (index as usize).checked_mul(frame_bits).ok_or_else(|| {
-                                pixel_err(format!("frame {index} bit offset overflows"))
-                            })?;
-                        let end_byte = (start_bit + frame_bits).div_ceil(8);
-                        combined.truncate(end_byte.min(combined.len()));
-                        combined.resize(end_byte, 0);
-                        let src = data.as_ref();
-                        for bit_index in 0..frame_bits {
-                            let bit = (src.get(bit_index / 8).copied().unwrap_or(0)
-                                >> (bit_index % 8))
-                                & 1;
-                            if bit == 1 {
-                                let position = start_bit + bit_index;
-                                combined[position / 8] |= 1u8 << (position % 8);
-                            }
-                        }
-                    } else {
-                        // `index * frame_size` data bytes are stored, plus at most
-                        // one trailing pad from the previous append; drop that pad
-                        // so the new frame starts on a frame boundary (review #4).
-                        let natural = if index == 0 {
-                            0
-                        } else {
-                            (index as u64).saturating_mul(self.uncompressed_frame_size()?) as usize
-                        };
-                        combined.truncate(natural.min(combined.len()));
-                        combined.extend_from_slice(bytes);
-                    }
-                    if combined.len() % 2 == 1 {
-                        combined.push(0);
-                    }
-                    let buffer: SharedBuffer = Arc::new(MemoryBuffer::from(combined));
-                    self.dataset.insert_or_update(DicomItem::Element(
-                        crate::model::element::DicomElement::new_bytes(PIXEL_DATA, vr, buffer),
-                    ));
                 }
                 self.bump_frame_count(index + 1);
                 Ok(index)
             }
         }
+    }
+
+    /// The native Pixel Data value, when the element holds bytes.
+    fn native_value(&self) -> Option<SharedBuffer> {
+        match self.dataset.item(&PIXEL_DATA) {
+            Some(DicomItem::Element(e)) => e.value().as_buffer().cloned(),
+            _ => None,
+        }
+    }
+
+    /// The frames already stored, truncated to `keep` bytes, as buffer parts.
+    ///
+    /// `index * frame_size` data bytes are stored, plus at most one trailing pad
+    /// from the previous append; truncating to the natural frame boundary drops
+    /// that pad (review #4). The kept bytes stay a zero-copy range view, so an
+    /// append never copies the value accumulated so far.
+    fn stored_native_prefix(&self, keep: u64) -> (Vec<SharedBuffer>, u64) {
+        let mut parts: Vec<SharedBuffer> = Vec::with_capacity(2);
+        let Some(old) = self.native_value() else {
+            return (parts, 0);
+        };
+        let kept = old.size().min(keep);
+        if kept > 0 {
+            if kept == old.size() {
+                parts.push(old);
+            } else {
+                parts.push(Arc::new(RangeBuffer::new(old, 0, kept)));
+            }
+        }
+        (parts, kept)
+    }
+
+    /// Inserts native Pixel Data as one composite value over `parts`.
+    fn insert_native_parts(&mut self, parts: Vec<SharedBuffer>, vr: Vr) {
+        self.dataset.insert_or_update(DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                PIXEL_DATA,
+                vr,
+                Arc::new(CompositeBuffer::new(parts)),
+            ),
+        ));
     }
 
     /// Appends one evenly sized native frame as another part of the value.
@@ -860,32 +850,80 @@ impl<'a> PixelData<'a> {
         } else {
             (index as u64).saturating_mul(self.uncompressed_frame_size()?)
         };
-        let mut parts: Vec<SharedBuffer> = Vec::with_capacity(2);
-        let mut total = 0u64;
-        if let Some(old) = match self.dataset.item(&PIXEL_DATA) {
-            Some(DicomItem::Element(e)) => e.value().as_buffer().cloned(),
-            _ => None,
-        } {
-            let keep = old.size().min(natural);
-            total += keep;
-            if keep == old.size() {
-                parts.push(old);
-            } else if keep > 0 {
-                parts.push(Arc::new(RangeBuffer::new(old, 0, keep)));
-            }
-        }
+        let (mut parts, mut total) = self.stored_native_prefix(natural);
         total += frame.size();
         parts.push(frame);
         if total % 2 == 1 {
             parts.push(Arc::new(MemoryBuffer::from(vec![0u8])));
         }
-        self.dataset.insert_or_update(DicomItem::Element(
-            crate::model::element::DicomElement::new_bytes(
-                PIXEL_DATA,
-                vr,
-                Arc::new(CompositeBuffer::new(parts)),
-            ),
-        ));
+        self.insert_native_parts(parts, vr);
+        Ok(())
+    }
+
+    /// Appends one 1-bit native frame without copying the value already stored.
+    ///
+    /// PS3.5 §8.1.1 Note 2: 1-bit native frames are bit-continuous, so frame
+    /// `index` starts at bit `index * rows * cols * samples` and may share a
+    /// byte with its neighbours. Only that shared boundary byte is rebuilt; the
+    /// frames already stored stay zero-copy parts of the composite value.
+    fn append_native_bits(&mut self, src: &[u8], index: u32, vr: Vr) -> Result<(), Error> {
+        let frame_bits = (self.width() as usize)
+            .checked_mul(self.height() as usize)
+            .and_then(|pixels| pixels.checked_mul(self.samples_per_pixel() as usize))
+            .ok_or_else(|| pixel_err(format!("frame {index} pixel count overflows")))?;
+        let start_bit = (index as usize)
+            .checked_mul(frame_bits)
+            .ok_or_else(|| pixel_err(format!("frame {index} bit offset overflows")))?;
+        let shift = start_bit % 8;
+        let prefix = (start_bit / 8) as u64;
+        // The byte this frame starts in may hold the previous frame's tail bits;
+        // they must survive (PS3.5 §8.1.1 Note 2).
+        let boundary = if shift == 0 {
+            0
+        } else {
+            match self.native_value() {
+                Some(old) if prefix < old.size() => {
+                    let mut byte = [0u8; 1];
+                    old.get_byte_range(prefix, &mut byte)
+                        .map_err(|e| pixel_err(format!("pixel data read failed: {e}")))?;
+                    byte[0]
+                }
+                _ => 0,
+            }
+        };
+        let (mut parts, mut total) = self.stored_native_prefix(prefix);
+        if total < prefix {
+            // A value shorter than the frame offset implies is zero-filled, as
+            // the previous whole-value rewrite did.
+            let zeros = (prefix - total) as usize;
+            parts.push(Arc::new(MemoryBuffer::from(vec![0u8; zeros])));
+            total = prefix;
+        }
+        let frame_bytes = frame_bits.div_ceil(8);
+        if shift == 0 {
+            let mut frame = vec![0u8; frame_bytes];
+            let copied = src.len().min(frame_bytes);
+            frame[..copied].copy_from_slice(&src[..copied]);
+            parts.push(Arc::new(MemoryBuffer::from(frame)));
+            total += frame_bytes as u64;
+        } else {
+            let merged_len = (shift + frame_bits).div_ceil(8);
+            let mut merged = vec![0u8; merged_len];
+            merged[0] = boundary;
+            for bit_index in 0..frame_bits {
+                let bit = (src.get(bit_index / 8).copied().unwrap_or(0) >> (bit_index % 8)) & 1;
+                if bit == 1 {
+                    let position = shift + bit_index;
+                    merged[position / 8] |= 1u8 << (position % 8);
+                }
+            }
+            parts.push(Arc::new(MemoryBuffer::from(merged)));
+            total += merged_len as u64;
+        }
+        if total % 2 == 1 {
+            parts.push(Arc::new(MemoryBuffer::from(vec![0u8])));
+        }
+        self.insert_native_parts(parts, vr);
         Ok(())
     }
 
@@ -920,7 +958,7 @@ impl<'a> PixelData<'a> {
                     self.append_native_parts(frame, index, vr)?;
                 } else {
                     // 1-bit native frames are bit-continuous
-                    return self.add_frame(frame.data()?);
+                    self.append_native_bits(frame.data()?.as_ref(), index, vr)?;
                 }
                 self.bump_frame_count(index + 1);
                 Ok(index)
@@ -1105,6 +1143,17 @@ mod tests {
             ds.insert_str(NUMBER_OF_FRAMES, Vr::Is, frames.to_string());
         }
         ds
+    }
+
+    fn stored_pixel_bytes(ds: &Dataset) -> Vec<u8> {
+        match ds.item(&PIXEL_DATA) {
+            Some(DicomItem::Element(e)) => e
+                .value()
+                .as_buffer()
+                .and_then(|buffer| buffer.data().ok().map(|data| data.to_vec()))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
     }
 
     #[test]
@@ -1318,6 +1367,78 @@ mod tests {
             view.get_frame(1).unwrap().data().unwrap().as_ref(),
             &[0b0000_0110]
         );
+    }
+
+    #[test]
+    fn single_bit_appends_pack_three_frames_bit_continuously() {
+        // 5 pixels per frame is not a multiple of 8, so all three frames share
+        // bytes. Concatenated LSB-first by hand:
+        //   f0 = 1 0 1 0 0, f1 = 1 1 0 0 0, f2 = 1 0 0 1 0
+        //   bits 0..8  -> 0b0110_0101; bits 8..15 -> 0b0010_0100
+        let frames = [0b0000_0101u8, 0b0000_0011, 0b0000_1001];
+        let mut ds = mono_dataset(5, 1, 1, 1);
+        {
+            let mut pd = PixelData::create_new(&mut ds).unwrap();
+            for (index, frame) in frames.iter().enumerate() {
+                assert_eq!(pd.add_frame([*frame]).unwrap() as usize, index);
+            }
+        }
+        assert_eq!(
+            stored_pixel_bytes(&ds),
+            vec![0b0110_0101, 0b0010_0100],
+            "three bit-continuous 5-bit frames pack into two bytes"
+        );
+        let view = PixelDataRef::from_dataset(&ds).unwrap();
+        assert_eq!(view.number_of_frames(), 3);
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!(
+                view.get_frame(index as u32)
+                    .unwrap()
+                    .data()
+                    .unwrap()
+                    .as_ref(),
+                &[*frame],
+                "frame {index} re-aligns to its own bits"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_length_eight_bit_appends_keep_only_the_final_pad() {
+        // 5x5 8-bit frames are 25 bytes each: odd, so frames stay contiguous and
+        // only the whole Pixel Data value is padded (docs §9.1, review #4).
+        let frames: Vec<Vec<u8>> = (0..3u8)
+            .map(|frame| (0..25u8).map(|i| frame * 25 + i).collect())
+            .collect();
+        let mut ds = mono_dataset(5, 5, 8, 1);
+        {
+            let mut pd = PixelData::create_new(&mut ds).unwrap();
+            for (index, frame) in frames.iter().enumerate() {
+                assert_eq!(pd.add_frame(frame).unwrap() as usize, index);
+            }
+        }
+        let expected: Vec<u8> = frames.concat();
+        let stored = stored_pixel_bytes(&ds);
+        assert_eq!(
+            &stored[..expected.len()],
+            expected.as_slice(),
+            "25-byte frames are concatenated with no padding between them"
+        );
+        assert_eq!(stored.len(), expected.len() + 1, "only the value is padded");
+        assert_eq!(stored[expected.len()], 0);
+        let view = PixelDataRef::from_dataset(&ds).unwrap();
+        assert_eq!(view.number_of_frames(), 3);
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!(
+                view.get_frame(index as u32)
+                    .unwrap()
+                    .data()
+                    .unwrap()
+                    .as_ref(),
+                frame.as_slice(),
+                "frame {index} starts at its own offset"
+            );
+        }
     }
 
     #[test]

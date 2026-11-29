@@ -166,7 +166,8 @@ pub fn datasets_to_json(datasets: &[Dataset], options: &JsonOptions) -> Result<S
 }
 
 fn write_json(datasets: &[Dataset], options: &JsonOptions, array: bool) -> Result<String> {
-    let mut bytes = Vec::new();
+    let items: usize = datasets.iter().map(Dataset::len).sum();
+    let mut bytes = Vec::with_capacity(128 + items.saturating_mul(48));
     if options.format_indented {
         TextWriter {
             bytes: &mut bytes,
@@ -201,8 +202,34 @@ impl<F: Formatter> TextWriter<'_, F> {
     }
 
     fn dataset(&mut self, dataset: &Dataset) -> Result<()> {
-        // Use the same map ordering and last-key-wins rule as dataset_to_value.
-        // Only keys and item references are retained at each recursion level.
+        // Hex keys are unique by construction and sort in tag order, which is
+        // also `Dataset`'s iteration order, so the key map below is pure
+        // overhead. Keyword keys can collide or reorder, and two private tags
+        // may share one hex key, so both keep the map path.
+        if self.options.tags_as_keywords || has_duplicate_hex_key(dataset) {
+            return self.dataset_map(dataset);
+        }
+        self.formatter.begin_object(self.bytes)?;
+        let mut first = true;
+        for item in dataset.items() {
+            if item.tag().element() == 0 {
+                continue;
+            }
+            self.formatter.begin_object_key(&mut self.bytes, first)?;
+            first = false;
+            write_hex_key(self.bytes, item.tag());
+            self.formatter.end_object_key(&mut self.bytes)?;
+            self.formatter.begin_object_value(&mut self.bytes)?;
+            self.attribute(item)?;
+            self.formatter.end_object_value(&mut self.bytes)?;
+        }
+        Ok(self.formatter.end_object(self.bytes)?)
+    }
+
+    /// The map-based dataset path: same ordering and last-key-wins rule as
+    /// `dataset_to_value`. Only keys and item references are retained at each
+    /// recursion level.
+    fn dataset_map(&mut self, dataset: &Dataset) -> Result<()> {
         let mut keys = Map::new();
         let mut items = Vec::with_capacity(dataset.len());
         for item in dataset.items().filter(|item| item.tag().element() != 0) {
@@ -225,24 +252,85 @@ impl<F: Formatter> TextWriter<'_, F> {
         })
     }
 
+    /// Writes one attribute object directly (§12.1): its value carrier, then
+    /// the optional `keyword`/`name` annotations, then `vr` — the sorted key
+    /// order of the map this used to build.
     fn attribute(&mut self, item: &DicomItem) -> Result<()> {
-        let (mut fields, binary, sequence) = match item {
+        if matches!(item, DicomItem::Fragments(_)) {
+            return Err(JsonError::Fragments);
+        }
+        let annotation = if self.options.write_keyword || self.options.write_name {
+            keyword_and_name(item.tag())
+        } else {
+            None
+        };
+        self.formatter.begin_object(self.bytes)?;
+        let mut first = true;
+        let vr = match item {
             DicomItem::Element(element) => {
-                let (fields, binary) = element_fields(element, self.options)?;
-                (fields, binary, None)
+                let vr = element.vr();
+                match element_carrier(element, self.options)? {
+                    Carrier::None => {}
+                    Carrier::BulkDataUri(uri) => {
+                        self.string_field("BulkDataURI", &uri, &mut first)?;
+                    }
+                    Carrier::InlineBinary(buffer) => {
+                        self.field_key("InlineBinary", &mut first)?;
+                        self.formatter.begin_object_value(&mut self.bytes)?;
+                        self.inline_binary(buffer)?;
+                        self.formatter.end_object_value(&mut self.bytes)?;
+                    }
+                    Carrier::Values(values) => {
+                        self.array_field("Value", &values, Self::value, &mut first)?;
+                    }
+                }
+                vr
             }
             DicomItem::Sequence(sequence) => {
-                let fields = sequence_fields(sequence);
-                (fields, None, Some(sequence.items()))
+                if !sequence.items().is_empty() {
+                    self.array_field("Value", sequence.items(), Self::dataset, &mut first)?;
+                }
+                Vr::Sq
             }
-            DicomItem::Fragments(_) => return Err(JsonError::Fragments),
+            DicomItem::Fragments(_) => unreachable!("checked above"),
         };
-        annotate_fields(&mut fields, item.tag(), self.options);
-        self.object(&fields, |this, key, value| match (key, binary, sequence) {
-            ("InlineBinary", Some(buffer), _) => this.inline_binary(buffer),
-            ("Value", _, Some(items)) => this.array(items, Self::dataset),
-            _ => this.value(value),
-        })
+        if let Some((keyword, name)) = annotation {
+            if self.options.write_keyword {
+                self.string_field("keyword", keyword, &mut first)?;
+            }
+            if self.options.write_name {
+                self.string_field("name", name, &mut first)?;
+            }
+        }
+        self.string_field("vr", vr.code(), &mut first)?;
+        Ok(self.formatter.end_object(self.bytes)?)
+    }
+
+    fn field_key(&mut self, key: &str, first: &mut bool) -> Result<()> {
+        self.formatter.begin_object_key(&mut self.bytes, *first)?;
+        *first = false;
+        serde_json::to_writer(&mut *self.bytes, key)?;
+        Ok(self.formatter.end_object_key(&mut self.bytes)?)
+    }
+
+    fn string_field(&mut self, key: &str, value: &str, first: &mut bool) -> Result<()> {
+        self.field_key(key, first)?;
+        self.formatter.begin_object_value(&mut self.bytes)?;
+        serde_json::to_writer(&mut *self.bytes, value)?;
+        Ok(self.formatter.end_object_value(&mut self.bytes)?)
+    }
+
+    fn array_field<T>(
+        &mut self,
+        key: &str,
+        items: &[T],
+        write_item: impl Fn(&mut Self, &T) -> Result<()>,
+        first: &mut bool,
+    ) -> Result<()> {
+        self.field_key(key, first)?;
+        self.formatter.begin_object_value(&mut self.bytes)?;
+        self.array(items, write_item)?;
+        Ok(self.formatter.end_object_value(&mut self.bytes)?)
     }
 
     fn value(&mut self, value: &Value) -> Result<()> {
@@ -314,6 +402,36 @@ impl<F: Formatter> TextWriter<'_, F> {
 
 fn json_index(value: &Value) -> usize {
     value.as_u64().expect("dataset item index") as usize
+}
+
+/// Writes the quoted 8-hex-digit tag key (§12.1) without allocating.
+fn write_hex_key(bytes: &mut Vec<u8>, tag: &Tag) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let value = (u32::from(tag.group()) << 16) | u32::from(tag.element());
+    bytes.push(b'"');
+    for nibble in (0..8).rev() {
+        bytes.push(DIGITS[((value >> (nibble * 4)) & 0xF) as usize]);
+    }
+    bytes.push(b'"');
+}
+
+/// True when two tags would share one 8-hex-digit key: private tags from
+/// different creators can carry the same group and element. They are adjacent
+/// in `Dataset` order, and `dataset_map` keeps the last-key-wins output.
+fn has_duplicate_hex_key(dataset: &Dataset) -> bool {
+    let mut previous = None;
+    for item in dataset.items() {
+        let tag = item.tag();
+        if tag.element() == 0 {
+            continue;
+        }
+        let key = (tag.group(), tag.element());
+        if previous == Some(key) {
+            return true;
+        }
+        previous = Some(key);
+    }
+    false
 }
 
 /// Serializes a dataset to a JSON value tree (§12.1).
@@ -456,6 +574,17 @@ fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Map
     Ok(fields)
 }
 
+/// One element's value carrier, decided before any bytes are written (§12.1:
+/// a value lives in exactly one of `Value`, `InlineBinary` or `BulkDataURI`).
+enum Carrier<'a> {
+    /// `{"vr": ...}` only: an empty value, an empty binary value or a
+    /// length-0 SQ stored as an element.
+    None,
+    BulkDataUri(String),
+    InlineBinary(&'a SharedBuffer),
+    Values(Vec<Value>),
+}
+
 fn element_fields<'a>(
     element: &'a DicomElement,
     options: &JsonOptions,
@@ -463,6 +592,26 @@ fn element_fields<'a>(
     let vr = element.vr();
     let mut object = Map::new();
     object.insert("vr".to_string(), Value::String(vr.code().to_string()));
+    match element_carrier(element, options)? {
+        Carrier::None => {}
+        Carrier::InlineBinary(buffer) => {
+            object.insert("InlineBinary".to_string(), Value::Null);
+            return Ok((object, Some(buffer)));
+        }
+        Carrier::BulkDataUri(uri) => {
+            object.insert("BulkDataURI".to_string(), Value::String(uri));
+        }
+        Carrier::Values(values) => {
+            object.insert("Value".to_string(), Value::Array(values));
+        }
+    }
+    Ok((object, None))
+}
+
+/// Decides an element's value carrier: the `vr` property is always present,
+/// then at most one carrier (§12.1).
+fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Result<Carrier<'a>> {
+    let vr = element.vr();
 
     // PS3.18 F.2.2 lists the VRs a BulkDataURI may carry; for any other VR the
     // value must be in `Value`, so a caller that deferred it by URI cannot be
@@ -474,8 +623,7 @@ fn element_fields<'a>(
                     "BulkDataURI is not permitted for this VR (PS3.18 F.2.2)",
                 ));
             }
-            object.insert("BulkDataURI".to_string(), Value::String(uri.to_string()));
-            return Ok((object, None));
+            return Ok(Carrier::BulkDataUri(uri.to_string()));
         }
     }
 
@@ -492,8 +640,7 @@ fn element_fields<'a>(
                     .and_then(|provider| provider(element.tag(), buffer))
                     .filter(|uri| !uri.trim().is_empty());
                 if let Some(uri) = uri {
-                    object.insert("BulkDataURI".to_string(), Value::String(uri));
-                    return Ok((object, None));
+                    return Ok(Carrier::BulkDataUri(uri));
                 }
             }
         }
@@ -503,25 +650,24 @@ fn element_fields<'a>(
         if let Some(buffer) = element.value().as_buffer() {
             // an empty binary value carries no carrier at all (§12.1)
             if buffer.size() > 0 {
-                object.insert("InlineBinary".to_string(), Value::Null);
-                return Ok((object, Some(buffer)));
+                return Ok(Carrier::InlineBinary(buffer));
             }
         }
-        return Ok((object, None));
+        return Ok(Carrier::None);
     }
 
     if vr == Vr::Sq {
         // an SQ stored as an element (a length-0 sequence) serializes as a bare
         // {"vr":"SQ"}, with no Value array (§12.1)
-        return Ok((object, None));
+        return Ok(Carrier::None);
     }
 
     let values = element_values(element, vr, options)?;
     // an empty element omits Value entirely (§12.1)
-    if !values.is_empty() {
-        object.insert("Value".to_string(), Value::Array(values));
+    if values.is_empty() {
+        return Ok(Carrier::None);
     }
-    Ok((object, None))
+    Ok(Carrier::Values(values))
 }
 
 /// Builds the `Value` array for a non-binary element (§12.1).
@@ -794,21 +940,50 @@ fn numeric_value(part: &str, mode: NumberMode) -> Value {
             // write a number only when reading it back yields the same text:
             // "1.50" stays a string because a number would lose the zero. The
             // comparison uses the JSON number's own text (serde_json: shortest
-            // round-trip, exponent form), not a hand-rolled formatter.
+            // round-trip, exponent form), not a hand-rolled formatter, and
+            // compares it in place so no per-component String is allocated.
             match trimmed.parse::<f64>() {
-                Ok(value) if value.is_finite() => {
-                    let number = integer_aware_number(trimmed, value)
-                        .unwrap_or_else(|| Value::String(part.to_string()));
-                    if serde_json::to_string(&number).is_ok_and(|text| text == trimmed) {
-                        number
-                    } else {
-                        Value::String(part.to_string())
-                    }
-                }
+                Ok(value) if value.is_finite() => match integer_aware_number(trimmed, value) {
+                    Some(number) if json_text_is(&number, trimmed) => number,
+                    _ => Value::String(part.to_string()),
+                },
                 _ => Value::String(part.to_string()),
             }
         }
     }
+}
+
+/// Compares a value's compact JSON text with `expected` as it is written.
+struct JsonTextMatch<'a> {
+    expected: &'a [u8],
+    position: usize,
+    matches: bool,
+}
+
+impl std::io::Write for JsonTextMatch<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.matches {
+            self.matches = self.expected[self.position..].starts_with(buf);
+        }
+        self.position += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// True when `value`'s compact JSON text is exactly `expected`.
+fn json_text_is(value: &Value, expected: &str) -> bool {
+    let mut matcher = JsonTextMatch {
+        expected: expected.as_bytes(),
+        position: 0,
+        matches: true,
+    };
+    serde_json::to_writer(&mut matcher, value).is_ok()
+        && matcher.matches
+        && matcher.position == expected.len()
 }
 
 /// A JSON number that stays an integer when the text is an integer.
@@ -3191,5 +3366,87 @@ mod tests {
             numeric_value("1e20", NumberMode::PreferablyAsNumber),
             Value::String("1e20".into())
         );
+    }
+
+    #[test]
+    fn streamed_hex_output_equals_the_value_tree() {
+        // The direct writer must emit the same bytes as serializing the value
+        // tree the map-based path builds (values, sequences, binary, PN,
+        // annotations and both formatters).
+        let mut ds = sample();
+        let mut item = Dataset::new();
+        item.insert_str(Tag::CODE_VALUE, Vr::Sh, "113100");
+        item.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^John=John");
+        item.insert_value(Tag::ROWS, 256u16);
+        ds.insert_sequence(Tag::CONTENT_SEQUENCE).push(item);
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            Arc::new(MemoryBuffer::from(vec![1u8, 2, 3, 4])),
+        )));
+        ds.insert_empty(Tag::PATIENT_AGE, Vr::As);
+        ds.insert_str(Tag::SLICE_THICKNESS, Vr::Ds, "1.50\\2.5");
+
+        for format_indented in [false, true] {
+            for (write_keyword, write_name) in [(false, false), (true, true)] {
+                let options = JsonOptions {
+                    format_indented,
+                    write_keyword,
+                    write_name,
+                    ..Default::default()
+                };
+                let tree = dataset_to_value(&ds, &options).unwrap();
+                let expected = if format_indented {
+                    serde_json::to_string_pretty(&tree).unwrap()
+                } else {
+                    serde_json::to_string(&tree).unwrap()
+                };
+                assert_eq!(
+                    dataset_to_json(&ds, &options).unwrap(),
+                    expected,
+                    "indented={format_indented} annotations={write_keyword}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_hex_keys_fall_back_to_the_map_path() {
+        // Two private tags from different creators can share group and element,
+        // so their 8-hex keys collide. The writer must keep the value tree's
+        // last-key-wins output instead of emitting the key twice.
+        let mut ds = Dataset::new();
+        for (creator, text) in [("ACME 1", "first"), ("ACME 2", "second")] {
+            ds.insert_or_update(DicomItem::Element(DicomElement::new_str(
+                Tag::private(0x0011, 0x1010, Arc::new(PrivateCreator::new(creator))),
+                Vr::Lo,
+                text,
+            )));
+        }
+        assert_eq!(ds.len(), 2, "both creator-bound items are stored");
+
+        let options = JsonOptions::default();
+        let expected = serde_json::to_string(&dataset_to_value(&ds, &options).unwrap()).unwrap();
+        let json = dataset_to_json(&ds, &options).unwrap();
+        assert_eq!(json, expected);
+        let value: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value.as_object().unwrap().len(),
+            1,
+            "the two tags share one key: {json}"
+        );
+        assert_eq!(value["00111010"]["Value"][0], "second");
+    }
+
+    #[test]
+    fn json_text_is_compares_the_serialized_text_exactly() {
+        assert!(json_text_is(&serde_json::json!(42), "42"));
+        assert!(!json_text_is(&serde_json::json!(42), "042"));
+        assert!(json_text_is(&serde_json::json!(1.5), "1.5"));
+        assert!(!json_text_is(&serde_json::json!(1.5), "1.50"));
+        assert!(json_text_is(&Value::String("x".into()), "\"x\""));
+        assert!(!json_text_is(&Value::String("x".into()), "x"));
+        // a serialized text longer than expected must not out-of-bounds
+        assert!(!json_text_is(&serde_json::json!("longer"), "\"lo\""));
     }
 }

@@ -315,7 +315,9 @@ impl Dataset {
         let tag = self.resolve_private_write(item.tag(), false);
         match tag {
             Some(t) => {
-                if self.items.contains_key(&t) {
+                // A creator-bound key and its creator-less twin are distinct in
+                // the map but are the same wire attribute (PS3.5 §7.1).
+                if self.items.contains_key(&t) || !self.wire_twins(&t).is_empty() {
                     return Err(Error::Data(DataError::TagAlreadyExists {
                         tag: TagRef(t.group(), t.element()),
                     }));
@@ -343,6 +345,7 @@ impl Dataset {
         }
         let (group, element) = (item.tag().group(), item.tag().element());
         if let Some(t) = self.resolve_private_write(item.tag(), true) {
+            self.remove_wire_twins(&t);
             self.items.insert(t.clone(), item.with_tag(t));
         } else {
             // the private creator group has no free block: the item cannot be
@@ -366,6 +369,7 @@ impl Dataset {
         let (group, element) = (item.tag().group(), item.tag().element());
         match self.resolve_private_write(item.tag(), true) {
             Some(t) => {
+                self.remove_wire_twins(&t);
                 self.items.insert(t.clone(), item.with_tag(t));
                 Ok(self)
             }
@@ -479,6 +483,7 @@ impl Dataset {
     /// that reports it.
     pub fn insert_sequence(&mut self, tag: Tag) -> &mut DicomSequence {
         let tag = self.resolved_insert_tag(tag);
+        self.remove_wire_twins(&tag);
         self.items.insert(
             tag.clone(),
             DicomItem::Sequence(DicomSequence::new(tag.clone())),
@@ -515,6 +520,7 @@ impl Dataset {
     /// has no free creator block (see [`Self::insert_sequence`]).
     pub fn insert_fragments(&mut self, tag: Tag, vr: Vr) -> &mut DicomFragmentSequence {
         let tag = self.resolved_insert_tag(tag);
+        self.remove_wire_twins(&tag);
         self.items.insert(
             tag.clone(),
             DicomItem::Fragments(DicomFragmentSequence::new(tag.clone(), vr)),
@@ -602,7 +608,7 @@ impl Dataset {
     /// True when the creator slot `(group, block)` holds `creator`.
     fn private_slot_matches(&self, group: u16, block: u16, creator: &str) -> bool {
         match self.items.get(&Tag::new(group, block)) {
-            Some(DicomItem::Element(e)) => e.string_value().trim() == creator,
+            Some(DicomItem::Element(e)) => e.text_value().trim() == creator,
             _ => false,
         }
     }
@@ -623,14 +629,19 @@ impl Dataset {
                 return Some(block);
             }
         }
-        for block in 0x10u16..=0xFF {
-            // the creator slot element number IS the block number
-            if self.private_slot_matches(group, block, creator.as_str()) {
+        // One pass over the group's creator slots (0x0010..=0x00FF) instead of
+        // 240 map lookups. The slot's element number IS the block number.
+        let slots = Tag::new(group, 0x0010)..=Tag::new(group, 0x00FF);
+        for (tag, item) in self.items.range(slots) {
+            let DicomItem::Element(e) = item else {
+                continue;
+            };
+            if e.text_value().trim() == creator.as_str() {
                 self.private_blocks
                     .lock()
                     .expect("private block cache")
-                    .insert(key, block);
-                return Some(block);
+                    .insert(key, tag.element());
+                return Some(tag.element());
             }
         }
         None
@@ -675,7 +686,7 @@ impl Dataset {
                     ))
                 });
                 if let DicomItem::Element(e) = entry {
-                    if e.string_value().trim() == creator {
+                    if e.text_value().trim() == creator {
                         self.private_blocks
                             .lock()
                             .expect("private block cache")
@@ -823,6 +834,46 @@ impl Dataset {
                 }
             }
             None => dict_vr,
+        }
+    }
+
+    /// Keys in `items` that carry the same wire `(group, element)` as `tag` but
+    /// differ only in the private creator.
+    ///
+    /// `Tag` ordering keeps a creator-bound `(gggg,ee:CREATOR)` and its
+    /// creator-less twin distinct, but the wire has no creator: writing both is
+    /// a duplicate. A private creator slot (`element <= 0x00FF`) is addressing,
+    /// not an attribute of its own, so it is never a twin.
+    fn wire_twins(&self, tag: &Tag) -> Vec<Tag> {
+        if tag.element() <= 0x00FF {
+            return Vec::new();
+        }
+        if tag.private_creator().is_some() {
+            let bare = Tag::new(tag.group(), tag.element());
+            return if self.items.contains_key(&bare) {
+                vec![bare]
+            } else {
+                Vec::new()
+            };
+        }
+        if !tag.is_private() {
+            return Vec::new();
+        }
+        // The creator-less key sorts before every creator-bound key with the same
+        // pair, so the twins are the run that follows it.
+        self.items
+            .range(tag.clone()..)
+            .take_while(|(key, _)| key.group() == tag.group() && key.element() == tag.element())
+            .filter(|(key, _)| key.private_creator().is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Drops the wire twins of `tag` so an insert-or-update replaces the
+    /// attribute instead of storing the same wire tag twice.
+    fn remove_wire_twins(&mut self, tag: &Tag) {
+        for twin in self.wire_twins(tag) {
+            self.items.remove(&twin);
         }
     }
 
@@ -1521,6 +1572,85 @@ mod tests {
             Vr::Ob,
         )));
         assert_eq!(ds.item(&fragments_tag).unwrap().tag().element(), 0x1003);
+    }
+
+    #[test]
+    fn a_creator_less_and_a_creator_bound_key_are_one_wire_tag() {
+        use crate::model::private_creator::PrivateCreator;
+        let creator = Arc::new(PrivateCreator::new("ACME"));
+        let bound = Tag::private(0x0029, 0x1001, creator.clone());
+        let bare = Tag::new(0x0029, 0x1001);
+
+        // strict insert: the creator-less twin already occupies the wire tag
+        let mut ds = Dataset::new();
+        ds.insert(DicomElement::new_str(bare.clone(), Vr::Lo, "bare"))
+            .unwrap();
+        assert!(matches!(
+            ds.insert(DicomElement::new_str(bound.clone(), Vr::Lo, "bound")),
+            Err(Error::Data(DataError::TagAlreadyExists { .. }))
+        ));
+
+        // or_update: last wins, and the twin is replaced rather than kept
+        ds.insert_or_update(DicomElement::new_str(bound.clone(), Vr::Lo, "bound"));
+        assert_eq!(ds.len(), 1, "one wire tag, one stored item");
+        assert_eq!(ds.get_str(bound.clone()).unwrap(), "bound");
+        assert!(ds
+            .items()
+            .all(|item| item.tag().private_creator().is_some()));
+
+        // the symmetric direction: a creator-bound twin exists, a creator-less
+        // insert replaces (or strictly conflicts with) it
+        let mut ds = Dataset::new();
+        ds.insert(DicomElement::new_str(bound, Vr::Lo, "bound"))
+            .unwrap();
+        assert!(matches!(
+            ds.insert(DicomElement::new_str(bare.clone(), Vr::Lo, "bare")),
+            Err(Error::Data(DataError::TagAlreadyExists { .. }))
+        ));
+        ds.insert_or_update(DicomElement::new_str(bare.clone(), Vr::Lo, "bare"));
+        assert_eq!(ds.len(), 1);
+        assert!(ds
+            .items()
+            .all(|item| item.tag().private_creator().is_none()));
+
+        // distinct creators still coexist (the writer rejects them later, which
+        // is the documented duplicate check, not a silent overwrite)
+        let mut distinct = Dataset::new();
+        for name in ["ACME", "BETA"] {
+            distinct.insert_or_update(DicomElement::new_str(
+                Tag::private(0x0029, 0x1001, Arc::new(PrivateCreator::new(name))),
+                Vr::Lo,
+                name,
+            ));
+        }
+        assert_eq!(distinct.len(), 2);
+    }
+
+    #[test]
+    fn sequence_and_fragment_inserts_replace_a_wire_twin() {
+        use crate::model::private_creator::PrivateCreator;
+        let creator = Arc::new(PrivateCreator::new("ACME"));
+        let bound = Tag::private(0x0029, 0x1001, creator);
+        let bare = Tag::new(0x0029, 0x1001);
+
+        let mut ds = Dataset::new();
+        ds.insert_sequence(bound.clone());
+        ds.insert_sequence(bare.clone());
+        assert_eq!(ds.len(), 1, "the bare sequence replaced its bound twin");
+        assert!(ds.item(&bare).is_some());
+
+        let mut ds = Dataset::new();
+        ds.insert_sequence(bound.clone());
+        ds.insert_fragments(Tag::new(0x0029, 0x1001), Vr::Ob);
+        assert_eq!(ds.len(), 1, "fragments replace a bound sequence twin");
+
+        let mut ds = Dataset::new();
+        ds.insert_sequence(bound);
+        ds.insert_fragments(
+            Tag::private(0x0029, 0x1001, Arc::new(PrivateCreator::new("ACME"))),
+            Vr::Ob,
+        );
+        assert_eq!(ds.len(), 1, "bound fragments replace a bound sequence");
     }
 
     #[test]
@@ -2475,6 +2605,45 @@ mod core13_tests {
         // makes the read resolution fail instead of returning a stale tag
         ds.remove(Tag::new(0x0029, 0x0010));
         assert!(ds.get_element(tag).is_err(), "stale cache is not trusted");
+    }
+
+    #[test]
+    fn a_stored_creator_slot_resolves_without_a_cache_entry() {
+        // A dataset read from the wire has the creator slot but no memo yet.
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::new(0x0029, 0x0030), Vr::Lo, "ACME");
+        let resolved = ds
+            .get_private_tag(
+                Tag::private(0x0029, 0x0001, Arc::new(PrivateCreator::new("ACME"))),
+                false,
+            )
+            .expect("the stored slot resolves its block");
+        assert_eq!(resolved.element(), 0x3001, "block 0x30 from the slot");
+    }
+
+    #[test]
+    fn a_full_creator_group_allocates_no_block() {
+        let mut ds = Dataset::new();
+        for block in 0x10u16..=0xFF {
+            ds.insert_str(Tag::new(0x0029, block), Vr::Lo, format!("CREATOR-{block}"));
+        }
+        let missing = Arc::new(PrivateCreator::new("MISSING"));
+        assert_eq!(
+            ds.get_private_tag(Tag::private(0x0029, 0x0001, missing), true),
+            None,
+            "all 240 slots are taken"
+        );
+        let error = ds
+            .try_insert_or_update(DicomElement::new_str(
+                Tag::private(0x0029, 0x0002, Arc::new(PrivateCreator::new("MISSING"))),
+                Vr::Lo,
+                "v",
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Data(DataError::PrivateTagResolution { .. })
+        ));
     }
 }
 

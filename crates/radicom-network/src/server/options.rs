@@ -223,6 +223,22 @@ pub struct ClientOptions {
     /// Maximum quiet time while waiting for a response to one DIMSE request.
     /// `None` keeps the request wait unbounded.
     pub request_timeout: Option<Duration>,
+    /// How long a peer may stay silent *inside* an unfinished message.
+    ///
+    /// The SCU counterpart of [`ServerOptions::progress_timeout`]: a peer that
+    /// sends part of a PDU, or the first PDVs of a message, and then stalls
+    /// would otherwise hold the client task forever. The bound applies only
+    /// while a message is incomplete — a response command still awaiting its
+    /// dataset, a partially received command/dataset, or a partly received PDU —
+    /// and it is measured per PDU, so a slow but progressing transfer is never
+    /// cut off. An idle association stays unbounded. `None` disables the check.
+    ///
+    /// On expiry the association is ended with A-ABORT and the operation fails
+    /// with the same typed protocol error the SCP reports for a stalled peer.
+    /// The default 60 s is deliberately generous: raise it for links whose peers
+    /// legitimately pause mid-dataset, or set `None` where an idle-association
+    /// watchdog exists instead.
+    pub progress_timeout: Option<Duration>,
     /// How long one socket write may make no progress (default 60 s).
     ///
     /// The SCU counterpart of [`ServerOptions::write_timeout`]: a peer that
@@ -296,6 +312,7 @@ impl Default for ClientOptions {
             #[cfg(feature = "tls")]
             tls_handshake_timeout: Duration::from_secs(10),
             request_timeout: None,
+            progress_timeout: Some(Duration::from_secs(60)),
             write_timeout: Some(Duration::from_secs(60)),
             release_timeout: Duration::from_secs(10),
             tcp: TcpOptions::default(),

@@ -53,6 +53,7 @@ pub enum Vr {
 
 impl Vr {
     /// Two-letter code; internal VRs report `"NONE"` (never serialized).
+    #[inline]
     pub const fn code(self) -> &'static str {
         match self {
             Vr::Ae => "AE",
@@ -93,6 +94,7 @@ impl Vr {
         }
     }
 
+    #[inline]
     pub const fn is_string(self) -> bool {
         matches!(
             self,
@@ -118,6 +120,7 @@ impl Vr {
 
     /// Affected by Specific Character Set (PS3.5 §6.2). `UR` is UTF-8 by
     /// definition and deliberately excluded.
+    #[inline]
     pub const fn is_character_encoded(self) -> bool {
         matches!(
             self,
@@ -148,6 +151,7 @@ impl Vr {
     /// Values may repeat for this VR. Matches fo-dicom `DicomVR.IsMultiValue`:
     /// false only for LT/ST/UR/UT/SQ (and the internal item markers); every
     /// other VR — string and binary alike — is multi-valued.
+    #[inline]
     pub const fn is_multi_value(self) -> bool {
         !matches!(
             self,
@@ -164,6 +168,7 @@ impl Vr {
     }
 
     /// Value padding byte (spec §2 "pad").
+    #[inline]
     pub const fn padding(self) -> u8 {
         if matches!(self, Vr::Ui) {
             0x00
@@ -182,6 +187,7 @@ impl Vr {
 
     /// Byte size of one value unit (spec §2 "unit"); 0 for SQ and the
     /// internal VRs.
+    #[inline]
     pub const fn unit_size(self) -> usize {
         match self {
             Vr::At => 4,
@@ -199,6 +205,7 @@ impl Vr {
     /// Unit size used for endianness conversion (spec §2 "swap"): AT
     /// swaps its two 2-byte components; everything else matches
     /// [`Vr::unit_size`].
+    #[inline]
     pub const fn byte_swap_size(self) -> usize {
         if matches!(self, Vr::At) {
             2

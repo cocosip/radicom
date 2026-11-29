@@ -78,17 +78,38 @@ pub(super) fn replace(
         syntax,
         attributes: DatasetBuilder::with_transfer_syntax(syntax.clone()),
         seen_attributes: HashSet::new(),
-        range: None,
-        fragments: None,
         has_group_length: false,
     };
-    let outcome = DicomReader::default().read(&mut source, syntax, &mut observer, None)?;
-    if outcome != ReadOutcome::Success || !source.is_eof()? {
+    // Stop before the Pixel Data value: a large native value or its fragments
+    // are never materialized just to locate them. The header/fragment scan below
+    // reads only the structural bytes, then the remaining dataset is parsed so
+    // duplicates and trailing elements are still checked.
+    let stop = |state: &crate::io::reader::ParseState| {
+        state.sequence_depth == 0
+            && state.tag == (Tag::PIXEL_DATA.group(), Tag::PIXEL_DATA.element())
+    };
+    let mut range: Option<Range<usize>> = None;
+    loop {
+        let outcome =
+            DicomReader::default().read(&mut source, syntax, &mut observer, Some(&stop))?;
+        match outcome {
+            ReadOutcome::Stopped => {
+                let start = usize::try_from(source.position()?)
+                    .map_err(|_| Error::other("Pixel Data position is too large"))?;
+                let found = observer.pixel_range(start, range.is_some())?;
+                source
+                    .goto(found.end as u64)
+                    .map_err(|error| Error::other(error.to_string()))?;
+                range = Some(found);
+            }
+            ReadOutcome::Success => break,
+            ReadOutcome::Suspended => return Err(Error::other("incomplete source dataset")),
+        }
+    }
+    if !source.is_eof()? {
         return Err(Error::other("incomplete source dataset"));
     }
-    let range = observer
-        .range
-        .ok_or_else(|| Error::other("source has no top-level Pixel Data"))?;
+    let range = range.ok_or_else(|| Error::other("source has no top-level Pixel Data"))?;
     let attributes = observer.attributes.into_dataset();
     for tag in IMAGE_ATTRIBUTES {
         if attributes.item(tag) != replacement.item(tag) {
@@ -261,16 +282,55 @@ struct PixelLocation<'a> {
     syntax: &'a TransferSyntax,
     attributes: DatasetBuilder,
     seen_attributes: HashSet<u32>,
-    range: Option<Range<usize>>,
-    fragments: Option<Range<usize>>,
     has_group_length: bool,
 }
 
 impl PixelLocation<'_> {
-    fn check_pixel_header(&self, start: usize) -> Result<u32, Error> {
-        if self.range.is_some() {
+    /// Validates the Pixel Data header at `start` and returns the whole element
+    /// range, scanning only the header and the fragment-item structure (never
+    /// the value bytes). `already_found` reports a second top-level element.
+    fn pixel_range(&self, start: usize, already_found: bool) -> Result<Range<usize>, Error> {
+        if already_found {
             return Err(Error::other("multiple top-level Pixel Data elements"));
         }
+        let length = self.check_pixel_header(start)?;
+        let header_len = if self.syntax.is_explicit_vr() { 12 } else { 8 };
+        let value_start = start
+            .checked_add(header_len)
+            .ok_or_else(|| Error::other("Pixel Data position is too large"))?;
+        if self.syntax.is_encapsulated() {
+            if length != u32::MAX {
+                return Err(Error::other("invalid encapsulated Pixel Data header"));
+            }
+            // Skip the Basic Offset Table, then walk the fragment item headers to
+            // the sequence delimiter without reading a fragment's bytes.
+            let mut end = self.fragment_item_end(value_start, 4)?;
+            loop {
+                let rest = self.body.get(end..).unwrap_or_default();
+                if rest.starts_with(&SEQUENCE_DELIMITER[..]) {
+                    end += SEQUENCE_DELIMITER.len();
+                    break;
+                }
+                let next = self.fragment_item_end(end, 2)?;
+                if next == end + 8 {
+                    return Err(Error::other("invalid encapsulated Pixel Data fragment"));
+                }
+                end = next;
+            }
+            Ok(start..end)
+        } else {
+            if length == 0 || length % 2 != 0 {
+                return Err(Error::other("invalid native Pixel Data value"));
+            }
+            let value_end = value_start
+                .checked_add(length as usize)
+                .filter(|end| *end <= self.body.len())
+                .ok_or_else(|| Error::other("truncated Pixel Data value"))?;
+            Ok(start..value_end)
+        }
+    }
+
+    fn check_pixel_header(&self, start: usize) -> Result<u32, Error> {
         let endian = self.syntax.endian();
         let tag = Tag::PIXEL_DATA;
         let (group, element) = match endian {
@@ -340,19 +400,6 @@ impl ParseObserver for PixelLocation<'_> {
         if tag.group() == Tag::PIXEL_DATA.group() && tag.element() == 0 {
             self.has_group_length = true;
         }
-        if tag == &Tag::PIXEL_DATA {
-            let start = ctx.position as usize;
-            let length = self.check_pixel_header(start)?;
-            let header_len = if self.syntax.is_explicit_vr() { 12 } else { 8 };
-            if self.syntax.is_encapsulated()
-                || length == 0
-                || length % 2 != 0
-                || u64::from(length) != buffer.size()
-            {
-                return Err(Error::other("invalid native Pixel Data value"));
-            }
-            self.range = Some(start..start + header_len + length as usize);
-        }
         Ok(())
     }
 
@@ -397,44 +444,14 @@ impl ParseObserver for PixelLocation<'_> {
                 "unexpected fragment sequence for {tag}"
             )));
         }
-        if tag == &Tag::PIXEL_DATA {
-            let value = ctx.position as usize;
-            let start = value
-                .checked_sub(12)
-                .ok_or_else(|| Error::other("invalid Pixel Data header position"))?;
-            if !self.syntax.is_encapsulated() || self.check_pixel_header(start)? != u32::MAX {
-                return Err(Error::other("invalid encapsulated Pixel Data header"));
-            }
-            let end_of_table = self.fragment_item_end(value, 4)?;
-            self.fragments = Some(start..end_of_table);
-        }
         Ok(())
     }
 
-    fn on_fragment(&mut self, ctx: &ParseContext, _: SharedBuffer) -> Result<(), Error> {
-        if let Some(range) = &self.fragments {
-            let start = ctx.position as usize;
-            let end = self.fragment_item_end(start, 2)?;
-            if start != range.end || end == start + 8 {
-                return Err(Error::other("invalid encapsulated Pixel Data fragment"));
-            }
-            self.fragments = Some(range.start..end);
-        }
+    fn on_fragment(&mut self, _: &ParseContext, _: SharedBuffer) -> Result<(), Error> {
         Ok(())
     }
 
-    fn on_end_fragment(&mut self, ctx: &ParseContext) -> Result<(), Error> {
-        if let Some(range) = self.fragments.take() {
-            let end = ctx.position as usize;
-            if end != range.end + SEQUENCE_DELIMITER.len()
-                || self.body.get(range.end..end) != Some(SEQUENCE_DELIMITER.as_slice())
-            {
-                return Err(Error::other(
-                    "missing or invalid Pixel Data Sequence Delimitation Item",
-                ));
-            }
-            self.range = Some(range.start..end);
-        }
+    fn on_end_fragment(&mut self, _: &ParseContext) -> Result<(), Error> {
         Ok(())
     }
 }

@@ -1165,26 +1165,42 @@ fn mixed_contexts(
     Ok((builder.to_wire(), roles))
 }
 
-/// True when the open association accepted every context in `wanted` with the
-/// transfer syntax we intend to use.
+/// True when the open association can serve every context in `wanted`.
 ///
-/// An association that accepted the abstract syntax under a *different* transfer
-/// syntax does not cover the request: sending in the preferred syntax would then
-/// silently fall back to the accepted one (and transcode or fail). The caller
-/// closes the association and re-negotiates with the syntax it actually needs.
+/// The accepted context this association would actually use counts, not just
+/// any context with a matching syntax: `pick` prefers the request's first
+/// syntax and otherwise falls back to the first accepted context for the
+/// abstract syntax. Requiring the first proposed syntax to be accepted made a
+/// peer that accepts a non-first syntax close and re-establish the association
+/// for every request — a C-ECHO heartbeat became a TCP connect plus A-ASSOCIATE
+/// per call, because re-negotiating the same proposal list could never change
+/// the answer. Checking the negotiated syntax instead would let a context
+/// negotiated for an earlier request win `pick` and send in a syntax this
+/// request never offered (for example a batch that negotiated JPEG 2000 first,
+/// then a later uncompressed store).
+///
+/// An empty proposal list falls back to the abstract syntax alone.
 fn covers(association: &Association, wanted: &[PresentationContext]) -> bool {
     wanted.iter().all(|context| {
-        match context.transfer_syntaxes.first() {
+        let accepted = match context.transfer_syntaxes.first() {
             Some(preferred) => association
                 .contexts()
                 .find_exact(&context.abstract_syntax, preferred)
-                .is_some(),
-            // A proposal without a syntax can only be checked by abstract syntax.
+                .or_else(|| {
+                    association
+                        .contexts()
+                        .find_abstract(&context.abstract_syntax)
+                }),
             None => association
                 .contexts()
-                .find_abstract(&context.abstract_syntax)
-                .is_some(),
-        }
+                .find_abstract(&context.abstract_syntax),
+        };
+        accepted.is_some_and(|accepted| {
+            context.transfer_syntaxes.is_empty()
+                || context
+                    .transfer_syntaxes
+                    .contains(&accepted.transfer_syntax)
+        })
     })
 }
 
@@ -2741,6 +2757,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peer_that_stalls_inside_a_pdu_times_out_and_is_aborted() {
+        // Review item 1: a peer that announces a large PDU and then stops used
+        // to hang the SCU forever. `progress_timeout` bounds the read once a
+        // frame is partly received, and the stalled association is aborted.
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            crate::test_wire::accept_association(&mut stream).await;
+            let Some(crate::pdu::Pdu::PData(_)) =
+                crate::transport::read_pdu(&mut stream).await.unwrap()
+            else {
+                panic!("expected the C-ECHO request");
+            };
+            // A P-DATA header that declares 4096 body bytes and then stalls
+            // after two of them.
+            let mut header = [0u8; 6];
+            header[0] = 0x04;
+            header[2..].copy_from_slice(&4096u32.to_be_bytes());
+            stream.write_all(&header).await.unwrap();
+            stream.write_all(&[0u8; 2]).await.unwrap();
+            match crate::transport::read_pdu(&mut stream).await.unwrap() {
+                Some(crate::pdu::Pdu::Abort(abort)) => assert_eq!(
+                    abort.source,
+                    crate::error::AbortSource::Provider,
+                    "the SCU ends the stalled association with A-ABORT"
+                ),
+                other => panic!("expected A-ABORT after the stall, got {other:?}"),
+            }
+            // §9.3.8: the A-ABORT is the last PDU; the SCU must close the
+            // stream instead of writing a second abort from the client layer.
+            match crate::transport::read_pdu(&mut stream).await {
+                Ok(None) | Err(_) => {}
+                Ok(Some(other)) => {
+                    panic!("the SCU sent a second PDU after A-ABORT: {other:?}")
+                }
+            }
+        });
+
+        let mut client =
+            DicomClient::new("SCU", "SCP", addr.to_string()).with_options(DicomClientOptions {
+                connection: ClientOptions {
+                    progress_timeout: Some(Duration::from_millis(100)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let started = std::time::Instant::now();
+        let error = client
+            .send_c_echo(sop_class::VERIFICATION)
+            .await
+            .unwrap_err();
+        assert!(
+            crate::transport::is_progress_stall(&error),
+            "the stalled message must report the SCP's progress timeout error: {error:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the call returned promptly instead of waiting for the peer"
+        );
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_default_progress_timeout_still_serves_a_normal_echo() {
+        // The bound must never fire on a peer that answers: three requests on
+        // one association with the default 60 s progress timeout.
+        let (addr, server) = echo_server().await;
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        for _ in 0..3 {
+            let response = client
+                .send_c_echo(sop_class::VERIFICATION)
+                .await
+                .expect("a normal C-ECHO is not cut off");
+            assert_eq!(response.status, crate::dimse::status::SUCCESS);
+        }
+        drop(client);
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn a_protocol_error_is_not_retried() {
         use tokio::io::AsyncWriteExt;
 
@@ -2843,10 +2942,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_implicit_le_association_does_not_cover_a_jpeg_context() {
-        // D: reusing an association that only accepted Implicit VR LE for a
-        // JPEG instance would silently transcode (or fail). `covers` must look
-        // at the transfer syntax, not just the abstract syntax.
+    async fn an_implicit_le_association_does_not_cover_a_jpeg_only_context() {
+        // D: a proposal that offered only JPEG is not covered by an association
+        // that negotiated Implicit VR LE: `covers` still looks at the transfer
+        // syntax, not just at the abstract syntax.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let peer = tokio::spawn(async move {
@@ -2886,10 +2985,12 @@ mod tests {
             ),
             "a JPEG context is not covered by an Implicit-VR-only association"
         );
-        // even with the implicit fallback in the proposal, the preferred JPEG
-        // syntax must be accepted exactly
+        // even with the implicit fallback in the proposal, the association is
+        // covered: the peer chose one of the offered syntaxes, and the send path
+        // uses that negotiated context (transcoding, or failing the instance
+        // under L3). Re-negotiating the same list could never change the answer.
         assert!(
-            !covers(
+            covers(
                 &association,
                 &[PresentationContext::new(
                     1,
@@ -2897,11 +2998,118 @@ mod tests {
                     crate::services::c_store_transfer_syntaxes(JPEG, &[], false)
                 )]
             ),
-            "the preferred JPEG syntax is not accepted"
+            "the accepted Implicit VR LE fallback covers the proposal"
         );
 
         drop(association);
         let _ = peer.await;
+    }
+
+    #[tokio::test]
+    async fn covers_checks_the_context_pick_would_actually_use() {
+        // A batch can negotiate two contexts for one SOP class, e.g. CT/JPEG
+        // first and CT/Implicit second. A later uncompressed store offers
+        // explicit+implicit; the implicit context alone must not make the
+        // association look covered, because `pick` falls back to the first
+        // accepted context (JPEG) and would send a syntax this request never
+        // offered.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            crate::test_wire::accept_association(&mut stream).await;
+            let _ = crate::transport::read_pdu(&mut stream).await;
+        });
+        const CT: &str = "1.2.840.10008.5.1.4.1.1.2";
+        const IMPLICIT: &str = "1.2.840.10008.1.2";
+        const EXPLICIT: &str = "1.2.840.10008.1.2.1";
+        const JPEG: &str = "1.2.840.10008.1.2.4.50";
+        let association = Association::open(
+            addr,
+            "SCU",
+            "SCP",
+            vec![
+                PresentationContext::new(1, CT, vec![JPEG.to_string(), IMPLICIT.to_string()]),
+                PresentationContext::new(3, CT, vec![IMPLICIT.to_string()]),
+            ],
+            crate::server::ClientOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            covers(
+                &association,
+                &[PresentationContext::new(1, CT, vec![JPEG.to_string()])]
+            ),
+            "the accepted JPEG context is covered"
+        );
+        assert!(
+            covers(
+                &association,
+                &[PresentationContext::new(1, CT, vec![IMPLICIT.to_string()])]
+            ),
+            "the accepted Implicit context is covered"
+        );
+        assert!(
+            !covers(
+                &association,
+                &[PresentationContext::new(
+                    1,
+                    CT,
+                    crate::services::c_store_transfer_syntaxes(EXPLICIT, &[], false)
+                )]
+            ),
+            "pick would choose the first accepted context (JPEG), not an offered syntax"
+        );
+
+        drop(association);
+        let _ = peer.await;
+    }
+
+    #[tokio::test]
+    async fn an_association_accepted_with_a_non_first_syntax_serves_every_request() {
+        // Review item 2: `send_c_echo` proposes Implicit VR LE first, so a peer
+        // that only supports Explicit VR LE accepts a syntax that is not the
+        // first one. `covers` used to require the first syntax, so the client
+        // released and re-established the association for every request. The
+        // server's metrics count the associations: two C-ECHOs must share one.
+        use crate::observability::{CountingMetrics, MetricsCollector};
+
+        let metrics = Arc::new(CountingMetrics::new());
+        let server = DicomServer::bind(
+            "127.0.0.1:0",
+            Arc::new(crate::services::VerificationProvider),
+            ServerOptions {
+                supported_transfer_syntaxes: vec![
+                    crate::association::transfer_syntax::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
+                ],
+                metrics: Some(metrics.clone() as Arc<dyn MetricsCollector>),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let handle = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        for _ in 0..2 {
+            let response = client
+                .send_c_echo(sop_class::VERIFICATION)
+                .await
+                .expect("the accepted non-first syntax serves the request");
+            assert_eq!(response.status, crate::dimse::status::SUCCESS);
+        }
+        assert_eq!(
+            metrics.snapshot().associations_opened,
+            1,
+            "both C-ECHOs travel on the one association the peer accepted"
+        );
+        drop(client);
+        handle.abort();
     }
 
     async fn echo_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

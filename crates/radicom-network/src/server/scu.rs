@@ -66,6 +66,31 @@ impl tokio::io::AsyncWrite for ClientStream {
     }
 }
 
+/// Reads the next PDU, bounding the wait while a message is in flight (§11.4).
+///
+/// The idle association waits unbounded for a *new* message; once a command or
+/// dataset is partly received (`in_flight`), a peer that stops sending would
+/// otherwise hold the client task forever. The bound is per PDU, so a slow but
+/// progressing transfer is never cut off. Expiry is the same protocol error the
+/// SCP reports for a stalled peer, so the caller can end the association with
+/// A-ABORT before dropping it.
+async fn read_pdu_with_progress<S: tokio::io::AsyncRead + Unpin>(
+    reader: &mut crate::transport::PduReader,
+    stream: &mut S,
+    progress_timeout: Option<Duration>,
+    in_flight: bool,
+) -> Result<Option<Pdu>> {
+    match progress_timeout {
+        Some(limit) if in_flight => {
+            match tokio::time::timeout(limit, reader.read_pdu(stream)).await {
+                Ok(pdu) => pdu,
+                Err(_) => Err(crate::transport::progress_stall_error()),
+            }
+        }
+        _ => reader.read_pdu(stream).await,
+    }
+}
+
 /// An open association from the SCU side (§11.4 expert layer).
 pub struct Association {
     pub(crate) stream:
@@ -81,6 +106,12 @@ pub struct Association {
     release_timeout: Duration,
     /// Maximum quiet time while waiting for a DIMSE response.
     request_timeout: Option<Duration>,
+    /// How long the peer may stay silent *inside* an unfinished message
+    /// (§11.4). An idle association stays unbounded.
+    progress_timeout: Option<Duration>,
+    /// True once this side sent A-ABORT. PS3.8 §9.3.8 makes it the last PDU,
+    /// so a later [`Self::abort`] must not write a second one.
+    aborted: bool,
     /// Answers reverse C-STORE sub-operations; required for C-GET (§11.4).
     reverse_store: Option<ReverseStoreHandler>,
     /// Answers an incoming N-EVENT-REPORT-RQ (H2); `None` leaves it to the
@@ -416,6 +447,8 @@ impl Association {
             request_cancellation: None,
             release_timeout: options.release_timeout,
             request_timeout: options.request_timeout,
+            progress_timeout: options.progress_timeout,
+            aborted: false,
             reverse_store: None,
             n_event: None,
             pending_incoming: None,
@@ -437,7 +470,10 @@ impl Association {
             // E: accept exactly the Maximum-length-received this side advertised
             pdu_reader: crate::transport::PduReader::with_max_pdu(
                 crate::pdu::clamp_max_pdu_length(options.max_pdu_length),
-            ),
+            )
+            // §11.4: a partly received PDU is progress too, so the framer bounds
+            // the wait for the rest of it.
+            .with_progress_timeout(options.progress_timeout),
             transcoder_cache: std::collections::HashMap::new(),
         })
     }
@@ -521,7 +557,7 @@ impl Association {
                     .keys()
                     .next()
                     .expect("at least one request is pending");
-                let Some(pdu) = self.read_request_pdu(message_id).await? else {
+                let Some(pdu) = self.read_request_pdu(message_id, false).await? else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
                 match pdu {
@@ -901,14 +937,15 @@ impl Association {
                     .expect("a mixed request is in flight");
                 let pdu = if let Some(receiver) = cancellation_receiver.as_mut() {
                     tokio::select! {
-                        pdu = self.read_request_pdu(message_id) => pdu?,
+                        pdu = self.read_request_pdu(message_id, !datasets.is_empty()) => pdu?,
                         changed = receiver.changed() => {
                             if changed.is_err() { cancellation_receiver = None; }
                             continue;
                         }
                     }
                 } else {
-                    self.read_request_pdu(message_id).await?
+                    self.read_request_pdu(message_id, !datasets.is_empty())
+                        .await?
                 };
                 let Some(pdu) = pdu else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
@@ -1858,7 +1895,7 @@ impl Association {
                     self.pending.insert(message_id);
                 }
                 let message_id = *inflight.keys().next().expect("a request is pending");
-                let Some(pdu) = self.read_request_pdu(message_id).await? else {
+                let Some(pdu) = self.read_request_pdu(message_id, false).await? else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
                 match pdu {
@@ -2014,7 +2051,7 @@ impl Association {
                     next += 1;
                 }
                 let message_id = *inflight.keys().next().expect("a request is pending");
-                let Some(pdu) = self.read_request_pdu(message_id).await? else {
+                let Some(pdu) = self.read_request_pdu(message_id, awaiting.is_some()).await? else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
                 match pdu {
@@ -2189,7 +2226,10 @@ impl Association {
         let result = async {
             let mut awaiting_command: Option<(u8, Command)> = None;
             loop {
-                let Some(pdu) = self.read_request_pdu(message_id).await? else {
+                let Some(pdu) = self
+                    .read_request_pdu(message_id, awaiting_command.is_some())
+                    .await?
+                else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
                 match pdu {
@@ -2341,7 +2381,10 @@ impl Association {
         let result = async {
             let mut awaiting_identifier: Option<crate::cmove::CMoveResponse> = None;
             loop {
-                let Some(pdu) = self.read_request_pdu(message_id).await? else {
+                let Some(pdu) = self
+                    .read_request_pdu(message_id, awaiting_identifier.is_some())
+                    .await?
+                else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
                 match pdu {
@@ -2472,7 +2515,13 @@ impl Association {
             let mut awaiting_store: Option<(u8, Command)> = None;
             let mut awaiting_identifier: Option<crate::cget::CGetResponse> = None;
             loop {
-                let Some(pdu) = self.read_request_pdu(message_id).await? else {
+                let Some(pdu) = self
+                    .read_request_pdu(
+                        message_id,
+                        awaiting_store.is_some() || awaiting_identifier.is_some(),
+                    )
+                    .await?
+                else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
                 match pdu {
@@ -2707,18 +2756,44 @@ impl Association {
     /// Reads go through the cancel-safe framer: a request timeout drops the
     /// read future, and without the retained half-frame the next call would
     /// start in the middle of a PDU (NET-14).
-    pub(crate) async fn read_request_pdu(&mut self, message_id: u16) -> Result<Option<Pdu>> {
+    ///
+    /// `awaiting_dataset` marks a response command whose dataset has not arrived
+    /// yet. Together with a partly assembled command/dataset (or an incoming
+    /// N-EVENT-REPORT whose dataset is due) it makes the wait for the next PDU a
+    /// *message in flight*, which `progress_timeout` bounds; an idle association
+    /// stays unbounded, and the framer bounds a partly received PDU itself
+    /// (§11.4). On expiry the association is ended with A-ABORT and the same
+    /// protocol error the SCP reports for a stalled peer.
+    pub(crate) async fn read_request_pdu(
+        &mut self,
+        message_id: u16,
+        awaiting_dataset: bool,
+    ) -> Result<Option<Pdu>> {
+        let in_flight =
+            awaiting_dataset || self.pending_incoming.is_some() || self.assembler.holds_partial();
+        let progress_timeout = self.progress_timeout;
         let deadline = self
             .request_timeout
             .map(|timeout| tokio::time::Instant::now() + timeout);
         let read = async {
             loop {
                 let Some((context_id, cancellation)) = self.request_cancellation.as_mut() else {
-                    return self.pdu_reader.read_pdu(&mut self.stream).await;
+                    return read_pdu_with_progress(
+                        &mut self.pdu_reader,
+                        &mut self.stream,
+                        progress_timeout,
+                        in_flight,
+                    )
+                    .await;
                 };
                 let context_id = *context_id;
                 let cancelled = tokio::select! {
-                    pdu = self.pdu_reader.read_pdu(&mut self.stream) => return pdu,
+                    pdu = read_pdu_with_progress(
+                        &mut self.pdu_reader,
+                        &mut self.stream,
+                        progress_timeout,
+                        in_flight,
+                    ) => return pdu,
                     changed = cancellation.changed() => changed.is_ok() && *cancellation.borrow_and_update() == Some(message_id),
                 };
                 if cancelled {
@@ -2730,12 +2805,26 @@ impl Association {
                 }
             }
         };
-        match deadline {
+        let result = match deadline {
             Some(deadline) => tokio::time::timeout_at(deadline, read)
                 .await
                 .map_err(|_| NetworkError::RequestTimedOut { message_id })?,
             None => read.await,
+        };
+        if let Err(error) = &result {
+            if crate::transport::is_progress_stall(error) {
+                // PS3.8 §9.3.8: the association is dead, tell the peer rather
+                // than leaving it waiting on a stream this side will not use.
+                // Best effort: the stalled peer may also have gone away.
+                let abort = Abort {
+                    source: AbortSource::Provider,
+                    reason: 0,
+                };
+                let _ = write_pdu(&mut self.stream, &Pdu::Abort(abort)).await;
+                self.aborted = true;
+            }
         }
+        result
     }
 
     /// Reads PDUs until the response for `message_id` arrives (§11.2).
@@ -2782,7 +2871,10 @@ impl Association {
         // The matched command whose announced dataset is still to be consumed.
         let mut awaiting_dataset: Option<(u8, Command)> = None;
         loop {
-            let Some(pdu) = self.read_request_pdu(message_id).await? else {
+            let Some(pdu) = self
+                .read_request_pdu(message_id, awaiting_dataset.is_some())
+                .await?
+            else {
                 return Err(NetworkError::ClosedPrematurely { source: None });
             };
             match pdu {
@@ -3004,7 +3096,10 @@ impl Association {
     ) -> Result<(Command, Option<Dataset>)> {
         let mut pending_command: Option<Command> = None;
         loop {
-            let Some(pdu) = self.read_request_pdu(message_id).await? else {
+            let Some(pdu) = self
+                .read_request_pdu(message_id, pending_command.is_some())
+                .await?
+            else {
                 return Err(NetworkError::ClosedPrematurely { source: None });
             };
             match pdu {
@@ -3169,7 +3264,14 @@ impl Association {
     }
 
     /// Aborts the association (§11.2).
+    ///
+    /// A-ABORT is the last PDU (§9.3.8), so an association that already wrote
+    /// one (a progress stall, for instance) only drops the stream here.
     pub async fn abort(mut self, reason: u8) -> Result<()> {
+        if self.aborted {
+            return Ok(());
+        }
+        self.aborted = true;
         let abort = Abort {
             source: AbortSource::User,
             reason,

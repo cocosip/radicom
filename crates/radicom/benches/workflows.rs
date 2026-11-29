@@ -219,6 +219,13 @@ fn dicomdir() {
             ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, format!("1.2.3.4.5.6.7.{i}"));
             ds.insert_str(Tag::PATIENT_ID, Vr::Lo, format!("PID-{i}"));
             ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, format!("DOE^JOHN{i}"));
+            // PS3.3 F.5: the DICOMDIR record keys, not just the instance UIDs
+            ds.insert_str(Tag::STUDY_DATE, Vr::Da, "20240101");
+            ds.insert_str(Tag::STUDY_TIME, Vr::Tm, "120000");
+            ds.insert_str(Tag::STUDY_ID, Vr::Sh, "STUDY1");
+            ds.insert_str(Tag::MODALITY, Vr::Cs, "CT");
+            ds.insert_str(Tag::SERIES_NUMBER, Vr::Is, "1");
+            ds.insert_str(Tag::INSTANCE_NUMBER, Vr::Is, "1");
             ds.insert_str(
                 Tag::STUDY_INSTANCE_UID,
                 Vr::Ui,
@@ -235,7 +242,7 @@ fn dicomdir() {
 
     let iters = 20;
     let ns = time_ops(iters, || {
-        let mut dir = DicomDirectory::new("RADICOM^BENCH");
+        let mut dir = DicomDirectory::new("RADICOM_BENCH");
         for (i, file) in files.iter().enumerate() {
             dir.add_file(file, format!("IMAGES/IM{i:06}"))
                 .expect("add to DICOMDIR");
@@ -245,7 +252,7 @@ fn dicomdir() {
     report("dicomdir_add_100", ns, iters);
 
     let path = std::env::temp_dir().join(format!("radicom-bench-dicomdir-{}", std::process::id()));
-    let mut dir = DicomDirectory::new("RADICOM^BENCH");
+    let mut dir = DicomDirectory::new("RADICOM_BENCH");
     for (i, file) in files.iter().enumerate() {
         dir.add_file(file, format!("IMAGES/IM{i:06}")).unwrap();
     }

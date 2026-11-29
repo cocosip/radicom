@@ -2,7 +2,7 @@
 //! (IO-02; docs/architecture.md §7).
 
 use crate::error::ReaderError;
-use crate::model::buffer::{FileWindow, MemoryBuffer, SharedBuffer};
+use crate::model::buffer::{FileWindow, MemoryBuffer, RangeBuffer, SharedBuffer};
 use crate::model::endian::Endian;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
@@ -19,6 +19,9 @@ pub struct ByteSourceReader<R: Read + Seek> {
     /// When set, large values become lazy windows over this one shared handle
     /// instead of being read into memory (FILE-02).
     window_file: Option<Arc<std::fs::File>>,
+    /// When set, large values become zero-copy [`RangeBuffer`]s over this shared
+    /// in-memory body (an inflated deflated dataset, RD-04/T10).
+    window_memory: Option<SharedBuffer>,
     /// Total source length; `u64::MAX` when it could not be measured, in which
     /// case EOF detection falls back to the read errors.
     len: u64,
@@ -40,6 +43,7 @@ impl<R: Read + Seek> ByteSourceReader<R> {
             inner,
             endian,
             window_file: None,
+            window_memory: None,
             len,
             pos,
         }
@@ -51,18 +55,40 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         self
     }
 
+    /// Attaches the shared allocation that backs this source, so large values
+    /// stay zero-copy windows over it instead of being copied out (deflated
+    /// bodies have no file to window and are otherwise materialized per value).
+    pub fn with_shared_window(mut self, source: SharedBuffer) -> Self {
+        self.window_memory = Some(source);
+        self
+    }
+
     /// A lazy window over the value about to be read (does not advance).
     /// `None` when this reader has no window source.
     pub fn window_at_current(&mut self, len: u64) -> io::Result<Option<SharedBuffer>> {
         let pos = self.pos;
-        match &self.window_file {
-            Some(file) => Ok(Some(Arc::new(FileWindow::from_shared(
+        if let Some(file) = &self.window_file {
+            return Ok(Some(Arc::new(FileWindow::from_shared(
                 file.clone(),
                 pos,
                 len,
-            )))),
-            None => Ok(None),
+            ))));
         }
+        if let Some(source) = &self.window_memory {
+            // `read_value_buffer` already checked the length against the source,
+            // but a window is a public input: reject a range past it instead of
+            // building a buffer that panics on access.
+            pos.checked_add(len)
+                .filter(|end| *end <= source.size())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "value window exceeds the in-memory source",
+                    )
+                })?;
+            return Ok(Some(Arc::new(RangeBuffer::new(source.clone(), pos, len))));
+        }
+        Ok(None)
     }
 
     pub fn into_inner(self) -> R {

@@ -97,6 +97,33 @@ fn out_of_range(offset: u64, len: usize, size: u64) -> io::Error {
     )
 }
 
+/// Scratch size for a chunked [`ByteBuffer::copy_to`] (bounded, not the value).
+const COPY_CHUNK: usize = 64 * 1024;
+
+/// Streams `buffer` through a bounded scratch buffer, so `copy_to` never
+/// materializes a lazy value. A byte-swapping caller passes a `chunk_size`
+/// aligned to its swap unit so every chunk holds whole units.
+fn copy_chunked(
+    buffer: &dyn ByteBuffer,
+    w: &mut dyn io::Write,
+    chunk_size: usize,
+) -> io::Result<u64> {
+    let size = buffer.size();
+    if size == 0 {
+        return Ok(0);
+    }
+    let chunk_size = chunk_size.max(1);
+    let mut scratch = vec![0u8; chunk_size];
+    let mut offset = 0u64;
+    while offset < size {
+        let take = (size - offset).min(chunk_size as u64) as usize;
+        buffer.get_byte_range(offset, &mut scratch[..take])?;
+        w.write_all(&scratch[..take])?;
+        offset += take as u64;
+    }
+    Ok(size)
+}
+
 /// A reference to bytes that live outside the dataset, addressed by URI
 /// (fo-dicom `BulkDataUriByteBuffer`; JSON `BulkDataURI` carrier, docs/architecture.md §12.1).
 ///
@@ -323,6 +350,11 @@ impl ByteBuffer for RangeBuffer {
             .checked_add(offset)
             .ok_or_else(|| out_of_range(offset, buf.len(), self.len))?;
         self.inner.get_byte_range(start, buf)
+    }
+    fn copy_to(&self, w: &mut dyn io::Write) -> io::Result<u64> {
+        // Stream through the inner buffer: never materialize the window just to
+        // write it out.
+        copy_chunked(self, w, COPY_CHUNK)
     }
 }
 
@@ -564,6 +596,13 @@ impl ByteBuffer for EndianBuffer {
         buf.copy_from_slice(&tmp[off..off + buf.len()]);
         Ok(())
     }
+    fn copy_to(&self, w: &mut dyn io::Write) -> io::Result<u64> {
+        // Keep every chunk on a whole-unit boundary so a unit is never split
+        // across two swaps (the writer's streaming path has the same rule).
+        let unit = self.unit.max(1);
+        let chunk = (COPY_CHUNK / unit).max(1) * unit;
+        copy_chunked(self, w, chunk)
+    }
 }
 
 /// Appends one padding byte when the inner size is odd
@@ -614,47 +653,16 @@ impl ByteBuffer for EvenLengthBuffer {
         buf[taken..].fill(0);
         Ok(())
     }
-}
-
-/// Lazily materialized bytes (fo-dicom `LazyByteBuffer`): the producer
-/// closure runs once, on first access.
-#[derive(Clone)]
-pub struct LazyBuffer<F: Fn() -> Vec<u8> + Send + Sync> {
-    cell: Arc<once_cell::sync::OnceCell<Bytes>>,
-    produce: F,
-}
-
-impl<F: Fn() -> Vec<u8> + Send + Sync> std::fmt::Debug for LazyBuffer<F> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LazyBuffer")
-            .field("materialized", &self.cell.get().is_some())
-            .finish()
-    }
-}
-
-impl<F: Fn() -> Vec<u8> + Send + Sync> LazyBuffer<F> {
-    pub fn new(produce: F) -> Self {
-        LazyBuffer {
-            cell: Arc::new(once_cell::sync::OnceCell::new()),
-            produce,
+    fn copy_to(&self, w: &mut dyn io::Write) -> io::Result<u64> {
+        // The inner buffer streams itself; the single pad byte is appended here
+        // instead of materializing the value to add it.
+        let written = self.inner.copy_to(w)?;
+        if self.inner.size() % 2 == 1 {
+            w.write_all(&[0])?;
+            Ok(written + 1)
+        } else {
+            Ok(written)
         }
-    }
-
-    /// The producer cannot fail, so size and data share one infallible load.
-    fn bytes(&self) -> &Bytes {
-        self.cell.get_or_init(|| Bytes::from((self.produce)()))
-    }
-}
-
-impl<F: Fn() -> Vec<u8> + Send + Sync> ByteBuffer for LazyBuffer<F> {
-    fn size(&self) -> u64 {
-        self.bytes().len() as u64
-    }
-    fn is_memory(&self) -> bool {
-        true
-    }
-    fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
-        Ok(std::borrow::Cow::Borrowed(self.bytes()))
     }
 }
 
@@ -1184,6 +1192,44 @@ mod tests {
     }
 
     #[test]
+    fn lazy_views_stream_copy_to_like_data() {
+        // Larger than one 64 KiB chunk with an odd size, so chunk boundaries and
+        // the unaligned tail are both exercised.
+        let raw: Vec<u8> = (0..(COPY_CHUNK + 3)).map(|i| (i % 251) as u8).collect();
+        let inner = shared(MemoryBuffer::from(raw.clone()));
+
+        let range = RangeBuffer::new(inner.clone(), 1, raw.len() as u64 - 2);
+        let mut sink = Vec::new();
+        assert_eq!(range.copy_to(&mut sink).unwrap(), range.size());
+        assert_eq!(&sink[..], &raw[1..raw.len() - 1]);
+        assert_eq!(
+            &*range.data().unwrap(),
+            &sink[..],
+            "range copy matches data()"
+        );
+
+        let padded = EvenLengthBuffer::wrap_if_needed(shared(MemoryBuffer::from(raw.clone())));
+        let mut sink = Vec::new();
+        assert_eq!(padded.copy_to(&mut sink).unwrap(), padded.size());
+        assert_eq!(
+            &*padded.data().unwrap(),
+            &sink[..],
+            "even copy matches data()"
+        );
+
+        for unit in [2usize, 4, 8] {
+            let endian = EndianBuffer::new(inner.clone(), unit);
+            let mut sink = Vec::new();
+            assert_eq!(endian.copy_to(&mut sink).unwrap(), endian.size());
+            assert_eq!(
+                &*endian.data().unwrap(),
+                &sink[..],
+                "unit-{unit} swap copy matches data()"
+            );
+        }
+    }
+
+    #[test]
     fn bulk_data_uri_carries_the_uri_not_bytes() {
         let uri = BulkDataUri::new("http://example/x");
         assert_eq!(uri.uri(), "http://example/x");
@@ -1199,24 +1245,6 @@ mod tests {
 
         // an ordinary buffer has no bulk URI
         assert_eq!(MemoryBuffer::from(vec![1]).bulk_uri(), None);
-    }
-
-    #[test]
-    fn lazy_materializes_once() {
-        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let c2 = counter.clone();
-        let lazy = LazyBuffer::new(move || {
-            c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            vec![9, 8, 7]
-        });
-        assert_eq!(lazy.size(), 3);
-        assert_eq!(&*lazy.data().unwrap(), &[9, 8, 7]);
-        assert_eq!(
-            &*lazy.data().unwrap(),
-            &[9, 8, 7],
-            "second access uses the cache"
-        );
-        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1416,7 +1444,7 @@ mod tests {
     }
 
     #[test]
-    fn window_accessors_endian_edges_and_lazy_debug() {
+    fn window_accessors_endian_edges() {
         let path = std::env::temp_dir().join(format!("radicom-acc-{}.bin", std::process::id()));
         std::fs::write(&path, b"0123456789").unwrap();
         {
@@ -1456,10 +1484,6 @@ mod tests {
         let mut out = [0u8; 1];
         even.get_byte_range(1, &mut out).unwrap();
         assert_eq!(out, [8]);
-
-        let lazy = LazyBuffer::new(|| vec![1u8]);
-        assert!(lazy.is_memory());
-        assert!(format!("{lazy:?}").contains("materialized"));
 
         let sw = StreamWindow::new(Box::new(std::io::Cursor::new(b"abcdefgh".to_vec())), 8);
         assert!(format!("{sw:?}").contains("len"));

@@ -1615,9 +1615,7 @@ where
             Some(limit) if in_flight => {
                 match tokio::time::timeout(limit, self.pdu_reader.read_pdu(self.stream)).await {
                     Ok(pdu) => pdu,
-                    Err(_) => Err(NetworkError::Protocol(
-                        "peer stalled inside an unfinished message",
-                    )),
+                    Err(_) => Err(crate::transport::progress_stall_error()),
                 }
             }
             _ => self.pdu_reader.read_pdu(self.stream).await,

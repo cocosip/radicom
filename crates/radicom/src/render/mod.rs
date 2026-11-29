@@ -1236,10 +1236,10 @@ impl RawImage {
             .is_some_and(|e| e.eq_ignore_ascii_case("bmp"));
         let bytes = if is_bmp {
             self.to_bmp()
-        } else if self.pixels_are_gray() {
-            self.to_png()
         } else {
-            self.to_png_rgb()
+            // `to_png` picks grayscale vs true-colour itself, so the "is every
+            // pixel grey" scan runs once instead of once here and once there.
+            self.to_png()
         };
         std::fs::write(path, bytes)?;
         Ok(())
@@ -1762,7 +1762,7 @@ pub fn render_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     match pi {
         Pi::Monochrome1 | Pi::Monochrome2 => render_grayscale_frame(dataset, frame),
         Pi::Rgb => render_rgb_frame(dataset, frame),
-        Pi::PaletteColor => render_palette_frame(dataset, frame),
+        Pi::PaletteColor => render_palette_frame(dataset, frame, None),
         Pi::YbrFull => render_ybr_frame(dataset, frame, false, YbrSampling::Full),
         Pi::YbrFull422 => render_ybr_frame(dataset, frame, false, YbrSampling::H2),
         Pi::YbrPartial422 => render_ybr_frame(dataset, frame, true, YbrSampling::H2),
@@ -1809,14 +1809,34 @@ fn composite_overlays(
     frame: u32,
     color: crate::pixel::Color32,
 ) {
-    for overlay in OverlayData::from_dataset(dataset) {
-        if !is_graphics_overlay(&overlay) {
+    composite_overlay_list(
+        image,
+        dataset,
+        &OverlayData::from_dataset(dataset),
+        frame,
+        color,
+    );
+}
+
+/// OR-composites each overlay covering `frame` onto `image` in `color`
+/// (docs §1.3 step 4). Only Graphics overlays are drawn; ROI overlays are
+/// annotations, not display graphics (fo-dicom `DicomImage.cs:409-412`). A
+/// malformed overlay is skipped, never fatal.
+fn composite_overlay_list(
+    image: &mut RawImage,
+    dataset: &Dataset,
+    overlays: &[OverlayData],
+    frame: u32,
+    color: crate::pixel::Color32,
+) {
+    for overlay in overlays {
+        if !is_graphics_overlay(overlay) {
             continue;
         }
-        if !overlay_covers_frame(&overlay, frame) {
+        if !overlay_covers_frame(overlay, frame) {
             continue;
         }
-        if let Err(error) = image.composite_overlay_at_frame(&overlay, dataset, frame, color) {
+        if let Err(error) = image.composite_overlay_at_frame(overlay, dataset, frame, color) {
             // a malformed overlay must not break the render (docs §10), but it
             // must not vanish silently either: a blank image is not a diagnosis
             tracing::warn!(
@@ -1853,6 +1873,11 @@ pub struct DicomImage {
     /// LUT tables parsed once at construction and reused for every frame (§10).
     voi_lut: Option<Arc<VoiLut>>,
     modality_lut: Option<Arc<ModalityLut>>,
+    /// Palette lookup resolved at construction (only for PALETTE COLOR).
+    palette_lut: Option<Arc<PaletteLut>>,
+    /// Overlay planes resolved at construction, so a render does not re-probe
+    /// the 128 overlay groups every frame (§10).
+    overlays: Vec<OverlayData>,
 }
 
 impl DicomImage {
@@ -1879,9 +1904,19 @@ impl DicomImage {
                 pixel.samples_per_pixel(),
             )
         };
+        // The palette LUT and overlay planes are resolved once per image, like
+        // the geometry and VOI/modality LUTs (§10). A palette that fails to
+        // resolve is left uncached so the render surfaces its own typed error.
+        let palette_lut = {
+            let pixel = PixelDataRef::from_dataset(&owned)?;
+            PaletteLut::build(&pixel).ok().map(Arc::new)
+        };
+        let overlays = OverlayData::from_dataset(&owned);
         Ok(DicomImage {
             voi_lut: parse_voi_lut(&owned),
             modality_lut: parse_modality_lut(&owned),
+            palette_lut,
+            overlays,
             dataset: owned,
             frame,
             window_override: None,
@@ -2043,7 +2078,13 @@ impl DicomImage {
                 },
             )?
         } else {
-            render_frame(&self.dataset, frame)?
+            // A cached palette LUT is threaded in; the free entry point still
+            // resolves its own for one-off renders.
+            if matches!(pi, Pi::PaletteColor) {
+                render_palette_frame(&self.dataset, frame, self.palette_lut.as_deref())?
+            } else {
+                render_frame(&self.dataset, frame)?
+            }
         };
 
         // Output LUT (colormap) applies only to grayscale display, before overlays.
@@ -2054,7 +2095,13 @@ impl DicomImage {
         }
 
         if self.show_overlays {
-            composite_overlays(&mut image, &self.dataset, frame, self.overlay_color);
+            composite_overlay_list(
+                &mut image,
+                &self.dataset,
+                &self.overlays,
+                frame,
+                self.overlay_color,
+            );
         }
         if self.transform.changes_pixels() {
             image = self.transform.apply_to(&image);
@@ -2166,24 +2213,100 @@ fn render_rgb_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     Ok(RawImage::new(width, height, bytes))
 }
 
-/// PaletteColorPipeline (docs §2): palette index → 256-entry R/G/B LUT.
-fn render_palette_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
+/// A palette lookup resolved once, at [`DicomImage`] construction.
+///
+/// Rebuilding it per frame re-parsed the three descriptors and the channel data
+/// and re-allocated the entry table on every render (§10). The flat table is
+/// indexed by the normalised stored value, so a pixel costs one normalize and
+/// one indexed read.
+struct PaletteLut {
+    /// `1 << BitsAllocated` BGRA entries, indexed by the normalised value.
+    table: Vec<[u8; 4]>,
+    depth: BitDepth,
+}
+
+impl std::fmt::Debug for PaletteLut {
+    /// Keep `DicomImage`'s `Debug` from dumping a 65536-entry table.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PaletteLut")
+            .field("entries", &self.table.len())
+            .field("depth", &self.depth)
+            .finish()
+    }
+}
+
+impl PaletteLut {
+    fn build(pixel: &PixelDataRef<'_>) -> Result<Self, Error> {
+        let palette = pixel.palette_color_lut_checked()?;
+        let first_mapped = pixel.palette_first_mapped().unwrap_or(0);
+        let bits = pixel.bits_allocated()?;
+        if !matches!(bits, 8 | 16) {
+            return Err(unsupported(&format!(
+                "bits allocated {bits} is not rendered"
+            )));
+        }
+        let stored = match pixel.bits_stored() {
+            0 => bits,
+            s => s.min(bits),
+        };
+        let depth = BitDepth::new(bits, stored, pixel.high_bit(), false);
+        // PS3.3 C.7.6.3.1.5: input value v maps to entry (v - first_mapped), and
+        // values outside the table clamp to the first/last entry.
+        let black = crate::pixel::Color32::new(0, 0, 0);
+        let table = (0..(1usize << bits))
+            .map(|value| {
+                let entry = value as i32 - first_mapped;
+                let color = if entry < 0 {
+                    palette.first().copied().unwrap_or(black)
+                } else {
+                    palette
+                        .get(entry as usize)
+                        .copied()
+                        .or_else(|| palette.last().copied())
+                        .unwrap_or(black)
+                };
+                [color.b, color.g, color.r, 0xFF]
+            })
+            .collect();
+        #[cfg(test)]
+        PALETTE_LUT_BUILDS.with(|builds| builds.set(builds.get() + 1));
+        Ok(PaletteLut { table, depth })
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Palette LUTs built on this test thread, proving `DicomImage` builds one
+    /// per image instead of one per frame.
+    static PALETTE_LUT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn palette_lut_builds() -> usize {
+    PALETTE_LUT_BUILDS.with(std::cell::Cell::get)
+}
+
+/// PaletteColorPipeline (docs §2): palette index → `BitsAllocated`-wide BGRA LUT.
+///
+/// `lut` is the table cached by [`DicomImage`]; the free [`render_frame`] entry
+/// point passes `None` and builds one for that call.
+fn render_palette_frame(
+    dataset: &Dataset,
+    frame: u32,
+    lut: Option<&PaletteLut>,
+) -> Result<RawImage, Error> {
     let pixel = PixelDataRef::from_dataset(dataset)?;
     if pixel.samples_per_pixel() != 1 {
         return Err(unsupported("PALETTE COLOR expects 1 sample per pixel"));
     }
-    let palette = pixel.palette_color_lut_checked()?;
-    // PS3.3 C.7.6.3.1.5: input value v maps to entry (v - first_mapped), and
-    // values outside the table clamp to the first/last entry.
-    let first_mapped = pixel.palette_first_mapped().unwrap_or(0);
-    // Palette indices are stored values: high-aligned depth metadata must be
-    // normalised before the lookup, exactly like the RGB and grayscale paths.
-    let bits = pixel.bits_allocated()?;
-    let stored = match pixel.bits_stored() {
-        0 => bits,
-        s => s.min(bits),
+    let owned;
+    let lut = match lut {
+        Some(lut) => lut,
+        None => {
+            owned = PaletteLut::build(&pixel)?;
+            &owned
+        }
     };
-    let depth = BitDepth::new(bits, stored, pixel.high_bit(), false);
     let (buffer, width, height, bits) = frame_buffer(&pixel, frame)?;
     let raw_data = buffer.data()?;
     let raw: &[u8] = raw_data.as_ref();
@@ -2192,7 +2315,7 @@ fn render_palette_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error
     if raw.len() < count * unit {
         return Err(unsupported("frame is shorter than rows×cols samples"));
     }
-    let black = crate::pixel::Color32::new(0, 0, 0);
+    let depth = lut.depth;
     let mut bytes = Vec::with_capacity(count * 4);
     for i in 0..count {
         let sample = if unit == 1 {
@@ -2200,18 +2323,9 @@ fn render_palette_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error
         } else {
             u16::from_ne_bytes([raw[i * 2], raw[i * 2 + 1]])
         };
-        let index = depth.normalize(sample);
-        let entry = index as i32 - first_mapped;
-        let color = if entry < 0 {
-            palette.first().copied().unwrap_or(black)
-        } else {
-            palette
-                .get(entry as usize)
-                .copied()
-                .or_else(|| palette.last().copied())
-                .unwrap_or(black)
-        };
-        bytes.extend_from_slice(&[color.b, color.g, color.r, 0xFF]);
+        // The table spans the full allocated width, so every normalised value
+        // (including out-of-range metadata) has an entry.
+        bytes.extend_from_slice(&lut.table[depth.normalize(sample) as usize]);
     }
     Ok(RawImage::new(width, height, bytes))
 }
@@ -3048,6 +3162,15 @@ mod tests {
         // 8x1, byte 0b0000_0001: the first pixel is the least significant bit
         let image = render_frame(&single_bit_image(8, 1, &[0b0000_0001]), 0).unwrap();
         assert_eq!(greys(&image), vec![255, 0, 0, 0, 0, 0, 0, 0]);
+
+        // 2x2, packed 0b0000_1001 read LSB-first: pixels 1,0,0,1
+        let image = render_frame(&single_bit_image(2, 2, &[0b0000_1001]), 0).unwrap();
+        assert_eq!(greys(&image), vec![255, 0, 0, 255]);
+
+        // MONOCHROME1 flips the same bits: 1,0,0,1 → black,white,white,black
+        let mut ds = single_bit_image(2, 2, &[0b0000_1001]);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME1");
+        assert_eq!(greys(&render_frame(&ds, 0).unwrap()), vec![0, 255, 255, 0]);
     }
 
     #[test]
@@ -4018,62 +4141,62 @@ mod tests {
         std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(bytes))
     }
 
-    #[test]
-    fn a_palette_frame_maps_indices_through_the_colour_lut() {
+    /// A 2x1 PALETTE COLOR image: index 0 → red (255,0,0), index 1 → blue.
+    fn palette_image() -> Dataset {
         let mut ds = color_image("PALETTE COLOR", 1, 8, &[0, 1], 0);
         // 6-byte descriptor: [count=2, first=0, bits=8]
-        let desc = || us_bytes(&[2, 0, 8]);
-        ds.insert_or_update(crate::model::item::DicomItem::Element(
-            crate::model::element::DicomElement::new_bytes(
-                Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
-                Vr::Us,
-                desc(),
-            ),
-        ));
-        ds.insert_or_update(crate::model::item::DicomItem::Element(
-            crate::model::element::DicomElement::new_bytes(
-                Tag::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
-                Vr::Us,
-                desc(),
-            ),
-        ));
-        ds.insert_or_update(crate::model::item::DicomItem::Element(
-            crate::model::element::DicomElement::new_bytes(
-                Tag::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR,
-                Vr::Us,
-                desc(),
-            ),
-        ));
-        // 8-bit data: index 0 → red (255,0,0), index 1 → blue (0,0,255)
-        let data = |vals: [u8; 2]| {
-            std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(vals.to_vec()))
-                as crate::model::buffer::SharedBuffer
-        };
-        ds.insert_or_update(crate::model::item::DicomItem::Element(
-            crate::model::element::DicomElement::new_bytes(
-                Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA,
-                Vr::Ow,
-                data([255, 0]),
-            ),
-        ));
-        ds.insert_or_update(crate::model::item::DicomItem::Element(
-            crate::model::element::DicomElement::new_bytes(
-                Tag::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DATA,
-                Vr::Ow,
-                data([0, 0]),
-            ),
-        ));
-        ds.insert_or_update(crate::model::item::DicomItem::Element(
-            crate::model::element::DicomElement::new_bytes(
-                Tag::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DATA,
-                Vr::Ow,
-                data([0, 255]),
-            ),
-        ));
+        for (desc_tag, data_tag, vals) in [
+            (0x1101u16, 0x1201u16, [255u8, 0]), // red: entry0=red, entry1=black
+            (0x1102, 0x1202, [0u8, 0]),         // green
+            (0x1103, 0x1203, [0u8, 255]),       // blue: entry0=black, entry1=blue
+        ] {
+            ds.insert_or_update(crate::model::item::DicomItem::Element(
+                crate::model::element::DicomElement::new_bytes(
+                    Tag::new(0x0028, desc_tag),
+                    Vr::Us,
+                    us_bytes(&[2, 0, 8]),
+                ),
+            ));
+            ds.insert_or_update(crate::model::item::DicomItem::Element(
+                crate::model::element::DicomElement::new_bytes(
+                    Tag::new(0x0028, data_tag),
+                    Vr::Ow,
+                    std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(vals.to_vec()))
+                        as crate::model::buffer::SharedBuffer,
+                ),
+            ));
+        }
+        ds
+    }
+
+    #[test]
+    fn a_palette_frame_maps_indices_through_the_colour_lut() {
+        let ds = palette_image();
         let image = render_frame(&ds, 0).unwrap();
         let b = image.as_bytes();
         assert_eq!(&b[0..4], &[0, 0, 255, 255], "index 0 is red");
         assert_eq!(&b[4..8], &[255, 0, 0, 255], "index 1 is blue");
+    }
+
+    #[test]
+    fn dicom_image_resolves_the_palette_lut_once_for_all_frames() {
+        let ds = palette_image();
+        let before = palette_lut_builds();
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        assert_eq!(
+            palette_lut_builds(),
+            before + 1,
+            "the palette LUT is built at construction"
+        );
+        let first = image.render_frame(0).unwrap();
+        let second = image.render_frame(0).unwrap();
+        assert_eq!(first.as_bytes(), second.as_bytes(), "stable output");
+        assert_eq!(
+            palette_lut_builds(),
+            before + 1,
+            "rendering reuses the cached LUT"
+        );
+        assert_eq!(&first.as_bytes()[0..4], &[0, 0, 255, 255], "index 0 is red");
     }
 
     #[test]
@@ -4507,6 +4630,24 @@ mod tests {
         assert_eq!(
             &img.render().unwrap().as_bytes()[0..4],
             &[128, 255, 128, 255]
+        );
+    }
+
+    #[test]
+    fn a_cached_overlay_render_is_stable() {
+        let ds = image_with_embedded_overlay(&[(0, 0)]);
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let first = image.render().unwrap();
+        let second = image.render().unwrap();
+        assert_eq!(
+            first.as_bytes(),
+            second.as_bytes(),
+            "the cached overlay planes composite identically on every render"
+        );
+        assert_ne!(
+            first.as_bytes(),
+            render_frame(&ds, 0).unwrap().as_bytes(),
+            "the overlay is still composited"
         );
     }
 

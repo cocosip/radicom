@@ -29,7 +29,7 @@ use std::fmt::Write as _;
 /// Renders a dataset as an XML string (XML-01). A deferred value that cannot be
 /// read is an error, not an empty value.
 pub fn dataset_to_xml(dataset: &Dataset) -> Result<String, Error> {
-    let mut out = String::with_capacity(1024);
+    let mut out = String::with_capacity(1024 + dataset.len().saturating_mul(128));
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     // PS3.19 A.1.1: white space in text values is significant.
     out.push_str("<NativeDicomModel xml:space=\"preserve\">\n");
@@ -292,9 +292,11 @@ fn write_inline_binary(
     if buffer.size() == 0 {
         return Ok(());
     }
-    let encoded = base64::engine::general_purpose::STANDARD.encode(buffer.data()?.as_ref());
     indent(out, depth);
-    let _ = writeln!(out, "<InlineBinary>{encoded}</InlineBinary>");
+    out.push_str("<InlineBinary>");
+    // encode straight into the document: no intermediate base64 String
+    base64::engine::general_purpose::STANDARD.encode_string(buffer.data()?.as_ref(), out);
+    out.push_str("</InlineBinary>\n");
     Ok(())
 }
 

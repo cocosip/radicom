@@ -146,6 +146,7 @@ impl DicomFragmentSequence {
 }
 
 impl DicomItem {
+    #[inline]
     pub fn tag(&self) -> &Tag {
         match self {
             DicomItem::Element(e) => e.tag(),

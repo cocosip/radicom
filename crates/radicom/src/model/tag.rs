@@ -35,6 +35,7 @@ impl Tag {
         private_creator: None,
     };
 
+    #[inline]
     pub const fn new(group: u16, element: u16) -> Self {
         Tag {
             group,
@@ -44,6 +45,7 @@ impl Tag {
     }
 
     /// Constructs a private tag bound to `creator`.
+    #[inline]
     pub fn private(group: u16, element: u16, creator: Arc<PrivateCreator>) -> Self {
         debug_assert!(group & 1 == 1, "private tags require an odd group");
         Tag {
@@ -53,14 +55,17 @@ impl Tag {
         }
     }
 
+    #[inline]
     pub const fn group(&self) -> u16 {
         self.group
     }
 
+    #[inline]
     pub const fn element(&self) -> u16 {
         self.element
     }
 
+    #[inline]
     pub fn private_creator(&self) -> Option<&PrivateCreator> {
         self.private_creator.as_deref()
     }
@@ -72,6 +77,7 @@ impl Tag {
     }
 
     /// True for odd groups (PS3.5 §7.8 private data element ranges).
+    #[inline]
     pub const fn is_private(&self) -> bool {
         self.group & 1 == 1
     }
