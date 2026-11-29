@@ -1074,12 +1074,24 @@ impl ContentItem {
     }
 
     /// The children of a container, read from ContentSequence (§12.3).
+    ///
+    /// Owns every child, so it deep-clones each child dataset. Use
+    /// [`Self::children_borrowed`] when the children are only read.
     pub fn children(&self) -> Vec<ContentItem> {
         children_of(&self.dataset)
             .iter()
             .cloned()
             .map(ContentItem::from_dataset)
             .collect()
+    }
+
+    /// The child datasets of a container, borrowed from its ContentSequence
+    /// (§12.3).
+    ///
+    /// Zero-copy: no child dataset is cloned. Mutating a child requires
+    /// [`Self::children`], which owns (and clones) them.
+    pub fn children_borrowed(&self) -> &[Dataset] {
+        children_of(&self.dataset)
     }
 
     /// Appends a child item to a container's ContentSequence (§12.3).
@@ -1562,6 +1574,57 @@ mod tests {
         assert_eq!(children.len(), 2);
         assert_eq!(children[0].text_value().as_deref(), Some("child 1"));
         assert_eq!(children[1].text_value().as_deref(), Some("child 2"));
+    }
+
+    #[test]
+    fn borrowed_children_match_the_owned_children() {
+        let mut root = ContentItem::container(concept(), None, Some("SEPARATE"));
+        root.add_child(ContentItem::text(
+            concept(),
+            Relationship::Contains,
+            "child 1",
+        ));
+        root.add_child(ContentItem::uid_ref(
+            concept(),
+            Relationship::Contains,
+            "1.2.3.4",
+        ));
+
+        let owned = root.children();
+        let borrowed = root.children_borrowed();
+        assert_eq!(borrowed.len(), owned.len());
+        // Same child datasets, in the same order: tags and value UIDs agree.
+        for (dataset, item) in borrowed.iter().zip(&owned) {
+            let borrowed_tags: Vec<_> = dataset.items().map(|entry| entry.tag().clone()).collect();
+            let owned_tags: Vec<_> = item
+                .dataset()
+                .items()
+                .map(|entry| entry.tag().clone())
+                .collect();
+            assert_eq!(borrowed_tags, owned_tags);
+            assert_eq!(
+                dataset.try_get_str(tags::VALUE_TYPE),
+                item.dataset().try_get_str(tags::VALUE_TYPE)
+            );
+        }
+        assert_eq!(
+            borrowed[1].try_get_str(tags::UID).as_deref(),
+            Some("1.2.3.4")
+        );
+        assert_eq!(owned[1].uid_value().as_deref(), Some("1.2.3.4"));
+
+        // Zero-copy: the slice points at the container's own sequence items.
+        let stored = root
+            .dataset()
+            .try_get_sequence(tags::CONTENT_SEQUENCE)
+            .unwrap()
+            .items();
+        assert_eq!(borrowed.as_ptr(), stored.as_ptr());
+
+        // A container without a ContentSequence yields nothing either way.
+        let leaf = ContentItem::container(concept(), None, None);
+        assert!(leaf.children_borrowed().is_empty());
+        assert!(leaf.children().is_empty());
     }
 
     #[test]

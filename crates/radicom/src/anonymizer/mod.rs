@@ -42,9 +42,11 @@ pub struct Anonymizer {
     patient_name: Option<String>,
     patient_id: Option<String>,
     /// Original → replacement UID, kept across calls (fo-dicom `ReplacedUIDs`);
-    /// a `Mutex` so the methods can stay `&self`. Deliberately **not** shared
-    /// across clones: each anonymizer instance keeps its own map.
-    replaced: Arc<Mutex<HashMap<String, String>>>,
+    /// a `Mutex` so the methods can stay `&self`, and an inner `Arc` so a
+    /// snapshot ([`Anonymizer::replaced_uids_arc`]) is one reference bump
+    /// instead of a map copy. Deliberately **not** shared across clones: each
+    /// anonymizer instance keeps its own map.
+    replaced: Arc<Mutex<Arc<HashMap<String, String>>>>,
 }
 
 impl Clone for Anonymizer {
@@ -56,7 +58,7 @@ impl Clone for Anonymizer {
             options: self.options,
             patient_name: self.patient_name.clone(),
             patient_id: self.patient_id.clone(),
-            replaced: Arc::new(Mutex::new(HashMap::new())),
+            replaced: Arc::new(Mutex::new(Arc::new(HashMap::new()))),
         }
     }
 }
@@ -84,7 +86,7 @@ impl Anonymizer {
             options: options.into(),
             patient_name: None,
             patient_id: None,
-            replaced: Arc::new(Mutex::new(HashMap::new())),
+            replaced: Arc::new(Mutex::new(Arc::new(HashMap::new()))),
         }
     }
 
@@ -97,8 +99,21 @@ impl Anonymizer {
 
     /// The original → replacement UID map accumulated so far (§12.5, fo-dicom
     /// `ReplacedUIDs`). Two instances never share it.
+    ///
+    /// Owns a copy; [`Self::replaced_uids_arc`] is the zero-copy form.
     pub fn replaced_uids(&self) -> HashMap<String, String> {
-        lock(&self.replaced).clone()
+        (*self.replaced_uids_arc()).clone()
+    }
+
+    /// The current original → replacement UID map, as a shared snapshot
+    /// (§12.5).
+    ///
+    /// Zero-copy: the snapshot is one `Arc` reference bump, and stays valid and
+    /// unchanged when later replacements update the anonymizer's map. Hold it
+    /// briefly: while a snapshot is alive, the next anonymize pass detaches it
+    /// and copies the map once before replacing entries.
+    pub fn replaced_uids_arc(&self) -> Arc<HashMap<String, String>> {
+        Arc::clone(&lock(&self.replaced))
     }
 
     /// Anonymizes a dataset in place (§12.5).
@@ -117,7 +132,10 @@ impl Anonymizer {
             return Ok(());
         }
         let mut replaced = lock(&self.replaced);
-        self.walk(dataset, &mut replaced)?;
+        // `make_mut` reuses the current allocation unless a snapshot
+        // (`replaced_uids_arc`) still aliases it; then it detaches a fresh map,
+        // so a held snapshot never shows later replacements.
+        self.walk(dataset, Arc::make_mut(&mut replaced))?;
         if !self.options.contains(AnonOption::BasicProfile) {
             return Ok(());
         }
@@ -537,8 +555,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 /// Locks the UID map; a poisoned mutex still holds a consistent map.
 fn lock(
-    map: &Mutex<HashMap<String, String>>,
-) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+    map: &Mutex<Arc<HashMap<String, String>>>,
+) -> std::sync::MutexGuard<'_, Arc<HashMap<String, String>>> {
     map.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -1021,6 +1039,43 @@ mod tests {
             third.try_get_str(Tag::STUDY_INSTANCE_UID).unwrap(),
             a,
             "instances do not share a map"
+        );
+    }
+
+    #[test]
+    fn uid_snapshots_are_shared_until_the_map_changes() {
+        let anon = Anonymizer::basic();
+        let before = anon.replaced_uids_arc();
+        let same = anon.replaced_uids_arc();
+        assert!(
+            Arc::ptr_eq(&before, &same),
+            "an unchanged map is not recopied"
+        );
+        assert!(before.is_empty());
+
+        let mut ds = dataset();
+        anon.anonymize_in_place(&mut ds).unwrap();
+
+        let after = anon.replaced_uids_arc();
+        assert!(
+            !Arc::ptr_eq(&before, &after),
+            "the update detaches a new map"
+        );
+        assert!(
+            before.is_empty(),
+            "a held snapshot never sees later updates"
+        );
+        let replacement = after
+            .get("1.2.3.4")
+            .expect("the SOP instance UID was replaced");
+        assert_eq!(
+            ds.try_get_str(Tag::SOP_INSTANCE_UID).as_deref(),
+            Some(replacement.as_str())
+        );
+        assert_eq!(
+            &anon.replaced_uids(),
+            &*after,
+            "the owned form still returns the same contents"
         );
     }
 
