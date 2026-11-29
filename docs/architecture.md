@@ -233,7 +233,9 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
 - **`FileWindow` is a region on disk, not loaded content.** Any path that promises not to read large
   values must not call `data()`. A failed read from a `FileWindow` or a `StreamWindow` (the temp-file
   spill) returns a real `io::Error` instead of panicking; the `StreamWindow` spill error is sticky,
-  because the source is consumed and cannot be retried.
+  because the source is consumed and cannot be retried. Once `data()` has materialised a `FileWindow`,
+  `get_byte_range`/`copy_to` serve from that cache instead of re-reading the file; a failed
+  materialisation leaves the cell empty and the disk path intact.
 - Byte sources and targets are generic over `Read + Seek` / `Write`, so memory and files share one
   parser implementation.
 - Async code must not perform blocking file IO on a runtime worker thread; use `spawn_blocking`.
@@ -383,6 +385,13 @@ Changing it breaks `radicom-codecs`.
   numerically first and fall back to text — never text-only.
 - Output scaling, spatial transforms (scale/rotate/flip/pan) and MPR reconstruction are separate
   operators applied in that order.
+- MPR `get_cut` hoists the per-slice transform arithmetic and geometry checks out of the pixel loop;
+  outputs stay bit-identical because the sampler reproduces the accumulated-point arithmetic.
+- Full-range YBR (4:4:4 interleaved/planar and 4:2:2) hoists the BT.601 chroma offsets and the
+  raw→8-bit normalisation out of the pixel loop. Output is bit-identical to the scalar formula; a
+  16-bit fixed-point coefficient set was rejected because exact ties (`1.772 × ±125` and the
+  green-channel combination) cannot be represented symmetrically. A 16-bit frame builds the 64 KiB
+  raw→8-bit table only when the frame is large enough to amortise it; small frames shift inline.
 - `DicomGenerator::store_as_dicom` writes native grayscale slices: it forces Explicit VR Little Endian,
   `MONOCHROME2`, `SamplesPerPixel = 1` and an identity rescale, and drops inherited colour, planar,
   palette, ICC and lossy-compression attributes so the new series describes its own pixels.
@@ -408,6 +417,10 @@ Changing it breaks `radicom-codecs`.
 
 Transport (TCP/TLS) → PDU framing → association negotiation → protocol engine → DIMSE services →
 client/server. One tokio task per association. Locks must not be held across `.await`.
+
+Command sets are encoded straight into bytes (`Command::encode_into`), without building a `Dataset` or a
+`MemoryBuffer` per field; `Command::to_dataset` remains the byte-compatible reference. Both encodings are
+identical, so command goldens and existing callers are unaffected.
 
 ### 11.2 PDU and association
 
@@ -494,7 +507,11 @@ client/server. One tokio task per association. Locks must not be held across `.a
   in only to what it serves. The trait is an `async_trait`. Each operation also has a `*_with(request,
   &AssociationInfo)` default method that forwards to the plain form; override it to read the peer's
   calling/called AE (peer-asserted, not authenticated). `FileStoreProvider` is the built-in Storage SCP
-  that writes each instance as `<sop-instance-uid>.dcm` into a directory.
+  that writes each instance as `<sop-instance-uid>.dcm` into a directory. When the instance arrived
+  through a bare-dataset spool it is copied verbatim behind a rebuilt preamble/meta group
+  (`DicomFile::save_received`), skipping the parse→encode round trip; this is pass-through only, so a
+  provider that edits or transcodes must use `save_with`. The receive path still writes and re-reads
+  the spool (three passes); a direct-to-file sink is a separate design.
 - The service-class SCP initiates N-EVENT-REPORT. Without role selection the acceptor is SCP by default;
   the sender is gated by the same SCU-role predicate the receiver validates with, and a report with no
   registered handler is answered `Unrecognized Operation` rather than left unacknowledged.
@@ -592,9 +609,12 @@ client/server. One tokio task per association. Locks must not be held across `.a
 
 - Offsets in DICOMDIR are **absolute byte offsets from the first byte of the file**, including preamble,
   `DICM` and file meta.
-- **Record item offsets must come from the write process itself**, not from scanning for trailing
-  `FFFE,E000` headers. A record containing an embedded sequence (an icon, for instance) makes the scan
-  return the wrong item — a PATIENT record would be mistaken for a STUDY.
+- **Record item offsets must come from the encoded layout**, not from searching for trailing
+  `FFFE,E000` headers. A record containing an embedded sequence (an icon, for instance) makes a header
+  search return the wrong item — a PATIENT record would be mistaken for a STUDY. The writer encodes the
+  directory once with zero offset placeholders, walks the encoded dataset structurally (skipping nested
+  sequences by their own header), and patches the four offset attributes in place; the old scheme's
+  pre-measure pass charset-encoded every string value twice.
 - `add_file` deduplicates through Patient → Study → Series → Instance, reusing nodes by UID.
 - Type 1 record keys are required, never fabricated (PS3.3 F.5-1..F.5-4): a source dataset without
   PatientID, StudyDate/StudyTime/StudyID, Modality/SeriesNumber or InstanceNumber fails `add_file` instead
@@ -603,9 +623,8 @@ client/server. One tokio task per association. Locks must not be held across `.a
 - The Basic Directory IOD has **no SOP Common module**: its identity is the file meta
   `(0002,0003) MediaStorageSOPInstanceUID`, kept stable across saves; there is no dataset `(0008,0018)`.
   A directory loaded without `(0002,0003)` gets one generated once on the next save.
-- Records inherit the directory dataset's SpecificCharacterSet when saved: each item is measured and
-  written as a dataset of its own, so a record without its own `(0008,0005)` would price non-ASCII text
-  as ASCII and corrupt every later offset.
+- Records inherit the directory dataset's SpecificCharacterSet when saved: a record without its own
+  `(0008,0005)` gets the declaration so its encoding is self-describing and a re-save is byte-stable.
 - `(0004,1130) File-set ID` is Type 2: it must be present, may be empty, and is validated as `CS` with
   the 16-character PS3.5 limit; a longer value is an error rather than a truncated ID.
 - `DicomDirectoryBuilder` follows `ScanErrorPolicy`: an unreadable file is skipped (with a warning) by
@@ -636,7 +655,8 @@ client/server. One tokio task per association. Locks must not be held across `.a
 - A code item has **no short/long tag family pair**. The value slot is chosen by length or by URN:
   `CodeValue (0008,0100, SH)`, `LongCodeValue (0008,0119, UC)`, `URNCodeValue (0008,0120, UR)`. Scheme,
   meaning and version are `(0008,0102)`, `(0008,0104)` and `(0008,0103)`.
-- Content items form a tree; preserve it.
+- Content items form a tree; preserve it. `children_borrowed()` exposes the stored child datasets
+  zero-copy for readers; `children()` still clones owned items for mutation.
 - The document dataset **is** the root content item (PS3.3 C.17.2): ValueType CONTAINER, the document
   title in ConceptNameCodeSequence and ContinuityOfContent live at the top level, and every item of the
   top-level ContentSequence is a child with a RelationshipType. `StructuredReport::set_root` hoists a
@@ -666,7 +686,8 @@ client/server. One tokio task per association. Locks must not be held across `.a
   fitted image, EmptyImageDensity only for an image box area that holds no image, Trim box, per-cell
   aspect-fit, Polarity REVERSE, the MinDensity/MaxDensity window and the SmoothingType filter). All of these
   are Film Box attributes (Table C.13-3) read from the dataset; an Image Box SmoothingType overrides the
-  film value (Table C.13-5).
+  film value (Table C.13-5). The Presentation LUT, polarity and density window are pointwise stages
+  composed into one 256-entry table and applied in one pass; smoothing and downscaling keep their order.
 - `Trim` surrounds **each image** on the film (Table C.13-3), so the border is drawn per image-box cell,
   not once around the film's outer edge.
 - `MagnificationType` treats `REPLICATE` and `NONE` as nearest-neighbour (no interpolation) and
@@ -692,6 +713,9 @@ client/server. One tokio task per association. Locks must not be held across `.a
   offset instead of blanked, so intervals between studies survive; a dummy is always syntactically legal
   for its VR (`000Y` for AS, a reserved `example.invalid` URL for UR, `0` for DS/IS).
 - UID replacement must stay consistent **within one anonymizer instance**, otherwise references break.
+  `replaced_uids_arc()` returns a shared snapshot (one refcount bump); while a snapshot is held, the next
+  anonymize pass detaches it and copies the map once, so hold snapshots briefly and use
+  `replaced_uids()` for a detached copy.
 - Recurse into sequences; an `X` action removes the whole sequence, not just its children. A
   blanking action (`D`/`Z`/`U`/`C`) on an encapsulated fragment sequence replaces it with an empty
   sequence of the same tag and VR, so no fragment payload (an icon, a private blob) survives.
