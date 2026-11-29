@@ -704,8 +704,9 @@ impl Drop for TempFile {
 /// positional I/O (`read_at` on Unix, `seek_read` on Windows), so a window
 /// needs no seek cursor and no per-window handle. `get_byte_range`/`copy_to`
 /// read straight from disk (a consumer that only needs part of a large value
-/// never materializes it); `data()` materializes once into the `OnceCell`,
-/// which is the ceiling of the `&[u8]` API.
+/// never materializes it); once `data()` materializes the window into the
+/// `OnceCell`, later range reads and copies are served from those cached bytes
+/// instead of re-reading the file.
 #[derive(Debug)]
 pub struct FileWindow {
     file: Arc<std::fs::File>,
@@ -834,10 +835,21 @@ impl ByteBuffer for FileWindow {
         bytes.get(checked_range(offset, len, self.len).ok()?)
     }
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        checked_range(offset, buf.len(), self.len)?;
+        let range = checked_range(offset, buf.len(), self.len)?;
+        // Once `data()` materialized the window, serve ranges from it instead of
+        // reading the file again: the bytes are immutable after that point, and a
+        // file that changed underneath must not produce a mixed view.
+        if let Some(bytes) = self.cache.get() {
+            buf.copy_from_slice(&bytes[range]);
+            return Ok(());
+        }
         self.read_into(offset, buf)
     }
     fn copy_to(&self, w: &mut dyn io::Write) -> io::Result<u64> {
+        if let Some(bytes) = self.cache.get() {
+            w.write_all(bytes)?;
+            return Ok(bytes.len() as u64);
+        }
         const CHUNK: usize = 1024 * 1024;
         let mut chunk = vec![0u8; CHUNK];
         let mut offset = 0u64;
@@ -1292,6 +1304,52 @@ mod tests {
             let mut sink = Vec::new();
             assert_eq!(w.copy_to(&mut sink).unwrap(), 20);
             assert_eq!(sink, payload[10..30]);
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_materialized_file_window_serves_ranges_from_its_cache() {
+        let path =
+            std::env::temp_dir().join(format!("radicom-test-fw-cache-{}.bin", std::process::id()));
+        let original = [0x10u8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17];
+        std::fs::write(&path, original).unwrap();
+        {
+            let window = FileWindow::open(&path, 0, original.len() as u64).unwrap();
+            assert_eq!(
+                &*window.data().unwrap(),
+                &original,
+                "materializes the cache"
+            );
+
+            // Overwrite the file through a second handle while the window keeps
+            // its read handle open: on Windows both handles share read/write, so
+            // this succeeds and the on-disk bytes really change.
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_all(&[0xFFu8; 8]).unwrap();
+            file.flush().unwrap();
+            drop(file);
+
+            // A fresh window sees the new contents, proving the file changed.
+            let fresh = FileWindow::open(&path, 0, original.len() as u64).unwrap();
+            assert_eq!(&*fresh.data().unwrap(), &[0xFFu8; 8]);
+            drop(fresh);
+
+            // The materialized window keeps serving the cached original bytes.
+            let mut range = [0u8; 3];
+            window.get_byte_range(2, &mut range).unwrap();
+            assert_eq!(range, original[2..5], "range reads come from the cache");
+            let mut sink = Vec::new();
+            assert_eq!(window.copy_to(&mut sink).unwrap(), 8);
+            assert_eq!(sink, original, "copy_to streams the cached bytes");
+
+            // Out-of-range behavior is unchanged by the cache path.
+            let mut out = [0u8; 4];
+            assert_eq!(
+                window.get_byte_range(6, &mut out).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
         }
         std::fs::remove_file(&path).ok();
     }
