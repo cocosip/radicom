@@ -2341,6 +2341,198 @@ enum YbrSampling {
     H2V2,
 }
 
+/// Hoisted BT.601 chroma products for full-range YCbCr → RGB.
+///
+/// The conversion is `y + 1.402·(cr−128)`, `y − 0.344136·(cb−128) −
+/// 0.714136·(cr−128)` and `y + 1.772·(cb−128)` (fo-dicom `YbrFullToRgb`).
+/// Computing the chroma products once and adding the integer luma at pixel time
+/// performs exactly the same f64 additions/products as
+/// [`ybr_full_to_rgb`], so the output is bit-identical.
+///
+/// A 16-bit fixed-point replacement is not bit-identical: at Cb/Cr = ±125 the
+/// float expression is exactly ±221.5 (a rounding tie that `f64::round` moves
+/// away from zero), and no fixed-point coefficient can place both signs of that
+/// tie on the same side (see the exhaustive
+/// `ybr_full_offset_tables_match_the_float_formula_for_every_sample` test).
+struct YbrFullOffsets {
+    r: [f64; 256],
+    g_cb: [f64; 256],
+    g_cr: [f64; 256],
+    b: [f64; 256],
+}
+
+impl YbrFullOffsets {
+    fn new() -> YbrFullOffsets {
+        let mut offsets = YbrFullOffsets {
+            r: [0.0; 256],
+            g_cb: [0.0; 256],
+            g_cr: [0.0; 256],
+            b: [0.0; 256],
+        };
+        for value in 0..256 {
+            let centred = value as f64 - 128.0;
+            offsets.r[value] = 1.402 * centred;
+            offsets.g_cb[value] = 0.344_136 * centred;
+            offsets.g_cr[value] = 0.714_136 * centred;
+            offsets.b[value] = 1.772 * centred;
+        }
+        offsets
+    }
+
+    /// One clamped BGRA pixel; the same operations [`ybr_full_to_rgb`] performs.
+    #[inline(always)]
+    fn pixel(&self, y: u8, cb: u8, cr: u8) -> [u8; 4] {
+        #[inline(always)]
+        fn clamp(value: f64) -> u8 {
+            value.round().clamp(0.0, 255.0) as u8
+        }
+        let y = f64::from(y);
+        let r = clamp(y + self.r[cr as usize]);
+        let g = clamp((y - self.g_cb[cb as usize]) - self.g_cr[cr as usize]);
+        let b = clamp(y + self.b[cb as usize]);
+        [b, g, r, 0xFF]
+    }
+}
+
+/// Reads one 8-bit-range sample from an 8- or 16-bit frame through the frame's
+/// raw-sample → 8-bit-value map (the map applies `BitDepth::normalize` and the
+/// 16→8 / low-stored-bit shifts).
+#[inline(always)]
+fn ybr_sample<const SIXTEEN: bool, F: Fn(u16) -> u8>(raw: &[u8], map: &F, index: usize) -> u8 {
+    if SIXTEEN {
+        map(u16::from_ne_bytes([raw[index * 2], raw[index * 2 + 1]]))
+    } else {
+        map(raw[index] as u16)
+    }
+}
+
+/// Full-range YCbCr → RGB for `YBR_FULL` / `YBR_FULL_422` layouts (interleaved
+/// or planar 4:4:4, and interleaved 4:2:2). `sample_map` turns one raw stored
+/// sample into its 8-bit-range value, so the per-pixel work is clamped adds.
+fn render_ybr_full_bytes<F: Fn(u16) -> u8>(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    bits: u16,
+    sampling: YbrSampling,
+    planar: bool,
+    sample_map: &F,
+) -> Result<Vec<u8>, Error> {
+    let count = width * height;
+    let unit = if bits == 8 { 1 } else { 2 };
+    let offsets = YbrFullOffsets::new();
+    let mut bytes = vec![0xFFu8; count * 4];
+    match sampling {
+        YbrSampling::Full if planar => {
+            // 4:4:4 planar (PS3.3 C.7.6.3.1.3): the Y plane, then Cb, then Cr,
+            // each holding `count` samples.
+            if raw.len() < count * 3 * unit {
+                return Err(unsupported("planar YBR frame is shorter than three planes"));
+            }
+            if bits == 8 {
+                emit_ybr_444_planar::<false, F>(raw, count, sample_map, &offsets, &mut bytes);
+            } else {
+                emit_ybr_444_planar::<true, F>(raw, count, sample_map, &offsets, &mut bytes);
+            }
+        }
+        YbrSampling::Full => {
+            // 4:4:4 interleaved Y, Cb, Cr per pixel.
+            if raw.len() < count * 3 * unit {
+                return Err(unsupported("frame is shorter than rows×cols×3 samples"));
+            }
+            if bits == 8 {
+                emit_ybr_444_interleaved::<false, F>(raw, sample_map, &offsets, &mut bytes);
+            } else {
+                emit_ybr_444_interleaved::<true, F>(raw, sample_map, &offsets, &mut bytes);
+            }
+        }
+        YbrSampling::H2 => {
+            // 4:2:2: per 2 pixels a group of Y1, Y2, Cb, Cr. The frame length is
+            // Rows*Columns*2 (PS3.3 C.7.6.3.1.2 Note 2), which only lines up with
+            // whole pixel-pair groups when Columns is even.
+            if !width.is_multiple_of(2) {
+                return Err(unsupported("4:2:2 requires an even number of columns"));
+            }
+            if raw.len() < width * 2 * height * unit {
+                return Err(unsupported(
+                    "4:2:2 frame is shorter than its subsampled layout",
+                ));
+            }
+            if bits == 8 {
+                emit_ybr_422::<false, F>(raw, width, height, sample_map, &offsets, &mut bytes);
+            } else {
+                emit_ybr_422::<true, F>(raw, width, height, sample_map, &offsets, &mut bytes);
+            }
+        }
+        YbrSampling::H2V2 => {
+            // 4:2:0 is studio-range only; the float path below owns it.
+            return Err(unsupported("4:2:0 is not a full-range YBR layout"));
+        }
+    }
+    Ok(bytes)
+}
+
+fn emit_ybr_444_interleaved<const SIXTEEN: bool, F: Fn(u16) -> u8>(
+    raw: &[u8],
+    map: &F,
+    offsets: &YbrFullOffsets,
+    bytes: &mut [u8],
+) {
+    let (chunks, _) = bytes.as_chunks_mut::<4>();
+    for (index, chunk) in chunks.iter_mut().enumerate() {
+        let base = index * 3;
+        let y = ybr_sample::<SIXTEEN, F>(raw, map, base);
+        let cb = ybr_sample::<SIXTEEN, F>(raw, map, base + 1);
+        let cr = ybr_sample::<SIXTEEN, F>(raw, map, base + 2);
+        let [b, g, r, _] = offsets.pixel(y, cb, cr);
+        chunk[0..3].copy_from_slice(&[b, g, r]);
+    }
+}
+
+fn emit_ybr_444_planar<const SIXTEEN: bool, F: Fn(u16) -> u8>(
+    raw: &[u8],
+    count: usize,
+    map: &F,
+    offsets: &YbrFullOffsets,
+    bytes: &mut [u8],
+) {
+    let (chunks, _) = bytes.as_chunks_mut::<4>();
+    for (index, chunk) in chunks.iter_mut().enumerate() {
+        let y = ybr_sample::<SIXTEEN, F>(raw, map, index);
+        let cb = ybr_sample::<SIXTEEN, F>(raw, map, count + index);
+        let cr = ybr_sample::<SIXTEEN, F>(raw, map, 2 * count + index);
+        let [b, g, r, _] = offsets.pixel(y, cb, cr);
+        chunk[0..3].copy_from_slice(&[b, g, r]);
+    }
+}
+
+fn emit_ybr_422<const SIXTEEN: bool, F: Fn(u16) -> u8>(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    map: &F,
+    offsets: &YbrFullOffsets,
+    bytes: &mut [u8],
+) {
+    // 4 samples (Y1, Y2, Cb, Cr) per pixel pair, `width / 2` pairs per row.
+    let pairs = width / 2;
+    for row in 0..height {
+        let row_base = row * width * 2;
+        let out_row = &mut bytes[row * width * 4..(row + 1) * width * 4];
+        for pair in 0..pairs {
+            let base = row_base + pair * 4;
+            let cb = ybr_sample::<SIXTEEN, F>(raw, map, base + 2);
+            let cr = ybr_sample::<SIXTEEN, F>(raw, map, base + 3);
+            for half in 0..2 {
+                let y = ybr_sample::<SIXTEEN, F>(raw, map, base + half);
+                let [b, g, r, _] = offsets.pixel(y, cb, cr);
+                let pixel = (pair * 2 + half) * 4;
+                out_row[pixel..pixel + 3].copy_from_slice(&[b, g, r]);
+            }
+        }
+    }
+}
+
 /// YCbCr → RGB pipelines (docs §2, PS3.3 C.7.6.3.1.2): YBR_FULL (4:4:4 full
 /// range), YBR_FULL_422 (4:2:2, full range), YBR_PARTIAL_422 (4:2:2,
 /// studio/limited range) and YBR_PARTIAL_420 (4:2:0, studio range). Compressed
@@ -2405,6 +2597,53 @@ fn render_ybr_frame(
     };
     let unit = if bits == 8 { 1usize } else { 2usize };
     let count = (width as usize) * (height as usize);
+
+    // Full-range fast path: hoist the BT.601 chroma products and the raw-sample
+    // normalization out of the pixel loop. It is only taken when every converted
+    // sample fits `u8` — 8-bit frames, and 16-bit frames whose depth metadata
+    // keeps the shifted sample in 0..=255. Partial-range YCbCr keeps the exact
+    // float loop below.
+    if !partial && (depth.stored == bits || depth.high_bit < bits) {
+        let pixels = if bits == 8 {
+            let lut: Vec<u8> = (0..=u8::MAX)
+                .map(|value| to8(u16::from(value)) as u8)
+                .collect();
+            render_ybr_full_bytes(
+                raw,
+                width as usize,
+                height as usize,
+                bits,
+                sampling,
+                planar,
+                &|value: u16| lut[value as usize],
+            )?
+        } else if count * 3 >= (1 << 16) {
+            // a 16-bit frame large enough to amortize the 64 KiB table
+            let lut: Vec<u8> = (0..=u16::MAX).map(|value| to8(value) as u8).collect();
+            render_ybr_full_bytes(
+                raw,
+                width as usize,
+                height as usize,
+                bits,
+                sampling,
+                planar,
+                &|value: u16| lut[value as usize],
+            )?
+        } else {
+            // a small 16-bit frame: computing the shift per sample beats
+            // building a 64 KiB table for a handful of pixels
+            render_ybr_full_bytes(
+                raw,
+                width as usize,
+                height as usize,
+                bits,
+                sampling,
+                planar,
+                &|value: u16| to8(value) as u8,
+            )?
+        };
+        return Ok(RawImage::new(width, height, pixels));
+    }
 
     // Convert one (Y, Cb, Cr) triple to clamped RGB. Cb/Cr are centred on 128
     // (full range) or on the studio midpoint 128 after range expansion (partial).
@@ -3835,7 +4074,7 @@ mod tests {
         samples: &[u16],
         planar: u16,
     ) -> Dataset {
-        let count = samples.len() as u16 / samples_per_pixel.max(1);
+        let count = (samples.len() / samples_per_pixel.max(1) as usize) as u16;
         let mut ds = Dataset::new();
         ds.insert_value(Tag::SAMPLES_PER_PIXEL, samples_per_pixel);
         ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, pi);
@@ -3973,16 +4212,236 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ybr_full_offset_tables_match_the_float_formula() {
+        let offsets = YbrFullOffsets::new();
+        let check = |y: u8, cb: u8, cr: u8| {
+            let (r, g, b) = ybr_full_to_rgb(f64::from(y), f64::from(cb), f64::from(cr));
+            let pixel = offsets.pixel(y, cb, cr);
+            assert_eq!(
+                (pixel[2], pixel[1], pixel[0]),
+                (r, g, b),
+                "y={y} cb={cb} cr={cr}"
+            );
+        };
+        // exhaustive grey axis
+        for value in 0..=255u8 {
+            check(value, 128, 128);
+        }
+        // the rounding ties of the float model: 1.772 * ±125 is exactly ±221.5,
+        // and -0.344136*50 - 0.714136*(-50) is exactly -18.5.
+        for &(cb, cr) in &[(125u8, 128u8), (3u8, 128u8), (78u8, 178u8), (178u8, 78u8)] {
+            for y in 0..=255u8 {
+                check(y, cb, cr);
+            }
+        }
+        // deterministic stride over the cube; the full sweep is #[ignore]d
+        for y in (0..=255u8).step_by(5) {
+            for cb in (0..=255u8).step_by(3) {
+                for cr in (0..=255u8).step_by(7) {
+                    check(y, cb, cr);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "exhaustive 256^3 YBR sweep; run with --release -- --ignored"]
+    fn ybr_full_offset_tables_match_the_float_formula_for_every_sample() {
+        let offsets = YbrFullOffsets::new();
+        for y in 0..=255u8 {
+            for cb in 0..=255u8 {
+                for cr in 0..=255u8 {
+                    let (r, g, b) = ybr_full_to_rgb(f64::from(y), f64::from(cb), f64::from(cr));
+                    let pixel = offsets.pixel(y, cb, cr);
+                    assert_eq!(
+                        (pixel[2], pixel[1], pixel[0]),
+                        (r, g, b),
+                        "y={y} cb={cb} cr={cr}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_range_444_frame_matches_the_float_formula_for_every_chroma_pair() {
+        // 256×256 interleaved 4:4:4: pixel (row, col) carries Cb = col and
+        // Cr = row, so every one of the 65536 chroma pairs is exercised.
+        let (width, height) = (256u16, 256u16);
+        let mut samples = Vec::with_capacity(width as usize * height as usize * 3);
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let y = (row * 7 + col * 13) % 256;
+                samples.extend_from_slice(&[y as u8, col as u8, row as u8]);
+            }
+        }
+        let image = render_frame(&ybr_full_image(width, height, 0, &samples), 0).unwrap();
+        let bytes = image.as_bytes();
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let index = row * width as usize + col;
+                let (y, cb, cr) = (
+                    samples[index * 3],
+                    samples[index * 3 + 1],
+                    samples[index * 3 + 2],
+                );
+                let (r, g, b) = ybr_full_to_rgb(f64::from(y), f64::from(cb), f64::from(cr));
+                assert_eq!(
+                    &bytes[index * 4..index * 4 + 4],
+                    &[b, g, r, 0xFF],
+                    "pixel {row},{col}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_range_422_frame_matches_the_float_formula() {
+        // 6×3, 4:2:2 groups [Y1, Y2, Cb, Cr]; the chroma values include 125,
+        // whose B channel lands exactly on a rounding tie.
+        let (width, height) = (6u16, 3u16);
+        let cb_values = [0u8, 125, 128, 255];
+        let cr_values = [255u8, 3, 178, 128, 78];
+        let mut samples = Vec::new();
+        for row in 0..height as usize {
+            for pair in 0..width as usize / 2 {
+                let y1 = ((row * 41 + pair * 17) % 256) as u8;
+                let y2 = ((row * 71 + pair * 59 + 3) % 256) as u8;
+                let cb = cb_values[(row + pair) % cb_values.len()];
+                let cr = cr_values[(row * 2 + pair) % cr_values.len()];
+                samples.extend_from_slice(&[y1, y2, cb, cr]);
+            }
+        }
+        let image =
+            render_frame(&ybr422_image_of("YBR_FULL_422", width, height, &samples), 0).unwrap();
+        let bytes = image.as_bytes();
+        let mut index = 0;
+        for row in 0..height as usize {
+            for pair in 0..width as usize / 2 {
+                let group = &samples[(row * (width as usize / 2) + pair) * 4..][..4];
+                for (half, &y) in group[..2].iter().enumerate() {
+                    let (r, g, b) =
+                        ybr_full_to_rgb(f64::from(y), f64::from(group[2]), f64::from(group[3]));
+                    assert_eq!(
+                        &bytes[index * 4..index * 4 + 4],
+                        &[b, g, r, 0xFF],
+                        "row {row} pair {pair} half {half}"
+                    );
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sixteen_bit_full_range_frame_matches_the_float_formula() {
+        // 22000 pixels of 16-bit samples (value << 8), enough to take the
+        // 64 KiB raw→8-bit table branch (count * 3 >= 1 << 16); the u16 → u8
+        // lookup feeds the same tables as the 8-bit path.
+        let mut samples = Vec::new();
+        for i in 0..22000u16 {
+            let y = (((u32::from(i) * 37) % 256) << 8) as u16;
+            let cb = (((u32::from(i) * 3) % 256) << 8) as u16;
+            let cr = (((u32::from(i) * 5) % 256) << 8) as u16;
+            samples.extend_from_slice(&[y, cb, cr]);
+        }
+        // all greys, including the 125/128 ties in 16-bit form
+        for value in 0..=255u16 {
+            samples.extend_from_slice(&[value << 8, 128 << 8, 128 << 8]);
+        }
+        let image = render_frame(&color_image("YBR_FULL", 3, 16, &samples, 0), 0).unwrap();
+        let bytes = image.as_bytes();
+        let count = samples.len() / 3;
+        for i in 0..count {
+            let (y, cb, cr) = (
+                (samples[i * 3] >> 8) as u8,
+                (samples[i * 3 + 1] >> 8) as u8,
+                (samples[i * 3 + 2] >> 8) as u8,
+            );
+            let (r, g, b) = ybr_full_to_rgb(f64::from(y), f64::from(cb), f64::from(cr));
+            assert_eq!(&bytes[i * 4..i * 4 + 4], &[b, g, r, 0xFF], "pixel {i}");
+        }
+    }
+
+    #[test]
+    fn a_sixteen_bit_full_range_422_frame_matches_the_float_formula() {
+        // two pixel pairs of 16-bit samples, including the B-channel tie at
+        // Cb = 3 (centred chroma -125) and an extreme Cb/Cr pair.
+        let groups: [[u16; 4]; 2] = [
+            [10 << 8, 200 << 8, 0, 255 << 8],
+            [125 << 8, 128 << 8, 3 << 8, 128 << 8],
+        ];
+        let samples: Vec<u16> = groups.iter().flatten().copied().collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_ne_bytes()).collect();
+        let image = render_frame(&ybr422_image_bits("YBR_FULL_422", 4, 1, 16, &bytes), 0).unwrap();
+        let mut index = 0;
+        for group in groups {
+            for y in [group[0], group[1]] {
+                let (r, g, b) = ybr_full_to_rgb(
+                    f64::from((y >> 8) as u8),
+                    f64::from((group[2] >> 8) as u8),
+                    f64::from((group[3] >> 8) as u8),
+                );
+                assert_eq!(
+                    &image.as_bytes()[index * 4..index * 4 + 4],
+                    &[b, g, r, 0xFF],
+                    "pixel {index}"
+                );
+                index += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn a_sixteen_bit_planar_ybr_full_frame_matches_the_interleaved_one() {
+        let interleaved: [u16; 6] = [128 << 8, 128 << 8, 128 << 8, 100 << 8, 150 << 8, 200 << 8];
+        // the same two pixels as three channel planes: Y plane, Cb plane, Cr plane
+        let planar: [u16; 6] = [128 << 8, 100 << 8, 128 << 8, 150 << 8, 128 << 8, 200 << 8];
+        let interleaved_image =
+            render_frame(&color_image("YBR_FULL", 3, 16, &interleaved, 0), 0).unwrap();
+        let planar_image = render_frame(&color_image("YBR_FULL", 3, 16, &planar, 1), 0).unwrap();
+        assert_eq!(
+            interleaved_image.as_bytes(),
+            planar_image.as_bytes(),
+            "16-bit planar 1 de-interleaves to the same pixels"
+        );
+        let (r, g, b) = ybr_full_to_rgb(128.0, 128.0, 128.0);
+        assert_eq!(&interleaved_image.as_bytes()[0..4], &[b, g, r, 0xFF]);
+    }
+
+    #[test]
+    fn an_eight_bit_low_stored_ybr_frame_uses_the_shifted_samples() {
+        // BitsStored 4 in 8 allocated: stored 15 is left-aligned to 240 by the
+        // sample lookup, not used as 15.
+        let mut ds = ybr_full_image(1, 1, 0, &[15, 8, 8]);
+        ds.insert_value(Tag::BITS_STORED, 4u16);
+        ds.insert_value(Tag::HIGH_BIT, 3u16);
+        let image = render_frame(&ds, 0).unwrap();
+        let (r, g, b) = ybr_full_to_rgb(240.0, 128.0, 128.0);
+        assert_eq!(image.as_bytes(), &[b, g, r, 0xFF]);
+    }
+
     /// Builds a 4:2:2 YBR image of `width`×1 with explicit stored bytes.
     fn ybr422_image(pi: &str, width: u16, bytes: &[u8]) -> Dataset {
+        ybr422_image_of(pi, width, 1, bytes)
+    }
+
+    /// Builds a `width`×`height` 4:2:2 YBR image with explicit stored bytes.
+    fn ybr422_image_of(pi: &str, width: u16, height: u16, bytes: &[u8]) -> Dataset {
+        ybr422_image_bits(pi, width, height, 8, bytes)
+    }
+
+    /// Builds a `width`×`height` 4:2:2 YBR image of `bits` allocated per sample.
+    fn ybr422_image_bits(pi: &str, width: u16, height: u16, bits: u16, bytes: &[u8]) -> Dataset {
         let mut ds = Dataset::new();
         ds.insert_value(Tag::SAMPLES_PER_PIXEL, 3u16);
         ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, pi);
-        ds.insert_value(Tag::ROWS, 1u16);
+        ds.insert_value(Tag::ROWS, height);
         ds.insert_value(Tag::COLUMNS, width);
-        ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
-        ds.insert_value(Tag::BITS_STORED, 8u16);
-        ds.insert_value(Tag::HIGH_BIT, 7u16);
+        ds.insert_value(Tag::BITS_ALLOCATED, bits);
+        ds.insert_value(Tag::BITS_STORED, bits);
+        ds.insert_value(Tag::HIGH_BIT, bits - 1);
         ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
         ds.insert_value(Tag::PLANAR_CONFIGURATION, 0u16);
         ds.insert_or_update(crate::model::item::DicomItem::Element(

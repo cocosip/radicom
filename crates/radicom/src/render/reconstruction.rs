@@ -215,6 +215,16 @@ impl VolumeData {
     ///
     /// `top_left` is the patient-space start corner, `row_dir`/`col_dir` the unit
     /// in-plane directions, and `spacing` the mm step in both directions.
+    ///
+    /// The output is bit-for-bit the fo-dicom loop: patient points are stepped
+    /// exactly as before and each sample still goes through
+    /// [`FrameGeometry::transform_patient_to_image`]'s arithmetic (only the
+    /// per-slice geometry checks are hoisted out of the pixel loop, because
+    /// [`ImageData::from_dataset_frame`] rejects slices without usable geometry).
+    /// Precomputing a combined affine here would not be bit-identical: the
+    /// per-pixel point is accumulated in f64, so re-associating it into
+    /// `base + step * row` changes the low bits (see the randomized reference
+    /// test below).
     pub fn get_cut(
         &self,
         top_left: Point3,
@@ -232,6 +242,10 @@ impl VolumeData {
         let ordered_delta_x = dot(&self.slices_normal, &delta_x);
         let ordered_delta_y = dot(&self.slices_normal, &delta_y);
         let ordered_row_start = dot(&self.slices_normal, &point_to_vector(&top_left));
+
+        let samplers: Vec<CutSampler<'_>> = self.slices.iter().map(CutSampler::new).collect();
+        let first_sampler = &samplers[0];
+        let first_sorting = self.slices[0].sorting_value();
 
         for x in 0..cols {
             let point_x = Point3::new(
@@ -251,36 +265,25 @@ impl VolumeData {
                         // volume stays black (fo-dicom `GetCut` only interpolates
                         // for `index > 0`). Forcing index >= 1 here would
                         // extrapolate from slices 0/1 (PR-02).
-                        let first_slice = &self.slices[0];
-                        if ordered == first_slice.sorting_value() {
-                            if let Ok(first_img) =
-                                first_slice.geometry.transform_patient_to_image(point)
-                            {
-                                if let Some(first_pixel) = first_slice.interpolate(first_img) {
-                                    output[(x + y * cols) as usize] = first_pixel;
-                                }
+                        if ordered == first_sorting {
+                            if let Some(first_pixel) = first_sampler.sample(point) {
+                                output[(x + y * cols) as usize] = first_pixel;
                             }
                         }
                     } else {
                         let next_slice = &self.slices[index];
                         let prev_slice = &self.slices[index - 1];
-                        if let (Ok(next_img), Ok(prev_img)) = (
-                            next_slice.geometry.transform_patient_to_image(point),
-                            prev_slice.geometry.transform_patient_to_image(point),
+                        if let (Some(next_pixel), Some(prev_pixel)) = (
+                            samplers[index].sample(point),
+                            samplers[index - 1].sample(point),
                         ) {
-                            if let (Some(next_pixel), Some(prev_pixel)) = (
-                                next_slice.interpolate(next_img),
-                                prev_slice.interpolate(prev_img),
-                            ) {
-                                let alpha1 = next_slice.sorting_value() - ordered;
-                                let alpha2 = ordered - prev_slice.sorting_value();
-                                if alpha1 + alpha2 != 0.0 {
-                                    output[(x + y * cols) as usize] = (prev_pixel * alpha1
-                                        + next_pixel * alpha2)
-                                        / (alpha1 + alpha2);
-                                } else if ordered == prev_slice.sorting_value() {
-                                    output[(x + y * cols) as usize] = prev_pixel;
-                                }
+                            let alpha1 = next_slice.sorting_value() - ordered;
+                            let alpha2 = ordered - prev_slice.sorting_value();
+                            if alpha1 + alpha2 != 0.0 {
+                                output[(x + y * cols) as usize] =
+                                    (prev_pixel * alpha1 + next_pixel * alpha2) / (alpha1 + alpha2);
+                            } else if ordered == prev_slice.sorting_value() {
+                                output[(x + y * cols) as usize] = prev_pixel;
                             }
                         }
                     }
@@ -320,6 +323,51 @@ impl VolumeData {
             guess += 1;
         }
         None
+    }
+}
+
+/// One slice's resampling transform with the per-slice geometry checks resolved
+/// once per cut instead of once per pixel.
+///
+/// The arithmetic is [`FrameGeometry::transform_patient_to_image`]'s, unchanged:
+/// offset, dot order, both divisions, then [`ImageData::interpolate`]'s bilinear
+/// weights. Slices reaching [`VolumeData::get_cut`] passed
+/// [`ImageData::from_dataset_frame`], which rejects a missing geometry and a
+/// near-zero spacing (both make `geometry_type` `None`), so the checks and the
+/// `Result` can be hoisted without changing any sample.
+struct CutSampler<'a> {
+    image: &'a ImageData,
+    top_left: Point3,
+    row_direction: Vector3,
+    column_direction: Vector3,
+    column_spacing: f64,
+    row_spacing: f64,
+}
+
+impl<'a> CutSampler<'a> {
+    fn new(image: &'a ImageData) -> CutSampler<'a> {
+        let geometry = image.geometry();
+        CutSampler {
+            image,
+            top_left: geometry.point_top_left(),
+            row_direction: geometry.direction_row(),
+            column_direction: geometry.direction_column(),
+            column_spacing: geometry.spacing_between_columns(),
+            row_spacing: geometry.spacing_between_rows(),
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&self, patient: Point3) -> Option<f64> {
+        let d = Point3::new(
+            patient.x - self.top_left.x,
+            patient.y - self.top_left.y,
+            patient.z - self.top_left.z,
+        );
+        let dv = Vector3::new(d.x, d.y, d.z);
+        let column = dv.dot(&self.row_direction) / self.column_spacing;
+        let row = dv.dot(&self.column_direction) / self.row_spacing;
+        self.image.interpolate(Point2::new(column, row))
     }
 }
 
@@ -1331,5 +1379,320 @@ mod tests {
         let eight = slice.render_raw_data(1, false);
         assert_eq!(eight.len(), slice.pixels().len());
         assert!(slice.render_raw_data(3, false).is_empty());
+    }
+
+    /// The pre-optimization `get_cut` body, kept verbatim as the byte-exact
+    /// oracle for the hoisted-geometry inner loop.
+    impl VolumeData {
+        fn get_cut_reference(
+            &self,
+            top_left: Point3,
+            row_dir: Vector3,
+            col_dir: Vector3,
+            rows: u32,
+            cols: u32,
+            spacing: f64,
+        ) -> Slice {
+            let mut output = vec![0.0f64; rows as usize * cols as usize];
+
+            let delta_x = scale(&row_dir, spacing);
+            let delta_y = scale(&col_dir, spacing);
+            let ordered_delta_x = dot(&self.slices_normal, &delta_x);
+            let ordered_delta_y = dot(&self.slices_normal, &delta_y);
+            let ordered_row_start = dot(&self.slices_normal, &point_to_vector(&top_left));
+
+            for x in 0..cols {
+                let point_x = Point3::new(
+                    top_left.x + delta_x.x * x as f64,
+                    top_left.y + delta_x.y * x as f64,
+                    top_left.z + delta_x.z * x as f64,
+                );
+                let mut point = point_x;
+                let mut ordered = ordered_row_start + ordered_delta_x * x as f64;
+                let mut last_index = 0usize;
+                for y in 0..rows {
+                    if let Some(index) = self.sorting_index(ordered, last_index) {
+                        last_index = index;
+                        if index == 0 {
+                            let first_slice = &self.slices[0];
+                            if ordered == first_slice.sorting_value() {
+                                if let Ok(first_img) =
+                                    first_slice.geometry.transform_patient_to_image(point)
+                                {
+                                    if let Some(first_pixel) = first_slice.interpolate(first_img) {
+                                        output[(x + y * cols) as usize] = first_pixel;
+                                    }
+                                }
+                            }
+                        } else {
+                            let next_slice = &self.slices[index];
+                            let prev_slice = &self.slices[index - 1];
+                            if let (Ok(next_img), Ok(prev_img)) = (
+                                next_slice.geometry.transform_patient_to_image(point),
+                                prev_slice.geometry.transform_patient_to_image(point),
+                            ) {
+                                if let (Some(next_pixel), Some(prev_pixel)) = (
+                                    next_slice.interpolate(next_img),
+                                    prev_slice.interpolate(prev_img),
+                                ) {
+                                    let alpha1 = next_slice.sorting_value() - ordered;
+                                    let alpha2 = ordered - prev_slice.sorting_value();
+                                    if alpha1 + alpha2 != 0.0 {
+                                        output[(x + y * cols) as usize] = (prev_pixel * alpha1
+                                            + next_pixel * alpha2)
+                                            / (alpha1 + alpha2);
+                                    } else if ordered == prev_slice.sorting_value() {
+                                        output[(x + y * cols) as usize] = prev_pixel;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    point = Point3::new(
+                        point.x + delta_y.x,
+                        point.y + delta_y.y,
+                        point.z + delta_y.z,
+                    );
+                    ordered += ordered_delta_y;
+                }
+            }
+
+            Slice {
+                top_left,
+                row_direction: row_dir,
+                column_direction: col_dir,
+                rows,
+                columns: cols,
+                spacing,
+                output,
+            }
+        }
+    }
+
+    /// Deterministic xorshift bits as an f64 in `[0, 1)`.
+    fn next_unit(state: &mut u64) -> f64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        (*state >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    fn unit(mut v: [f64; 3]) -> [f64; 3] {
+        let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        for c in &mut v {
+            *c /= len;
+        }
+        v
+    }
+
+    /// One synthetic oblique slice: `size`×`size` 16-bit values, positioned at
+    /// `position` with orientation `orientation` (row\col).
+    fn oblique_slice(size: u16, position: [f64; 3], orientation: [f64; 6], seed: u16) -> Dataset {
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        ds.insert_value(Tag::ROWS, size);
+        ds.insert_value(Tag::COLUMNS, size);
+        ds.insert_value(Tag::BITS_ALLOCATED, 16u16);
+        ds.insert_value(Tag::BITS_STORED, 16u16);
+        ds.insert_value(Tag::HIGH_BIT, 15u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        ds.insert_str(Tag::PIXEL_SPACING, Vr::Ds, "0.8\\0.8");
+        ds.insert_str(
+            Tag::IMAGE_ORIENTATION_PATIENT,
+            Vr::Ds,
+            format!(
+                "{}\\{}\\{}\\{}\\{}\\{}",
+                orientation[0],
+                orientation[1],
+                orientation[2],
+                orientation[3],
+                orientation[4],
+                orientation[5]
+            ),
+        );
+        ds.insert_str(
+            Tag::IMAGE_POSITION_PATIENT,
+            Vr::Ds,
+            format!("{}\\{}\\{}", position[0], position[1], position[2]),
+        );
+        ds.insert_str(Tag::FRAME_OF_REFERENCE_UID, Vr::Ui, "1.2.3.4");
+        ds.insert_value(Tag::INSTANCE_NUMBER, 1i32);
+        let mut bytes = Vec::with_capacity((size as usize).pow(2) * 2);
+        for i in 0..(size as usize).pow(2) {
+            let value = 100u16
+                .wrapping_add(seed.wrapping_mul(31))
+                .wrapping_add((i as u16).wrapping_mul(17))
+                .wrapping_add((i / size as usize) as u16 * 5);
+            bytes.extend_from_slice(&value.to_ne_bytes());
+        }
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ow,
+                Arc::new(crate::model::buffer::MemoryBuffer::from(bytes)),
+            ),
+        ));
+        ds.set_transfer_syntax(
+            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+        );
+        ds
+    }
+
+    /// Builds a randomized volume and its slices: oblique orientation, odd size,
+    /// positions stepped along the normal (some single-slice volumes included).
+    fn randomized_volume(state: &mut u64, volume_index: usize) -> VolumeData {
+        let size = 3 + (volume_index as u16 % 5) * 2; // 3, 5, 7, ...
+        let a = next_unit(state) * std::f64::consts::TAU;
+        let row = unit([a.cos() * 0.9, a.sin() * 0.9, next_unit(state) - 0.5]);
+        let seed_col = [-a.sin(), a.cos(), next_unit(state) - 0.5];
+        let dot = row[0] * seed_col[0] + row[1] * seed_col[1] + row[2] * seed_col[2];
+        let col = unit([
+            seed_col[0] - row[0] * dot,
+            seed_col[1] - row[1] * dot,
+            seed_col[2] - row[2] * dot,
+        ]);
+        let normal = [
+            row[1] * col[2] - row[2] * col[1],
+            row[2] * col[0] - row[0] * col[2],
+            row[0] * col[1] - row[1] * col[0],
+        ];
+        let orientation = [row[0], row[1], row[2], col[0], col[1], col[2]];
+        let count = if volume_index.is_multiple_of(3) {
+            1
+        } else {
+            2 + volume_index % 4
+        };
+        let origin = [
+            next_unit(state) * 20.0 - 10.0,
+            next_unit(state) * 20.0 - 10.0,
+            next_unit(state) * 20.0 - 10.0,
+        ];
+        let slices: Vec<Dataset> = (0..count)
+            .map(|i| {
+                let step = 0.9 + 0.2 * i as f64;
+                let position = [
+                    origin[0] + normal[0] * step,
+                    origin[1] + normal[1] * step,
+                    origin[2] + normal[2] * step,
+                ];
+                oblique_slice(size, position, orientation, i as u16)
+            })
+            .collect();
+        VolumeData::from_datasets(&slices).unwrap()
+    }
+
+    fn assert_cut_matches_reference(
+        volume: &VolumeData,
+        top_left: Point3,
+        row_dir: Vector3,
+        col_dir: Vector3,
+        (rows, cols, spacing): (u32, u32, f64),
+        volume_index: usize,
+    ) -> (usize, bool) {
+        let expected = volume.get_cut_reference(top_left, row_dir, col_dir, rows, cols, spacing);
+        let actual = volume.get_cut(top_left, row_dir, col_dir, rows, cols, spacing);
+        assert_eq!(expected.pixels().len(), actual.pixels().len());
+        let mut nonzero = 0usize;
+        for (index, (a, b)) in expected.pixels().iter().zip(actual.pixels()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "volume {volume_index} pixel {index} differs: {a} vs {b}"
+            );
+            if *a != 0.0 {
+                nonzero += 1;
+            }
+        }
+        (nonzero, nonzero > 0)
+    }
+
+    #[test]
+    fn the_hoisted_cut_loop_matches_the_reference_bit_for_bit() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut sampled = 0usize;
+        let mut in_bounds_cuts = 0usize;
+        for volume_index in 0..8usize {
+            let volume = randomized_volume(&mut state, volume_index);
+            let min = volume.bounding_min();
+            let max = volume.bounding_max();
+            // A cut on each source plane: exact in-bounds samples and the
+            // first-slice / between-slice boundaries.
+            for slice_index in 0..volume.len().min(3) {
+                let geometry = volume.slices[slice_index].geometry();
+                let (rows, cols) = (geometry.height(), geometry.width());
+                let spacing = geometry.spacing_between_columns();
+                let (nonzero, nonempty) = assert_cut_matches_reference(
+                    &volume,
+                    geometry.point_top_left(),
+                    geometry.direction_row(),
+                    geometry.direction_column(),
+                    (rows, cols, spacing),
+                    volume_index,
+                );
+                sampled += nonzero;
+                in_bounds_cuts += usize::from(nonempty);
+            }
+            // The first slice's row/column basis, reused to build in-plane cuts.
+            let geometry = volume.slices[0].geometry();
+            let row = geometry.direction_row();
+            let col = geometry.direction_column();
+            let normal = geometry.direction_normal();
+            for cut_index in 0..10usize {
+                let top_left = if cut_index % 5 == 4 {
+                    // entirely outside: the cut must stay black
+                    Point3::new(max.x + 1_000.0, min.y - 1_000.0, max.z + 1_000.0)
+                } else {
+                    Point3::new(
+                        min.x + next_unit(&mut state) * (max.x - min.x),
+                        min.y + next_unit(&mut state) * (max.y - min.y),
+                        min.z + next_unit(&mut state) * (max.z - min.z),
+                    )
+                };
+                let angle = next_unit(&mut state) * std::f64::consts::TAU;
+                let in_plane = Vector3::new(
+                    row.x * angle.cos() + col.x * angle.sin(),
+                    row.y * angle.cos() + col.y * angle.sin(),
+                    row.z * angle.cos() + col.z * angle.sin(),
+                );
+                let across = Vector3::new(
+                    -row.x * angle.sin() + col.x * angle.cos(),
+                    -row.y * angle.sin() + col.y * angle.cos(),
+                    -row.z * angle.sin() + col.z * angle.cos(),
+                );
+                let mut random_dir = || {
+                    let d = unit([
+                        next_unit(&mut state) - 0.5,
+                        next_unit(&mut state) - 0.5,
+                        next_unit(&mut state) - 0.5,
+                    ]);
+                    Vector3::new(d[0], d[1], d[2])
+                };
+                let (row_dir, col_dir) = match cut_index % 3 {
+                    0 => (in_plane, across),           // through the volume in-plane
+                    1 => (in_plane, normal),           // through the slice stack
+                    _ => (random_dir(), random_dir()), // arbitrary oblique
+                };
+                let rows = 2 + (next_unit(&mut state) * 10.0) as u32;
+                let cols = 2 + (next_unit(&mut state) * 10.0) as u32;
+                let spacing = 0.5 + next_unit(&mut state) * 0.8;
+
+                let (nonzero, nonempty) = assert_cut_matches_reference(
+                    &volume,
+                    top_left,
+                    row_dir,
+                    col_dir,
+                    (rows, cols, spacing),
+                    volume_index,
+                );
+                sampled += nonzero;
+                in_bounds_cuts += usize::from(nonempty);
+            }
+        }
+        assert!(
+            sampled > 100 && in_bounds_cuts > 10,
+            "the randomized cuts sampled the volume ({sampled} non-zero pixels, \
+             {in_bounds_cuts} non-empty cuts)"
+        );
     }
 }
