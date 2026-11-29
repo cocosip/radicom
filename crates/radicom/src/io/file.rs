@@ -6,6 +6,7 @@ use crate::io::byte_source::ByteSourceReader;
 use crate::io::dataset_builder::{parse_dataset_bytes, DatasetBuilder};
 use crate::io::reader::{DicomReader, LargeValuePolicy};
 use crate::io::writer::{DicomWriter, WriteOptions};
+use crate::model::buffer::ByteBuffer;
 use crate::model::dataset::Dataset;
 use crate::model::endian::Endian;
 use crate::model::tag::Tag;
@@ -22,6 +23,33 @@ fn save_directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
+    }
+}
+
+/// Streams `fill` into a sibling temporary file and renames it into place.
+///
+/// A failure mid-write removes the temp file and leaves an existing destination
+/// untouched. The writer is dropped (closing the file) before the rename, which
+/// Windows requires.
+fn write_atomically<F>(path: &Path, fill: F) -> Result<(), Error>
+where
+    F: FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), Error>,
+{
+    let dir = save_directory(path);
+    let (temp_path, file) = crate::io::temp::create_unique_file(dir, "radicom-save", "tmp")
+        .map_err(|e| file_err(path, "create", e))?;
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let result = fill(&mut out).and_then(|()| out.flush().map_err(|e| file_err(path, "write", e)));
+    drop(out);
+    match result {
+        Ok(()) => std::fs::rename(&temp_path, path).map_err(|e| {
+            let _ = std::fs::remove_file(&temp_path);
+            file_err(path, "rename", e)
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp_path);
+            Err(error)
+        }
     }
 }
 
@@ -145,6 +173,11 @@ pub struct DicomFile {
     /// the dataset's value windows, which the field order guarantees: `dataset`
     /// (and its windows) drops first, then this deletes the file.
     spooled: Option<Arc<crate::model::buffer::TempFileSpill>>,
+    /// True when `spooled` holds a bare dataset (no preamble, no file meta), as
+    /// built by [`Self::from_dataset_with_spool`]. A spool from
+    /// [`Self::from_reader`] holds the whole input file instead, so the bytes
+    /// cannot be copied behind a freshly written prefix.
+    spooled_dataset: bool,
 }
 
 impl DicomFile {
@@ -163,18 +196,32 @@ impl DicomFile {
             preamble: [0u8; 128],
             source: None,
             spooled: None,
+            spooled_dataset: false,
         }
     }
 
     /// Builds a dataset-backed file that owns the temporary spill containing
     /// its lazy value windows.
+    ///
+    /// `spooled` must hold the bare dataset bytes of `dataset` in its transfer
+    /// syntax (no preamble, no file meta), which is what a received C-STORE
+    /// gives the store path. That makes [`Self::save_received`] able to copy the
+    /// received bytes verbatim.
     pub fn from_dataset_with_spool(
         dataset: Dataset,
         spooled: std::sync::Arc<crate::model::buffer::TempFileSpill>,
     ) -> Self {
         let mut file = Self::from_dataset(dataset);
         file.spooled = Some(spooled);
+        file.spooled_dataset = true;
         file
+    }
+
+    /// True when the owned spool holds a bare dataset (see
+    /// [`Self::from_dataset_with_spool`]), so [`Self::save_received`] can copy
+    /// it behind a freshly written preamble and file meta.
+    pub fn has_spooled_dataset(&self) -> bool {
+        self.spooled_dataset
     }
 
     /// Opens and parses a file from disk (FILE-01, default read options).
@@ -334,6 +381,7 @@ impl DicomFile {
             preamble,
             source: Some(path.to_path_buf()),
             spooled: None,
+            spooled_dataset: false,
         })
     }
 
@@ -449,6 +497,7 @@ impl DicomFile {
             preamble,
             source: None,
             spooled: None,
+            spooled_dataset: false,
         })
     }
 
@@ -467,24 +516,57 @@ impl DicomFile {
     /// through it; follow the link here if that ever matters to a caller.
     pub fn save_with(&self, path: impl AsRef<Path>, options: &WriteOptions) -> Result<(), Error> {
         let path = path.as_ref();
-        let dir = save_directory(path);
-        let (temp_path, file) = crate::io::temp::create_unique_file(dir, "radicom-save", "tmp")
-            .map_err(|e| file_err(path, "create", e))?;
-        let mut file = std::io::BufWriter::with_capacity(64 * 1024, file);
-        let result = self
-            .write_stream(&mut file, options)
-            .and_then(|()| file.flush().map_err(|e| file_err(path, "write", e)));
-        drop(file);
-        match result {
-            Ok(()) => std::fs::rename(&temp_path, path).map_err(|e| {
-                let _ = std::fs::remove_file(&temp_path);
-                file_err(path, "rename", e)
-            }),
-            Err(error) => {
-                let _ = std::fs::remove_file(&temp_path);
-                Err(error)
-            }
+        write_atomically(path, |out| self.write_stream(&mut *out, options))
+    }
+
+    /// Saves a received instance by copying its already-spooled dataset bytes
+    /// behind a freshly written preamble and file meta group.
+    ///
+    /// This is pass-through only: the spool holds the wire dataset exactly as
+    /// received, and it is copied verbatim, so no parse → encode round trip can
+    /// change a byte (unusual VLs, private encodings, an unknown transfer
+    /// syntax's encapsulated body). The meta's TransferSyntaxUID is the
+    /// dataset's own syntax — the negotiated syntax the bytes arrived in — and
+    /// works for uncompressed, deflated (the spool is the compressed body) and
+    /// encapsulated (the spool is the raw encapsulated body) datasets.
+    ///
+    /// Only a file built by [`Self::from_dataset_with_spool`] qualifies. Use
+    /// [`Self::save_with`] when the dataset was modified after parsing or must
+    /// be transcoded. The file meta group is still rebuilt from the dataset's
+    /// SOP Class/Instance UIDs and transfer syntax, so an edit there would
+    /// produce a file whose meta describes the edit while the body is the old
+    /// bytes; this call is therefore only valid on the unmodified received file.
+    pub fn save_received(
+        &self,
+        path: impl AsRef<Path>,
+        options: &WriteOptions,
+    ) -> Result<(), Error> {
+        let path = path.as_ref();
+        if !self.spooled_dataset {
+            return Err(Error::File(FileError::Other(
+                "save_received requires a file built from a bare dataset spool".into(),
+            )));
         }
+        let Some(spool) = self.spooled.as_ref() else {
+            return Err(Error::File(FileError::Other(
+                "save_received requires a spooled dataset".into(),
+            )));
+        };
+        let spool_len = spool.size();
+        write_atomically(path, |out| {
+            self.write_prefix(&mut *out, options)?;
+            spool
+                .copy_to(&mut *out)
+                .map_err(|e| file_err(path, "write", e))?;
+            // PS3.5 A.5: a deflated stream may need one trailing 00 to keep
+            // the file even. For other syntaxes an odd body is already
+            // malformed, so the pad only keeps the total file length even.
+            if spool_len % 2 == 1 {
+                out.write_all(&[0])
+                    .map_err(|e| file_err(path, "write", e))?;
+            }
+            Ok(())
+        })
     }
 
     /// Serializes preamble, meta group and dataset into memory (FILE-05).
@@ -507,28 +589,7 @@ impl DicomFile {
         out: &mut W,
         options: &WriteOptions,
     ) -> Result<(), Error> {
-        if !self.format.is_saveable() {
-            return Err(Error::File(FileError::FormatNotSaveable(format!(
-                "{:?}",
-                self.format
-            ))));
-        }
-        out.write_all(&self.preamble)
-            .and_then(|()| out.write_all(b"DICM"))
-            .map_err(|e| Error::File(FileError::Other(format!("write: {e}"))))?;
-        let meta = self.refreshed_meta()?;
-        // PS3.10 Table 7.1-1: (0002,0000) File Meta Information Group Length is
-        // Type 1 (required), so always recalculate it for the meta group whatever
-        // the caller's dataset option says.
-        let meta_options = WriteOptions {
-            keep_group_lengths: true,
-            ..options.clone()
-        };
-        DicomWriter::new(meta_options).write_dataset(
-            &meta,
-            &syntaxes::EXPLICIT_VR_LITTLE_ENDIAN,
-            out,
-        )?;
+        self.write_prefix(out, options)?;
         // the dataset keeps its own syntax; deflated bodies are compressed
         let syntax = self.dataset.transfer_syntax();
         if syntax.is_deflate() {
@@ -560,6 +621,38 @@ impl DicomFile {
         } else {
             DicomWriter::new(options.clone()).write_dataset(&self.dataset, &syntax, out)?;
         }
+        Ok(())
+    }
+
+    /// Writes the 128-byte preamble, `DICM` and the refreshed file meta group,
+    /// without the dataset.
+    ///
+    /// Split out of [`Self::write_stream`] so [`Self::save_received`] can put
+    /// the received dataset bytes behind the same prefix. The produced prefix
+    /// bytes are identical to the ones `write_stream` starts with.
+    fn write_prefix<W: Write>(&self, out: &mut W, options: &WriteOptions) -> Result<(), Error> {
+        if !self.format.is_saveable() {
+            return Err(Error::File(FileError::FormatNotSaveable(format!(
+                "{:?}",
+                self.format
+            ))));
+        }
+        out.write_all(&self.preamble)
+            .and_then(|()| out.write_all(b"DICM"))
+            .map_err(|e| Error::File(FileError::Other(format!("write: {e}"))))?;
+        let meta = self.refreshed_meta()?;
+        // PS3.10 Table 7.1-1: (0002,0000) File Meta Information Group Length is
+        // Type 1 (required), so always recalculate it for the meta group whatever
+        // the caller's dataset option says.
+        let meta_options = WriteOptions {
+            keep_group_lengths: true,
+            ..options.clone()
+        };
+        DicomWriter::new(meta_options).write_dataset(
+            &meta,
+            &syntaxes::EXPLICIT_VR_LITTLE_ENDIAN,
+            out,
+        )?;
         Ok(())
     }
 
@@ -1269,6 +1362,7 @@ mod tests {
             preamble: [0u8; 128],
             source: None,
             spooled: None,
+            spooled_dataset: false,
         }
     }
 
@@ -1543,6 +1637,161 @@ mod tests {
         assert_eq!(back.format, FileFormat::Dicom3);
         assert_eq!(back.get_str(Tag::PATIENT_NAME), "Doe^John");
         assert_eq!(back.get_str(Tag::PATIENT_ID), "PID-1");
+    }
+
+    /// A dataset shaped like a received C-STORE instance (Pixel Data carries
+    /// `pixels`), in `syntax`.
+    fn received_dataset(syntax: Arc<TransferSyntax>, pixels: Vec<u8>) -> Dataset {
+        let mut dataset = Dataset::new();
+        dataset.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, "1.2.840.10008.5.1.4.1.1.7");
+        dataset.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5.6.7");
+        dataset.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^John");
+        dataset.insert_value(Tag::ROWS, 1u16);
+        dataset.insert_value(Tag::COLUMNS, 1u16);
+        dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+        dataset.insert_value(Tag::BITS_STORED, 8u16);
+        dataset.insert_value(Tag::HIGH_BIT, 7u16);
+        dataset.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        dataset.insert_value_with_vr(Tag::PIXEL_DATA, Vr::Ob, pixels);
+        dataset.set_transfer_syntax(syntax);
+        dataset
+    }
+
+    /// Wraps a bare received dataset in the spool the network store builds:
+    /// the dataset encoded in its (possibly deflated) wire form. Returns the
+    /// wire bytes too, so a test can compare without materialising the spool.
+    fn spooled_received_file(dataset: Dataset) -> (DicomFile, Vec<u8>) {
+        let mut body = Vec::new();
+        DicomWriter::new(WriteOptions::default())
+            .write_dataset(&dataset, &syntaxes::EXPLICIT_VR_LITTLE_ENDIAN, &mut body)
+            .unwrap();
+        if dataset.transfer_syntax().is_deflate() {
+            let mut compressed = Vec::new();
+            {
+                let mut encoder = flate2::write::DeflateEncoder::new(
+                    &mut compressed,
+                    flate2::Compression::default(),
+                );
+                encoder.write_all(&body).unwrap();
+                encoder.finish().unwrap();
+            }
+            body = compressed;
+        }
+        let spill = crate::model::buffer::TempFileSpill::from_bytes(&body).unwrap();
+        let file = DicomFile::from_dataset_with_spool(dataset, Arc::new(spill));
+        (file, body)
+    }
+
+    fn saved_pixel_data(dataset: &Dataset) -> Vec<u8> {
+        match dataset.item(&Tag::PIXEL_DATA).unwrap() {
+            crate::model::item::DicomItem::Element(element) => element
+                .value()
+                .as_buffer()
+                .unwrap()
+                .data()
+                .unwrap()
+                .to_vec(),
+            other => panic!("expected Pixel Data element, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn save_received_copies_a_spooled_dataset_verbatim() {
+        let pixels: Vec<u8> = (0..1024 * 1024 + 4).map(|i| (i % 251) as u8).collect();
+        let (file, expected_body) = spooled_received_file(received_dataset(
+            syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+            pixels.clone(),
+        ));
+        assert!(file.has_spooled_dataset());
+        let prefix = file.encoded_prefix_len(&WriteOptions::default()).unwrap() as usize;
+
+        let path = temp_file("save-received");
+        file.save_received(&path, &WriteOptions::default()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[128..132], b"DICM", "preamble + magic");
+        assert_eq!(
+            &bytes[prefix..],
+            expected_body.as_slice(),
+            "the received dataset bytes are copied verbatim"
+        );
+
+        let reopened = DicomFile::open(&path).unwrap();
+        assert_eq!(reopened.format, FileFormat::Dicom3);
+        assert_eq!(
+            reopened.dataset.transfer_syntax().uid(),
+            syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid()
+        );
+        assert_eq!(
+            reopened.dataset.get_str(Tag::SOP_INSTANCE_UID).unwrap(),
+            "1.2.3.4.5.6.7"
+        );
+        assert_eq!(reopened.get_str(Tag::PATIENT_NAME), "Doe^John");
+        assert_eq!(saved_pixel_data(&reopened.dataset), pixels);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn save_received_copies_a_deflated_spool_verbatim() {
+        let pixels: Vec<u8> = (0..4096).map(|i| (i % 97) as u8).collect();
+        let (file, expected_body) = spooled_received_file(received_dataset(
+            syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+            pixels.clone(),
+        ));
+        let path = temp_file("save-received-deflated");
+        let prefix = file.encoded_prefix_len(&WriteOptions::default()).unwrap() as usize;
+        file.save_received(&path, &WriteOptions::default()).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            &bytes[prefix..prefix + expected_body.len()],
+            expected_body.as_slice(),
+            "the compressed body is copied verbatim"
+        );
+        let pad = bytes.len() - (prefix + expected_body.len());
+        assert!(pad <= 1, "at most the A.5 trailing pad byte");
+        if pad == 1 {
+            assert_eq!(bytes[bytes.len() - 1], 0);
+        }
+
+        let reopened = DicomFile::open(&path).unwrap();
+        assert_eq!(
+            reopened.dataset.transfer_syntax().uid(),
+            syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.uid()
+        );
+        assert_eq!(saved_pixel_data(&reopened.dataset), pixels);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn save_received_rejects_a_file_that_did_not_come_from_a_dataset_spool() {
+        // the from_reader case spools a `radicom-stream-*` file, so it must hold
+        // the lock the spool-file counting tests use
+        let _guard = spool_test_guard();
+        let path = temp_file("save-received-rejected");
+        assert!(!sample_file().has_spooled_dataset());
+        assert!(sample_file()
+            .save_received(&path, &WriteOptions::default())
+            .is_err());
+
+        // a whole-file spool ends with the dataset but starts with the preamble
+        // and meta group, so it must not be copied behind a new prefix
+        let bytes = sample_file().to_bytes(&WriteOptions::default()).unwrap();
+        let options = ReadOptions {
+            stream_spool_threshold: 64,
+            ..ReadOptions::default()
+        };
+        let mut cursor = std::io::Cursor::new(bytes);
+        let streamed = DicomFile::from_reader(&mut cursor, &options).unwrap();
+        assert!(streamed.spooled.is_some(), "the input was spooled");
+        assert!(!streamed.has_spooled_dataset());
+        assert!(streamed
+            .save_received(&path, &WriteOptions::default())
+            .is_err());
+        assert!(
+            !path.exists(),
+            "a rejected save must not leave a destination behind"
+        );
     }
 
     #[test]
@@ -2896,6 +3145,7 @@ mod extra_tests {
             preamble: [0u8; 128],
             source: None,
             spooled: None,
+            spooled_dataset: false,
         }
     }
 

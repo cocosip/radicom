@@ -648,11 +648,16 @@ impl ServiceProvider for FileStoreProvider {
         // the write is blocking file IO: keep it off the runtime worker (§6)
         let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&directory)?;
-            file.save_with(
-                directory.join(format!("{name}.dcm")),
-                &radicom::io::writer::WriteOptions::default(),
-            )
-            .map_err(|error| std::io::Error::other(error.to_string()))
+            let target = directory.join(format!("{name}.dcm"));
+            let options = radicom::io::writer::WriteOptions::default();
+            // a spooled bare dataset is copied verbatim (no parse → encode
+            // round trip); anything else re-encodes through the dataset
+            let result = if file.has_spooled_dataset() {
+                file.save_received(target, &options)
+            } else {
+                file.save_with(target, &options)
+            };
+            result.map_err(|error| std::io::Error::other(error.to_string()))
         })
         .await;
         match written {
@@ -1087,6 +1092,84 @@ mod tests {
                 .try_get_str(Tag::SOP_INSTANCE_UID)
                 .as_deref(),
             Some("1.2.3.4.5")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn file_store_provider_writes_a_spooled_instance() {
+        use crate::pdu::PresentationContext;
+        use crate::server::{Association, ClientOptions, DicomServer, ServerOptions};
+        use std::sync::Arc;
+
+        // the default 1 MiB receive threshold forces a spool, so the provider
+        // gets a bare-dataset spool and is expected to take the save_received
+        // branch. The byte-for-byte copy is pinned by the core save_received
+        // tests; this covers the provider integration and the reopened file.
+        let dir = std::env::temp_dir().join(format!(
+            "radicom-filestore-spool-{}-{}",
+            std::process::id(),
+            radicom::model::uid::Uid::generate().value()
+        ));
+        let server = DicomServer::bind(
+            "127.0.0.1:0",
+            Arc::new(FileStoreProvider::to_dir(dir.clone())),
+            ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let handle = tokio::spawn(async move { server.accept_one().await });
+
+        let mut dataset = Dataset::new();
+        dataset.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, "1.2.840.10008.5.1.4.1.1.7");
+        dataset.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5.6.7");
+        dataset.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^John");
+        dataset.insert_value(Tag::ROWS, 1u16);
+        dataset.insert_value(Tag::COLUMNS, 1u16);
+        dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+        dataset.insert_value(Tag::BITS_STORED, 8u16);
+        dataset.insert_value(Tag::HIGH_BIT, 7u16);
+        dataset.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        dataset.insert_value_with_vr(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            (0..1024 * 1024 + 2)
+                .map(|i| (i % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        dataset.set_transfer_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone());
+        let file = DicomFile::from_dataset(dataset);
+
+        let mut association = Association::open(
+            addr,
+            "SCU",
+            "SCP",
+            vec![PresentationContext::new(
+                3,
+                "1.2.840.10008.5.1.4.1.1.7",
+                vec![transfer_syntax::EXPLICIT_VR_LITTLE_ENDIAN.to_string()],
+            )],
+            ClientOptions::default(),
+        )
+        .await
+        .unwrap();
+        let response = association.send_c_store(&file).await.unwrap();
+        assert_eq!(response.status, status::SUCCESS);
+        association.release().await.unwrap();
+        handle.await.unwrap().unwrap();
+
+        let saved = dir.join("1.2.3.4.5.6.7.dcm");
+        let reopened = DicomFile::open(&saved).unwrap();
+        assert_eq!(
+            reopened.dataset.transfer_syntax().uid(),
+            transfer_syntax::EXPLICIT_VR_LITTLE_ENDIAN
+        );
+        assert_eq!(
+            reopened.dataset, file.dataset,
+            "the saved dataset equals the dataset as sent"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
