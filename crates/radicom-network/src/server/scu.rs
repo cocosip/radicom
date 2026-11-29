@@ -685,8 +685,7 @@ impl Association {
         dataset: Option<&Dataset>,
         syntax: &Arc<radicom::model::transfer_syntax::TransferSyntax>,
     ) -> Result<()> {
-        let command_bytes =
-            bytes::Bytes::from(crate::message::encode_command(&command.to_dataset())?);
+        let command_bytes = bytes::Bytes::from(crate::message::encode_command_set(command)?);
         let payload = match dataset {
             Some(dataset) => Some(bytes::Bytes::from(crate::message::encode_dataset(
                 dataset, syntax,
@@ -3045,8 +3044,7 @@ impl Association {
             .ok_or_else(|| NetworkError::protocol("N-service request has no response field"))?;
 
         let command = request.to_command();
-        let command_bytes =
-            bytes::Bytes::from(crate::message::encode_command(&command.to_dataset())?);
+        let command_bytes = bytes::Bytes::from(crate::message::encode_command_set(&command)?);
         let payload = match &request.dataset {
             Some(dataset) => Some(bytes::Bytes::from(crate::message::encode_dataset(
                 dataset, &target,

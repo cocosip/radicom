@@ -5,6 +5,7 @@
 //! set is always Implicit VR Little Endian; the dataset uses the presentation
 //! context's accepted transfer syntax.
 
+use crate::dimse::Command;
 use crate::error::{NetworkError, Result};
 use crate::pdu::{PData, Pdv};
 use radicom::io::dataset_builder::parse_dataset_bytes;
@@ -12,7 +13,27 @@ use radicom::io::writer::{DicomWriter, WriteOptions};
 use radicom::model::dataset::Dataset;
 use radicom::model::transfer_syntax::{syntaxes, TransferSyntax};
 
+/// Encodes a command set directly from the typed [`Command`] (§11.1).
+///
+/// This is the send-path encoder: [`Command::encode_into`] writes the fields
+/// straight into the output vector, so no command `Dataset` and no per-field
+/// buffer are allocated. The bytes are identical to [`encode_command`] over
+/// `command.to_dataset()`, including the recomputed `(0000,0000)`.
+pub fn encode_command_set(command: &Command) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(64);
+    command.encode_into(&mut out).map_err(|error| {
+        // The caller only sees a stable protocol message; keep the encoder's
+        // reason in the log so a non-conforming command set stays diagnosable.
+        tracing::error!(error = %error, "command set could not be encoded");
+        NetworkError::protocol("command set could not be encoded")
+    })?;
+    Ok(out)
+}
+
 /// Encodes a command set, keeping its recomputed group length (§11.1).
+///
+/// Compatibility path for a caller that already holds the command `Dataset`;
+/// the send path uses [`encode_command_set`] instead.
 pub fn encode_command(dataset: &Dataset) -> Result<Vec<u8>> {
     let options = WriteOptions {
         keep_group_lengths: true,
@@ -848,6 +869,36 @@ mod tests {
         assert_eq!(
             Command::from_dataset(&ds).unwrap().field,
             CommandField::CEchoRq
+        );
+    }
+
+    #[test]
+    fn the_direct_command_encoder_matches_the_dataset_encoder() {
+        use crate::dimse::Priority;
+
+        let mut command = Command::request(CommandField::CStoreRq, 3);
+        command.affected_sop_class_uid = Some("1.2.840.10008.5.1.4.1.1.7".into());
+        command.affected_sop_instance_uid = Some("1.2.3".into());
+        command.move_destination = Some("DEST".into());
+        command.priority = Priority::Low;
+        command.no_dataset = false;
+        command.error_comment = Some("boom".into());
+        assert_eq!(
+            encode_command_set(&command).unwrap(),
+            encode_command(&command.to_dataset()).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_direct_encoder_failure_keeps_the_stable_protocol_error() {
+        // A command set cannot declare a character set, so a non-ASCII UID is
+        // unencodable; the caller still sees the stable message.
+        let mut command = Command::request(CommandField::CEchoRq, 1);
+        command.affected_sop_class_uid = Some("医院".into());
+        let error = encode_command_set(&command).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "protocol violation: command set could not be encoded"
         );
     }
 

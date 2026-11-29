@@ -398,6 +398,135 @@ impl Command {
         ds
     }
 
+    /// Encodes this command set directly as Implicit VR Little Endian (§11.1).
+    ///
+    /// Byte-for-byte what a generic writer produces for [`Command::to_dataset`]
+    /// with group lengths kept, but without building the `Dataset` or one
+    /// `MemoryBuffer` per field: the send path allocates only the output vector.
+    ///
+    /// `(0000,0000)` is written first (PS3.7 §6.3) and backpatched with the
+    /// encoded size of everything after itself (PS3.5 §7.2). Text is limited to
+    /// the default repertoire, which is why a non-ASCII UID/AE is an error while
+    /// an Error Comment is downgraded by `ascii_lossy` like `to_dataset` does.
+    ///
+    /// `out` is left unchanged when encoding fails.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
+        let start = out.len();
+        match self.encode_into_inner(out) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                out.truncate(start);
+                Err(error)
+            }
+        }
+    }
+
+    fn encode_into_inner(&self, out: &mut Vec<u8>) -> Result<()> {
+        // (0000,0000) is a 12-byte UL element: tag, length, placeholder value.
+        // The body length is only known after the rest is written, so the value
+        // is backpatched below instead of being reserved as a nested dataset.
+        out.extend_from_slice(&tag::COMMAND_GROUP_LENGTH.group().to_le_bytes());
+        out.extend_from_slice(&tag::COMMAND_GROUP_LENGTH.element().to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        let value_at = out.len();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        let body_start = out.len();
+
+        // Ascending tag order, the same order `Dataset` sorts into (PS3.5 §7.1).
+        if let Some(uid) = &self.affected_sop_class_uid {
+            write_text(out, tag::AFFECTED_SOP_CLASS_UID, Vr::Ui, uid)?;
+        }
+        if let Some(uid) = &self.requested_sop_class_uid {
+            write_text(out, tag::REQUESTED_SOP_CLASS_UID, Vr::Ui, uid)?;
+        }
+        write_us(out, tag::COMMAND_FIELD, self.field.code())?;
+        if self.field.writes_message_id() {
+            write_us(out, tag::MESSAGE_ID, self.message_id)?;
+        }
+        if let Some(id) = self.message_id_being_responded_to {
+            write_us(out, tag::MESSAGE_ID_BEING_RESPONDED_TO, id)?;
+        }
+        if let Some(dest) = &self.move_destination {
+            write_text(out, tag::MOVE_DESTINATION, Vr::Ae, dest)?;
+        }
+        // PS3.7 Table E.1-1: only the four storage/query requests carry it
+        if self.field.writes_priority() {
+            write_us(out, tag::PRIORITY, self.priority.code())?;
+        }
+        // C-CANCEL-RQ never carries a dataset and must report 0101H here
+        // (PS3.7 §9.3.2.3 Table 9.3-5); force it regardless of `no_dataset`.
+        let data_set_type = if self.no_dataset || self.field == CommandField::CCancelRq {
+            NO_DATA_SET
+        } else {
+            // 0x0001 = "dataset follows, not UID-addressed"
+            0x0001u16
+        };
+        write_us(out, tag::COMMAND_DATA_SET_TYPE, data_set_type)?;
+        if let Some(status) = self.status {
+            write_us(out, tag::STATUS, status)?;
+        }
+        if let Some(comment) = &self.error_comment {
+            // Same downgrade as `to_dataset`: the command set cannot declare a
+            // character set (PS3.7 §6.3), and sanitizing before truncating keeps
+            // the whole 64-byte LO budget.
+            write_text(
+                out,
+                tag::ERROR_COMMENT,
+                Vr::Lo,
+                &truncate_lo(&ascii_lossy(comment)),
+            )?;
+        }
+        if let Some(uid) = &self.affected_sop_instance_uid {
+            write_text(out, tag::AFFECTED_SOP_INSTANCE_UID, Vr::Ui, uid)?;
+        }
+        if let Some(uid) = &self.requested_sop_instance_uid {
+            write_text(out, tag::REQUESTED_SOP_INSTANCE_UID, Vr::Ui, uid)?;
+        }
+        if let Some(id) = self.event_type_id {
+            write_us(out, tag::EVENT_TYPE_ID, id)?;
+        }
+        if let Some(tags) = &self.attribute_identifier_list {
+            let mut bytes = Vec::with_capacity(tags.len() * 4);
+            for tag in tags {
+                // the wire is Little Endian, unlike the dataset buffer's host order
+                bytes.extend_from_slice(&tag.group().to_le_bytes());
+                bytes.extend_from_slice(&tag.element().to_le_bytes());
+            }
+            write_command_element(out, tag::ATTRIBUTE_IDENTIFIER_LIST, Vr::At, &bytes)?;
+        }
+        if let Some(id) = self.action_type_id {
+            write_us(out, tag::ACTION_TYPE_ID, id)?;
+        }
+        if let Some(n) = self.remaining_suboperations {
+            write_us(out, tag::NUMBER_OF_REMAINING_SUBOPERATIONS, n)?;
+        }
+        if let Some(n) = self.completed_suboperations {
+            write_us(out, tag::NUMBER_OF_COMPLETED_SUBOPERATIONS, n)?;
+        }
+        if let Some(n) = self.failed_suboperations {
+            write_us(out, tag::NUMBER_OF_FAILED_SUBOPERATIONS, n)?;
+        }
+        if let Some(n) = self.warning_suboperations {
+            write_us(out, tag::NUMBER_OF_WARNING_SUBOPERATIONS, n)?;
+        }
+        if let Some(ae) = &self.move_originator_ae_title {
+            write_text(
+                out,
+                tag::MOVE_ORIGINATOR_APPLICATION_ENTITY_TITLE,
+                Vr::Ae,
+                ae,
+            )?;
+        }
+        if let Some(id) = self.move_originator_message_id {
+            write_us(out, tag::MOVE_ORIGINATOR_MESSAGE_ID, id)?;
+        }
+
+        let body_len = u32::try_from(out.len() - body_start)
+            .map_err(|_| NetworkError::protocol("command set is too large to encode"))?;
+        out[value_at..value_at + 4].copy_from_slice(&body_len.to_le_bytes());
+        Ok(())
+    }
+
     /// Parses a command dataset (§11.2: always Implicit VR Little Endian).
     pub fn from_dataset(ds: &Dataset) -> Result<Self> {
         let code: u16 = ds
@@ -531,6 +660,44 @@ fn insert_us(ds: &mut Dataset, tag: Tag, value: u16) -> &mut Dataset {
         // host order in memory (docs §6), not the wire order
         Arc::new(MemoryBuffer::from(value.to_ne_bytes().to_vec())),
     )))
+}
+
+/// Writes one leaf element of a command set directly as Implicit VR Little
+/// Endian (PS3.5 §7.8): tag, 32-bit length, value, even-length pad.
+fn write_command_element(out: &mut Vec<u8>, tag: Tag, vr: Vr, value: &[u8]) -> Result<()> {
+    let padded = value.len() + value.len() % 2;
+    let length = u32::try_from(padded)
+        .map_err(|_| NetworkError::protocol("command set value is too large to encode"))?;
+    if length == u32::MAX {
+        return Err(NetworkError::protocol(
+            "command set value collides with the undefined length marker",
+        ));
+    }
+    out.extend_from_slice(&tag.group().to_le_bytes());
+    out.extend_from_slice(&tag.element().to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(value);
+    if padded != value.len() {
+        out.push(vr.padding());
+    }
+    Ok(())
+}
+
+/// A `u16` command value as wire-order US.
+fn write_us(out: &mut Vec<u8>, tag: Tag, value: u16) -> Result<()> {
+    write_command_element(out, tag, Vr::Us, &value.to_le_bytes())
+}
+
+/// A command-set text value in the default repertoire: non-ASCII text is an
+/// error, as it is for the generic writer under the command set's implicit
+/// ISO-IR 6 (PS3.7 §6.3).
+fn write_text(out: &mut Vec<u8>, tag: Tag, vr: Vr, text: &str) -> Result<()> {
+    if !text.is_ascii() {
+        return Err(NetworkError::protocol(
+            "command set text requires the default character repertoire",
+        ));
+    }
+    write_command_element(out, tag, vr, text.as_bytes())
 }
 
 /// Truncates an error comment to the LO length limit of 64 bytes (§11.4).
@@ -1333,6 +1500,233 @@ mod tests {
             comment.chars().all(|c| c == '?'),
             "every non-ASCII character is downgraded: {comment:?}"
         );
+    }
+
+    /// Every command field, for the direct-encoding differential test.
+    fn all_command_fields() -> [CommandField; 23] {
+        [
+            CommandField::CStoreRq,
+            CommandField::CStoreRsp,
+            CommandField::CGetRq,
+            CommandField::CGetRsp,
+            CommandField::CFindRq,
+            CommandField::CFindRsp,
+            CommandField::CMoveRq,
+            CommandField::CMoveRsp,
+            CommandField::CEchoRq,
+            CommandField::CEchoRsp,
+            CommandField::CCancelRq,
+            CommandField::NEventReportRq,
+            CommandField::NEventReportRsp,
+            CommandField::NGetRq,
+            CommandField::NGetRsp,
+            CommandField::NSetRq,
+            CommandField::NSetRsp,
+            CommandField::NActionRq,
+            CommandField::NActionRsp,
+            CommandField::NCreateRq,
+            CommandField::NCreateRsp,
+            CommandField::NDeleteRq,
+            CommandField::NDeleteRsp,
+        ]
+    }
+
+    /// The reference encoding: the generic writer over `to_dataset`, keeping the
+    /// recomputed group length.
+    fn generic_writer_bytes(command: &Command) -> Vec<u8> {
+        use radicom::io::writer::{DicomWriter, WriteOptions};
+        use radicom::model::transfer_syntax::syntaxes;
+
+        let mut out = Vec::new();
+        DicomWriter::new(WriteOptions {
+            keep_group_lengths: true,
+            ..Default::default()
+        })
+        .write_dataset(
+            &command.to_dataset(),
+            &syntaxes::IMPLICIT_VR_LITTLE_ENDIAN,
+            &mut out,
+        )
+        .expect("the reference encoder accepts a command set");
+        out
+    }
+
+    fn direct_bytes(command: &Command) -> Vec<u8> {
+        let mut out = Vec::new();
+        command
+            .encode_into(&mut out)
+            .unwrap_or_else(|error| panic!("{command:?}: {error}"));
+        out
+    }
+
+    #[test]
+    fn direct_encoding_matches_the_generic_writer_for_every_command_field() {
+        for field in all_command_fields() {
+            // 0 = minimal, 1 = every optional field, 2 = odd lengths and
+            // non-ASCII text, 3 = long comment and an empty attribute list
+            for preset in 0..4 {
+                let mut command = Command::request(field, 7);
+                command.priority = Priority::High;
+                if !field.writes_message_id() {
+                    // responses and C-CANCEL identify the request in (0000,0120)
+                    command.message_id_being_responded_to = Some(7);
+                    command.status = Some(status::PENDING);
+                }
+                match preset {
+                    0 => {}
+                    1 => {
+                        command.no_dataset = false;
+                        command.affected_sop_class_uid = Some("1.2.840.10008.1.1".into());
+                        command.requested_sop_class_uid =
+                            Some("1.2.840.10008.5.1.4.1.1.88.1".into());
+                        command.move_destination = Some("DEST-AE".into());
+                        command.affected_sop_instance_uid = Some("1.2.3".into());
+                        command.requested_sop_instance_uid = Some("1.2.3.4.5".into());
+                        command.event_type_id = Some(2);
+                        command.action_type_id = Some(1);
+                        command.attribute_identifier_list =
+                            Some(vec![Tag::PATIENT_NAME, Tag::new(0x0008, 0x1030)]);
+                        command.move_originator_ae_title = Some("ORIGIN".into());
+                        command.move_originator_message_id = Some(99);
+                        command.remaining_suboperations = Some(3);
+                        command.completed_suboperations = Some(1);
+                        command.failed_suboperations = Some(0);
+                        command.warning_suboperations = Some(2);
+                        command.error_comment = Some("failed".into());
+                    }
+                    2 => {
+                        // "1.2.3" and "AE1" are odd, so UI/AE pad one byte;
+                        // the comment is downgraded, not rejected.
+                        command.affected_sop_class_uid = Some("1.2.3".into());
+                        command.affected_sop_instance_uid = Some("1.2.34567".into());
+                        command.move_destination = Some("AE1".into());
+                        command.error_comment = Some("文件存在。 (os error 80)".into());
+                    }
+                    _ => {
+                        command.error_comment = Some("中".repeat(100));
+                        command.attribute_identifier_list = Some(Vec::new());
+                    }
+                }
+                assert_eq!(
+                    direct_bytes(&command),
+                    generic_writer_bytes(&command),
+                    "{field:?} preset {preset}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn directly_encoded_commands_decode_like_the_dataset_path() {
+        let mut store = Command::request(CommandField::CStoreRq, 42);
+        store.affected_sop_class_uid = Some("1.2.840.10008.5.1.4.1.1.7".into());
+        store.affected_sop_instance_uid = Some("1.2.3.4".into());
+        store.move_destination = Some("DEST-AE".into());
+        store.move_originator_ae_title = Some("ORIG".into());
+        store.move_originator_message_id = Some(9);
+        store.priority = Priority::Low;
+        store.no_dataset = false;
+        store.error_comment = Some("failed".into());
+
+        let mut get = Command::request(CommandField::NGetRq, 3);
+        get.requested_sop_class_uid = Some("1.2.840.10008.5.1.4.1.1.88.1".into());
+        get.requested_sop_instance_uid = Some("1.2.3".into());
+        get.attribute_identifier_list = Some(vec![Tag::PATIENT_NAME, Tag::PATIENT_ID]);
+
+        let mut move_response = Command::request(CommandField::CMoveRsp, 0);
+        move_response.message_id_being_responded_to = Some(5);
+        move_response.status = Some(status::PENDING);
+        move_response.affected_sop_class_uid = Some("1.2.840.10008.5.1.4.1.2.1.2".into());
+        move_response.remaining_suboperations = Some(3);
+        move_response.completed_suboperations = Some(2);
+        move_response.failed_suboperations = Some(0);
+        move_response.warning_suboperations = Some(1);
+
+        let mut cancel = Command::request(CommandField::CCancelRq, 0);
+        cancel.message_id_being_responded_to = Some(7);
+        // forced to 0101H on the wire regardless of this flag
+        cancel.no_dataset = false;
+
+        for command in [store, get, move_response, cancel] {
+            let encoded = direct_bytes(&command);
+            let dataset =
+                crate::message::decode_command(&encoded).expect("the command set decodes");
+            let decoded =
+                Command::from_dataset(&dataset).expect("the decoded command set is valid");
+
+            assert_eq!(
+                decoded,
+                Command::from_dataset(&command.to_dataset()).unwrap(),
+                "{:?}: the direct and dataset paths read back the same command",
+                command.field
+            );
+            assert_eq!(decoded.field, command.field);
+            assert_eq!(decoded.status, command.status);
+            assert_eq!(
+                decoded.affected_sop_class_uid,
+                command.affected_sop_class_uid
+            );
+            assert_eq!(
+                decoded.requested_sop_class_uid,
+                command.requested_sop_class_uid
+            );
+            assert_eq!(
+                decoded.affected_sop_instance_uid,
+                command.affected_sop_instance_uid
+            );
+            assert_eq!(
+                decoded.requested_sop_instance_uid,
+                command.requested_sop_instance_uid
+            );
+            assert_eq!(
+                dataset.get::<u32>(tag::COMMAND_GROUP_LENGTH).unwrap() as usize,
+                encoded.len() - 12,
+                "(0000,0000) covers everything after itself"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directly_encoded_error_comment_is_downgraded_and_truncated() {
+        let mut response = Command::request(CommandField::CStoreRsp, 1);
+        response.message_id_being_responded_to = Some(1);
+        response.status = Some(status::STORAGE_FAILURE);
+        response.error_comment = Some("文件存在。 (os error 80)".into());
+
+        let decoded = Command::from_dataset(
+            &crate::message::decode_command(&direct_bytes(&response)).expect("the command decodes"),
+        )
+        .expect("the decoded command set is valid");
+        assert_eq!(
+            decoded.error_comment.as_deref(),
+            Some("????? (os error 80)"),
+            "non-ASCII text is downgraded to '?', not rejected"
+        );
+
+        // Sanitizing before truncating keeps the whole 64-byte LO budget.
+        response.error_comment = Some("中".repeat(100));
+        let decoded = Command::from_dataset(
+            &crate::message::decode_command(&direct_bytes(&response)).expect("the command decodes"),
+        )
+        .expect("the decoded command set is valid");
+        let comment = decoded.error_comment.expect("the comment survives");
+        assert_eq!(comment.len(), 64, "LO truncates to 64 bytes");
+        assert!(comment.chars().all(|c| c == '?'), "{comment:?}");
+    }
+
+    #[test]
+    fn a_non_ascii_uid_is_rejected_by_direct_encoding() {
+        // PS3.7 §6.3: the command set cannot declare a character set, so a
+        // non-ASCII UID is unencodable (the Error Comment is the only field that
+        // is downgraded instead).
+        let mut command = Command::request(CommandField::CEchoRq, 1);
+        command.affected_sop_class_uid = Some("医院".into());
+        let mut out = vec![0xAA, 0xBB];
+        assert!(matches!(
+            command.encode_into(&mut out),
+            Err(NetworkError::Protocol(_))
+        ));
+        assert_eq!(out, [0xAA, 0xBB], "a failed encode leaves `out` untouched");
     }
 
     #[test]
