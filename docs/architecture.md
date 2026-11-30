@@ -283,6 +283,19 @@ header is cut by the item boundary keeps the following element instead of consum
 ## 8. Writer (WR-01..03)
 
 - Strict output: group lengths, padding and length rules must be compliant.
+- Every value is measured once per write: the writer walks the dataset into a `Measured` tree
+  (`total`/`vl` per element, payload per item) and the write phase consumes it. An enclosing
+  sequence therefore never re-measures a nested value, and a lazy (file-window) buffer is sized
+  once instead of once per nesting level. Header and body use the same number, so a length that
+  disagrees with its body is structurally impossible.
+- A data-set-level `FFFE` item (what the reader's T5 tolerance preserves) is refused on write:
+  PS3.5 §7.5 defines those tags only as the Value of an `SQ` and encodes them implicit VR, so
+  there is no data-set encoding and emitting one would desynchronize every reader. The caller
+  removes the orphan (`dataset.remove(&Tag::ITEM)`) instead of the library guessing.
+- AE and UR stay in the Default Character Repertoire whatever `(0008,0005)` declares: §6.1.2.3
+  excludes AE (and CS) from the replacement repertoire, so declared UTF-8 does not license
+  non-ASCII AE, and UR rejects a backslash and out-of-set characters (Table 6.2-1) while still
+  allowing trailing-space padding. Non-ASCII UR must be percent-encoded by the caller.
 - Sequences and items may be defined or undefined length, chosen by `WriteOptions`.
 - Numeric values are byte-swapped to the target syntax; chunk boundaries must respect unit alignment.
 - The file meta group always recalculates `(0002,0000) FileMetaInformationGroupLength` (Type 1),
@@ -370,6 +383,12 @@ Changing it breaks `radicom-codecs`.
 ## 10. Rendering (REND-01..11)
 
 - Entry points are `render_frame(&Dataset, frame)` and `DicomImage`, both producing `RawImage`.
+- `DicomImage` resolves structure at construction (geometry, VOI/modality LUTs, palette, overlays,
+  and the presence of a codec for an encapsulated syntax) and **decodes on the first render of a
+  frame**, caching that frame. Construction therefore reports geometry and codec-registry problems,
+  while a decode failure surfaces from `render_frame`; an image that is only inspected pays no
+  decode. A codec that cannot isolate one frame decodes the whole series once and serves every
+  index from it.
 - `GrayscaleRenderOptions` decides where the window comes from, matching fo-dicom `FromDataset`: an
   explicit `from_window_level` choice wins; otherwise a VOI LUT Sequence `(0028,3010)`, when usable,
   takes precedence (its own window is then unused); else top-level Window Center/Width, then the
@@ -387,11 +406,15 @@ Changing it breaks `radicom-codecs`.
   operators applied in that order.
 - MPR `get_cut` hoists the per-slice transform arithmetic and geometry checks out of the pixel loop;
   outputs stay bit-identical because the sampler reproduces the accumulated-point arithmetic.
-- Full-range YBR (4:4:4 interleaved/planar and 4:2:2) hoists the BT.601 chroma offsets and the
-  raw→8-bit normalisation out of the pixel loop. Output is bit-identical to the scalar formula; a
-  16-bit fixed-point coefficient set was rejected because exact ties (`1.772 × ±125` and the
-  green-channel combination) cannot be represented symmetrically. A 16-bit frame builds the 64 KiB
-  raw→8-bit table only when the frame is large enough to amortise it; small frames shift inline.
+- Every YBR layout (4:4:4 interleaved/planar, 4:2:2 and 4:2:0) shares one table kernel that hoists
+  the BT.601 chroma offsets, the studio-range 16–235/16–240 expansion and the raw→8-bit
+  normalisation out of the pixel loop. Output is bit-identical to the scalar formula; a 16-bit
+  fixed-point coefficient set was rejected because exact ties (`1.772 × ±125` and the green-channel
+  combination) cannot be represented symmetrically. A 16-bit frame builds the 64 KiB raw→8-bit
+  table only when the frame is large enough to amortise it; small frames shift inline.
+- A YBR interpretation requires `SamplesPerPixel = 3` (PS3.3 C.7.6.3.1.2/3); four samples would make
+  the chroma reads reinterpret an alpha sample and return a plausible but wrong image, so the
+  renderer errors instead.
 - `DicomGenerator::store_as_dicom` writes native grayscale slices: it forces Explicit VR Little Endian,
   `MONOCHROME2`, `SamplesPerPixel = 1` and an identity rescale, and drops inherited colour, planar,
   palette, ICC and lossy-compression attributes so the new series describes its own pixels.

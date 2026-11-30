@@ -284,11 +284,18 @@ impl ParseObserver for DatasetBuilder {
     }
 }
 
-/// Strips the value padding (PS3.5 §6.2): UI pads with NUL, string VRs with
-/// a space. Without this a round-trip would grow the value on every write.
+/// Strips the value padding (PS3.5 §6.2): UI pads with NUL, string VRs with a
+/// space, and at most **one** pad character is ever added.
+///
+/// Removing exactly one is all a round-trip needs. Stripping every trailing pad
+/// character destroyed content: a value ending in two spaces of its own is
+/// stored as those two spaces plus one pad byte, and the old loop ate all three.
+/// (A value whose content ends in a single space at even length is inherently
+/// ambiguous on the wire - that space is the padding - so nothing can tell it
+/// apart from a padded value.)
 fn trim_value_padding(vr: Vr, mut text: String) -> String {
-    let pad = vr.padding();
-    while text.ends_with(pad as char) {
+    let pad = vr.padding() as char;
+    if text.ends_with(pad) {
         text.pop();
     }
     text
@@ -324,6 +331,26 @@ mod tests {
 
     fn implicit() -> Arc<TransferSyntax> {
         syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone()
+    }
+
+    #[test]
+    fn only_one_pad_character_is_stripped() {
+        // PS3.5 §6.2: a value is padded with at most one character. Stripping
+        // every trailing pad ate content: "abc  " (odd) is stored as
+        // "abc  " + pad, and both content spaces must survive.
+        let bytes = el_header(0x0008, 0x1030, "LO", b"abc   ");
+        let ds = parse(&bytes, &le());
+        assert_eq!(ds.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "abc  ");
+
+        // a single trailing pad is removed, as before
+        let bytes = el_header(0x0008, 0x1030, "LO", b"abc ");
+        let ds = parse(&bytes, &le());
+        assert_eq!(ds.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "abc");
+
+        // a non-pad last byte is untouched
+        let bytes = el_header(0x0008, 0x1030, "LO", b"abc x");
+        let ds = parse(&bytes, &le());
+        assert_eq!(ds.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "abc x");
     }
 
     #[test]

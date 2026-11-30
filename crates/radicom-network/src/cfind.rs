@@ -371,7 +371,17 @@ impl CFindResponse {
         if command.field != CommandField::CFindRsp {
             return Err(NetworkError::protocol("not a C-FIND response"));
         }
-        let status = command.status.unwrap_or(status::PROCESSING_FAILURE);
+        // PS3.7 Table 9.3-4 / Annex C: Pending / Success / Cancel / Failure are
+        // carried by Status alone, so a response without it cannot be read as
+        // "processing failed" (the request's outcome is unknown, and the fault is
+        // the peer's). The command set is fully parsed by now; a request-scoped
+        // MissingStatus keeps the association usable.
+        let status = command.status.ok_or_else(|| {
+            NetworkError::missing_status(
+                "C-FIND",
+                command.message_id_being_responded_to.unwrap_or(0),
+            )
+        })?;
         let pending = matches!(status, status::PENDING | status::PENDING_WARNING);
         if pending != identifier.is_some() {
             return Err(NetworkError::protocol(
@@ -450,21 +460,28 @@ mod tests {
             );
 
             response.status = None;
-            match response_field {
-                CommandField::CGetRsp => assert!(
-                    crate::cget::CGetResponse::from_command(&response).is_err(),
-                    "C-GET without Status is malformed"
-                ),
-                CommandField::CMoveRsp => assert!(
-                    crate::cmove::CMoveResponse::from_command(&response).is_err(),
-                    "C-MOVE without Status is malformed"
-                ),
-                _ => assert_eq!(
-                    CFindResponse::from_command(&response, None).unwrap().status,
-                    status::PROCESSING_FAILURE,
-                    "C-FIND without Status must not read as success"
-                ),
+            // A10, an intentional behaviour change: a response without Status
+            // used to read as ProcessingFailure for C-FIND. It must instead be
+            // rejected as the uninterpretable message it is (PS3.7 Table 9.3-4 /
+            // Annex C); the error is request-scoped and names the response.
+            let error = match response_field {
+                CommandField::CGetRsp => {
+                    crate::cget::CGetResponse::from_command(&response).map(|_| ())
+                }
+                CommandField::CMoveRsp => {
+                    crate::cmove::CMoveResponse::from_command(&response).map(|_| ())
+                }
+                _ => CFindResponse::from_command(&response, None).map(|_| ()),
             }
+            .expect_err("a response without Status is malformed");
+            assert!(
+                matches!(error, NetworkError::MissingStatus { message_id: 5, .. }),
+                "{response_field:?}: {error:?}"
+            );
+            assert!(
+                error.to_string().contains("Status"),
+                "{response_field:?}: {error}"
+            );
         }
     }
 

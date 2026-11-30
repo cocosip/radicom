@@ -9,6 +9,7 @@
 use radicom::model::dataset::Dataset;
 
 use crate::dimse::{Command, CommandField};
+use crate::error::{NetworkError, Result};
 
 /// The six N-service request command fields.
 pub const N_REQUEST_FIELDS: [CommandField; 6] = [
@@ -194,23 +195,39 @@ impl NServiceResponse {
     }
 
     /// Parses a response from a received command plus its (optional) dataset.
-    pub fn from_command(command: &Command, dataset: Option<Dataset>) -> Self {
-        NServiceResponse {
+    ///
+    /// PS3.7 Table 9.3-4 / Annex C: Status `(0000,0900)` is mandatory in a
+    /// response and is the only carrier of its outcome, so its absence is a
+    /// request-scoped protocol fault (the command set is already parsed in full,
+    /// so the association stays usable) rather than a failed operation.
+    pub fn from_command(command: &Command, dataset: Option<Dataset>) -> Result<Self> {
+        let message_id = command.message_id_being_responded_to.unwrap_or(0);
+        let status = command.status.ok_or_else(|| {
+            NetworkError::missing_status(response_name(command.field), message_id)
+        })?;
+        Ok(NServiceResponse {
             field: command.field,
-            message_id_being_responded_to: command.message_id_being_responded_to.unwrap_or(0),
+            message_id_being_responded_to: message_id,
             affected_sop_class_uid: command.affected_sop_class_uid.clone(),
             affected_sop_instance_uid: command.affected_sop_instance_uid.clone(),
             event_type_id: command.event_type_id,
             action_type_id: command.action_type_id,
-            // PS3.7: Status is mandatory in a response. A peer that omits it
-            // must not be read as a success: every other service defaults a
-            // missing status to ProcessingFailure, and a fail-open answer here
-            // would report a malformed response as a completed operation (NET-08).
-            status: command
-                .status
-                .unwrap_or(crate::dimse::status::PROCESSING_FAILURE),
+            status,
             dataset,
-        }
+        })
+    }
+}
+
+/// The N-service a response field belongs to, for diagnostics.
+fn response_name(field: CommandField) -> &'static str {
+    match field {
+        CommandField::NEventReportRsp => "N-EVENT-REPORT",
+        CommandField::NGetRsp => "N-GET",
+        CommandField::NSetRsp => "N-SET",
+        CommandField::NActionRsp => "N-ACTION",
+        CommandField::NCreateRsp => "N-CREATE",
+        CommandField::NDeleteRsp => "N-DELETE",
+        _ => "N-service",
     }
 }
 
@@ -222,18 +239,31 @@ mod tests {
 
     #[test]
     fn a_response_without_a_status_is_not_a_success() {
-        // PS3.7: Status is mandatory in a response. A peer that omits it must
-        // not be read as a completed operation (NET-08); every service defaults
-        // the missing status to ProcessingFailure.
-        let request = NServiceRequest::new(CommandField::NGetRq, 3).to_command();
-        let mut response = Command::response(&request, status::SUCCESS).expect("an N-GET response");
-        response.status = None;
-        let parsed = NServiceResponse::from_command(&response, None);
-        assert_eq!(
-            parsed.status,
-            status::PROCESSING_FAILURE,
-            "a response with no Status is a failure"
-        );
+        // A10, an intentional behaviour change: a response without Status used
+        // to be read as ProcessingFailure (NET-08). PS3.7 Table 9.3-4 / Annex C
+        // makes Status the only carrier of the outcome, so the response is
+        // uninterpretable and must be rejected; the error names the service and
+        // its message id, and is request-scoped rather than association-fatal.
+        for field in [
+            CommandField::NEventReportRq,
+            CommandField::NGetRq,
+            CommandField::NSetRq,
+            CommandField::NActionRq,
+            CommandField::NCreateRq,
+            CommandField::NDeleteRq,
+        ] {
+            let request = NServiceRequest::new(field, 3).to_command();
+            let mut response =
+                Command::response(&request, status::SUCCESS).expect("an N-service response");
+            response.status = None;
+            let error = NServiceResponse::from_command(&response, None)
+                .expect_err("a response without Status is malformed");
+            assert!(
+                matches!(error, NetworkError::MissingStatus { message_id: 3, .. }),
+                "{field:?}: {error:?}"
+            );
+            assert!(error.to_string().contains("Status"), "{field:?}: {error}");
+        }
     }
 
     #[test]
@@ -451,7 +481,7 @@ mod tests {
         let response = NServiceResponse::success(&request, Some(Dataset::new()));
         let command = response.to_command();
         let parsed = Command::from_dataset(&command.to_dataset()).unwrap();
-        let back = NServiceResponse::from_command(&parsed, None);
+        let back = NServiceResponse::from_command(&parsed, None).unwrap();
         assert_eq!(back.field, CommandField::NCreateRsp);
         assert_eq!(back.message_id_being_responded_to, 4);
         assert_eq!(back.status, status::SUCCESS);

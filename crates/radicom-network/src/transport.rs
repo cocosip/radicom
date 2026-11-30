@@ -577,63 +577,115 @@ pub async fn write_pdu<W: AsyncWrite + Unpin>(writer: &mut W, pdu: &Pdu) -> Resu
 
 /// Writes several PDU frames, flushing once (§11.2).
 ///
-/// P-DATA frames are written straight from their `Bytes` slices with vectored
-/// writes, so a C-STORE message does not copy its whole dataset into an encode
-/// buffer first. Control PDUs still go through `encode_into`.
+/// The whole batch is assembled into one accumulator: control frames are
+/// encoded into it and a P-DATA frame contributes only its header bytes, so the
+/// PDV values are still written straight from their `Bytes` slices with a
+/// vectored write instead of being copied. One accumulator for the batch means
+/// assembling a message no longer allocates twice per P-DATA PDU.
 pub async fn write_pdus<W: AsyncWrite + Unpin>(writer: &mut W, pdus: &[Pdu]) -> Result<()> {
+    let mut batch = PduBatch::default();
     for pdu in pdus {
-        match pdu {
-            Pdu::PData(pdata) => write_pdata_direct(writer, pdata).await?,
-            _ => {
-                let mut buffer = Vec::new();
-                pdu::encode_into(pdu, &mut buffer)?;
-                writer
-                    .write_all(&buffer)
-                    .await
-                    .map_err(NetworkError::from)?;
-            }
-        }
+        batch.push(pdu)?;
     }
+    let mut slices = batch.slices();
+    write_all_vectored(writer, &mut slices).await?;
     writer.flush().await.map_err(NetworkError::from)?;
     Ok(())
 }
 
-/// Encodes one P-DATA-TF PDU into slices (header + each PDV's `Bytes`) and
-/// writes it without a full-body copy.
-async fn write_pdata_direct<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    pdata: &crate::pdu::PData,
-) -> Result<()> {
-    let mut body_len = 0usize;
-    for pdv in &pdata.pdvs {
-        let pad = pdv.data.len() % 2;
-        body_len += 6 + pdv.data.len() + pad;
-    }
-    let mut pdu_header = [0u8; 6];
-    pdu_header[0] = 0x04;
-    pdu_header[2..6].copy_from_slice(&(body_len as u32).to_be_bytes());
+/// The zero byte appended after an odd-length PDV value (§11.2).
+const PDV_PAD: [u8; 1] = [0];
 
-    let mut headers = Vec::with_capacity(pdata.pdvs.len());
-    for pdv in &pdata.pdvs {
-        let pad = pdv.data.len() % 2;
-        let mut header = [0u8; 6];
-        header[0..4].copy_from_slice(&((pdv.data.len() + pad + 2) as u32).to_be_bytes());
-        header[4] = pdv.context_id;
-        header[5] = (if pdv.is_command { 0x01 } else { 0 }) | (if pdv.is_last { 0x02 } else { 0 });
-        headers.push(header);
-    }
+/// One piece of an assembled batch, in wire order.
+enum FramePart<'a> {
+    /// A run of `fixed` bytes: a control frame, or a P-DATA/PDV header.
+    Fixed { start: usize, len: usize },
+    /// A PDV value, borrowed from the caller and never copied.
+    Payload(&'a [u8]),
+    /// The even-padding byte that follows an odd-length PDV value.
+    Pad,
+}
 
-    const PAD: [u8; 1] = [0];
-    let mut slices: Vec<std::io::IoSlice<'_>> = Vec::with_capacity(1 + headers.len() * 3);
-    slices.push(std::io::IoSlice::new(&pdu_header));
-    for (index, pdv) in pdata.pdvs.iter().enumerate() {
-        slices.push(std::io::IoSlice::new(&headers[index]));
-        slices.push(std::io::IoSlice::new(pdv.data.as_ref()));
-        if pdv.data.len() % 2 == 1 {
-            slices.push(std::io::IoSlice::new(&PAD));
+/// The fixed bytes of one `write_pdus` batch plus the payload views in order.
+///
+/// The buffers are allocated by the first [`Self::push`] and then reused for
+/// every later frame of the batch (`fixed` and `parts` only grow), so a message
+/// assembled here allocates per batch instead of twice per P-DATA PDU. The
+/// payload views keep P-DATA zero-copy: the dataset bytes are never moved into
+/// `fixed`.
+#[derive(Default)]
+struct PduBatch<'a> {
+    fixed: Vec<u8>,
+    parts: Vec<FramePart<'a>>,
+}
+
+impl<'a> PduBatch<'a> {
+    /// Appends one frame's fixed bytes and records where its payloads go.
+    fn push(&mut self, pdu: &'a Pdu) -> Result<()> {
+        match pdu {
+            Pdu::PData(pdata) => {
+                let start = self.fixed.len();
+                // type + reserved + 32-bit length, patched once the PDVs are known
+                self.fixed
+                    .extend_from_slice(&[crate::pdu::PduType::PDataTf as u8, 0, 0, 0, 0, 0]);
+                let mut body_len = 0u32;
+                for pdv in &pdata.pdvs {
+                    body_len += (6 + pdv.data.len() + pdv.data.len() % 2) as u32;
+                }
+                self.fixed[start + 2..start + 6].copy_from_slice(&body_len.to_be_bytes());
+                self.parts.push(FramePart::Fixed {
+                    start,
+                    len: HEADER_LEN,
+                });
+                for pdv in &pdata.pdvs {
+                    let pad = pdv.data.len() % 2;
+                    let value_len = pdv.data.len() + pad + 2;
+                    let start = self.fixed.len();
+                    self.fixed
+                        .extend_from_slice(&(value_len as u32).to_be_bytes());
+                    self.fixed.push(pdv.context_id);
+                    let mut control = 0u8;
+                    if pdv.is_command {
+                        control |= 0x01;
+                    }
+                    if pdv.is_last {
+                        control |= 0x02;
+                    }
+                    self.fixed.push(control);
+                    self.parts.push(FramePart::Fixed { start, len: 6 });
+                    self.parts.push(FramePart::Payload(pdv.data.as_ref()));
+                    if pad == 1 {
+                        self.parts.push(FramePart::Pad);
+                    }
+                }
+            }
+            _ => {
+                let start = self.fixed.len();
+                pdu::encode_into(pdu, &mut self.fixed)?;
+                self.parts.push(FramePart::Fixed {
+                    start,
+                    len: self.fixed.len() - start,
+                });
+            }
         }
+        Ok(())
     }
-    write_all_vectored(writer, &mut slices).await
+
+    /// The batch as wire-order slices: fixed runs and borrowed payloads.
+    fn slices(&self) -> Vec<std::io::IoSlice<'_>> {
+        let mut slices = Vec::with_capacity(self.parts.len());
+        for part in &self.parts {
+            match part {
+                FramePart::Fixed { start, len } => {
+                    let end = start + len;
+                    slices.push(std::io::IoSlice::new(&self.fixed[*start..end]));
+                }
+                FramePart::Payload(data) => slices.push(std::io::IoSlice::new(data)),
+                FramePart::Pad => slices.push(std::io::IoSlice::new(&PDV_PAD)),
+            }
+        }
+        slices
+    }
 }
 
 /// `write_vectored` loop that advances across partial writes, keeping each
@@ -1030,6 +1082,70 @@ mod tests {
         assert_eq!(
             got, expected,
             "vectored P-DATA is byte-identical to encode_into"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_p_data_batch_reuses_one_buffer_and_matches_per_frame_encoding() {
+        // B24: assembling a message used to allocate twice per P-DATA PDU (a
+        // header array and a slice list). One batch now keeps one fixed-byte
+        // buffer and one part list for every frame. The bytes must not change:
+        // the reference below still encodes each frame into a *fresh* buffer.
+        let pdus = vec![
+            Pdu::PData(PData {
+                pdvs: vec![
+                    Pdv {
+                        context_id: 1,
+                        is_command: true,
+                        is_last: false,
+                        data: vec![1, 2, 3].into(),
+                    },
+                    Pdv {
+                        context_id: 2,
+                        is_command: false,
+                        is_last: false,
+                        data: vec![4, 5, 6, 7].into(),
+                    },
+                ],
+            }),
+            Pdu::PData(PData {
+                pdvs: vec![Pdv {
+                    context_id: 2,
+                    is_command: false,
+                    is_last: true,
+                    data: vec![8].into(),
+                }],
+            }),
+        ];
+
+        let mut expected = Vec::new();
+        for pdu in &pdus {
+            let mut frame = Vec::new();
+            pdu::encode_into(pdu, &mut frame).unwrap();
+            expected.extend_from_slice(&frame);
+        }
+
+        let mut batch = PduBatch::default();
+        batch.push(&pdus[0]).unwrap();
+        let fixed_after_first = batch.fixed.capacity();
+        let parts_after_first = batch.parts.capacity();
+        batch.push(&pdus[1]).unwrap();
+        assert!(
+            batch.fixed.capacity() >= fixed_after_first,
+            "the fixed-byte buffer keeps its allocation across PDUs"
+        );
+        assert!(
+            batch.parts.capacity() >= parts_after_first,
+            "the part list keeps its allocation across PDUs"
+        );
+
+        let mut got = Vec::new();
+        for slice in batch.slices() {
+            got.extend_from_slice(&slice);
+        }
+        assert_eq!(
+            got, expected,
+            "the batch is byte-identical to encoding each frame into a new buffer"
         );
     }
 

@@ -852,11 +852,11 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         }
         // RD-05: private creator tracking
         if tag.is_private() && tag.is_private_creator_slot() && vr == Vr::Lo {
-            let creator = Arc::new(crate::model::private_creator::PrivateCreator::new(
-                String::from_utf8_lossy(&buffer.data()?)
-                    .trim_end_matches([' ', '\0'])
-                    .to_string(),
-            ));
+            // Interned: the parser would otherwise allocate one copy per creator
+            // element and again for every private-keyed tag it binds (B14).
+            let creator = crate::model::private_creator::PrivateCreator::intern(
+                String::from_utf8_lossy(&buffer.data()?).trim_end_matches([' ', '\0']),
+            );
             self.private_creators
                 .entry(group)
                 .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));

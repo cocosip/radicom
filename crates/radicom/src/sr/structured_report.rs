@@ -125,15 +125,17 @@ impl StructuredReport {
     /// name and ContinuityOfContent become top-level attributes and its children
     /// become the ContentSequence (PS3.3 C.17.2).
     pub fn set_root(&mut self, root: ContentItem) -> &mut Self {
-        let root = root.into_dataset();
+        // The root item is consumed here, so its attributes move into the
+        // document instead of being cloned one by one.
+        let mut root = root.into_dataset();
         for tag in [
             Tag::VALUE_TYPE,
             tags::CONCEPT_NAME,
             tags::CONTINUITY_OF_CONTENT,
         ] {
             self.file.dataset.remove(&tag);
-            if let Some(item) = root.item(&tag) {
-                self.file.dataset.insert_or_update(item.clone());
+            if let Some(item) = root.remove(&tag) {
+                self.file.dataset.insert_or_update(item);
             }
         }
         // The document dataset *is* the root content item, so it carries no
@@ -167,15 +169,17 @@ impl StructuredReport {
             self.file.dataset.remove(&tag);
         }
         let children: Vec<ContentItem> = root
-            .try_get_sequence(tags::CONTENT_SEQUENCE)
-            .map(|sequence| {
-                sequence
-                    .items()
-                    .iter()
-                    .map(|item| ContentItem::from_dataset(item.clone()))
-                    .collect()
+            .remove(&tags::CONTENT_SEQUENCE)
+            .and_then(|item| match item {
+                crate::model::item::DicomItem::Sequence(mut sequence) => {
+                    Some(std::mem::take(sequence.items_mut()))
+                }
+                _ => None,
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(ContentItem::from_dataset)
+            .collect();
         self.set_content_items(children)
     }
 

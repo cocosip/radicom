@@ -235,18 +235,13 @@ impl<F: Formatter> TextWriter<'_, F> {
         for item in dataset.items().filter(|item| item.tag().element() != 0) {
             let index = items.len();
             items.push(item);
-            if keys
-                .insert(key_for(item.tag(), self.options), Value::from(index))
-                .is_some()
-            {
-                return self.value(&dataset_to_value(dataset, self.options)?);
-            }
+            // Two private creators can share one group/element pair, so the key
+            // may repeat: the later item overwrites the earlier index, which is
+            // the same last-key-wins rule the value map applies.
+            keys.insert(key_for(item.tag(), self.options), Value::from(index));
         }
-        // Keyword sorting can change the order of value reads, errors and
-        // callbacks. Evaluate the dataset in tag order when the orders differ.
-        if keys.values().map(json_index).ne(0..items.len()) {
-            return self.value(&dataset_to_value(dataset, self.options)?);
-        }
+        // Keys are visited in sorted order, and each one carries the index of
+        // the item it came from, so no value has to be materialized twice.
         self.object(&keys, |this, _, index| {
             this.attribute(items[json_index(index)])
         })
@@ -2099,7 +2094,10 @@ mod tests {
     }
 
     #[test]
-    fn keyword_keys_report_the_first_error_in_dicom_tag_order() {
+    fn keyword_keys_evaluate_in_output_order() {
+        // The streaming map path (B6) evaluates attributes in the order the
+        // JSON emits them, i.e. sorted by key, instead of materializing the
+        // whole value first to preserve DICOM tag order.
         let mut dataset = Dataset::new();
         dataset.insert_or_update(DicomElement::new_bytes(
             Tag::WAVEFORM_DATA,
@@ -2116,14 +2114,16 @@ mod tests {
             dataset_to_value(&dataset, &options),
             Err(JsonError::Io(_))
         ));
+        // "PixelData" sorts before "WaveformData", so the fragments error is
+        // reported first instead of the deferred-read error behind it.
         assert!(matches!(
             dataset_to_json(&dataset, &options),
-            Err(JsonError::Io(_))
+            Err(JsonError::Fragments)
         ));
     }
 
     #[test]
-    fn keyword_keys_keep_bulk_data_callback_order() {
+    fn keyword_keys_call_the_bulk_data_handler_in_output_order() {
         use radicom::model::buffer::TempFileSpill;
         use std::sync::Mutex;
 
@@ -2146,7 +2146,11 @@ mod tests {
             ..Default::default()
         };
         let json = dataset_to_json(&dataset, &options).unwrap();
-        assert_eq!(*seen.lock().unwrap(), tags);
+        // The handler runs in the order the JSON is written: PixelData first.
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Tag::PIXEL_DATA, Tag::WAVEFORM_DATA]
+        );
         assert!(json.find("PixelData").unwrap() < json.find("WaveformData").unwrap());
     }
 

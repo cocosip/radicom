@@ -4,8 +4,8 @@
 //! fo-dicom `DicomService.CreateCStoreReceiveStream`) and parses that file into
 //! a [`DicomFile`] only once the last fragment arrived. [`StoreSink::Memory`]
 //! parses and deletes the temp file; [`StoreSink::SpoolToTemp`] keeps the
-//! received file as the instance's spool; [`StoreSink::SpoolToDir`] keeps a copy
-//! under the configured directory.
+//! received file as the instance's spool; [`StoreSink::SpoolToDir`] moves the
+//! spool under the configured directory.
 //!
 //! **Ceiling:** the *receive* phase is bounded by the PDU size
 //! ([`crate::assembler::SpoolConfig`]) instead of the instance size. Spool sinks
@@ -155,17 +155,17 @@ impl StoreSink {
                 })
             }
             StoreSink::SpoolToDir(dir) => {
-                std::fs::create_dir_all(dir).map_err(NetworkError::Io)?;
-                let (path, mut file) =
-                    create_unique_file(dir, "radicom-store", "dcm").map_err(NetworkError::Io)?;
-                let mut source = std::fs::File::open(spool.path()).map_err(NetworkError::Io)?;
-                std::io::copy(&mut source, &mut file).map_err(NetworkError::Io)?;
-                file.flush().map_err(NetworkError::Io)?;
-                drop(file);
+                // Publish the complete spool by moving it, then parse the file
+                // that is actually kept: the dataset's lazy value windows must
+                // point into the stored file, not into a spool that is deleted
+                // when the message ends.
+                let path = move_spooled_file(spool, dir)?;
                 let dataset =
                     match decode_spooled_file(&path, syntax, fallback, max_materialized_length) {
                         Ok(dataset) => dataset,
                         Err(error) => {
+                            // A dataset that does not parse must not stay under a
+                            // name a downstream scanner would pick up.
                             let _ = std::fs::remove_file(&path);
                             return Err(error);
                         }
@@ -267,6 +267,48 @@ impl StoreSink {
                     temp: None,
                 })
             }
+        }
+    }
+}
+
+/// Moves a complete spooled instance into `dir`, falling back to a copy.
+///
+/// The spool is complete once its last PDV arrived, so a rename publishes it
+/// atomically: a crash can leave a *truncated* instance under the final name
+/// when the bytes are copied there, and a consumer scanning the directory
+/// cannot tell the difference (B10). A cross-device move (`EXDEV`) or a
+/// filesystem that refuses the rename falls back to the copying path, which
+/// syncs the file before handing the instance out.
+fn move_spooled_file(
+    spool: &crate::assembler::SpoolFile,
+    dir: &Path,
+) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir).map_err(NetworkError::Io)?;
+    // The target name must not exist: POSIX `rename` replaces it, but Windows
+    // refuses to. `create_unique_file` reserves a free name under the operator's
+    // directory with `create_new`, so the reservation is taken and released
+    // again; the window is as wide as one syscall and names are random.
+    let (path, file) = create_unique_file(dir, "radicom-store", "dcm").map_err(NetworkError::Io)?;
+    drop(file);
+    std::fs::remove_file(&path).map_err(NetworkError::Io)?;
+    if std::fs::rename(spool.path(), &path).is_ok() {
+        // The spool file is the stored instance now: the temp guard must not
+        // delete it.
+        spool.keep();
+        return Ok(path);
+    }
+    // Different device, or a handle the filesystem will not let go: copy.
+    let (path, mut file) =
+        create_unique_file(dir, "radicom-store", "dcm").map_err(NetworkError::Io)?;
+    let mut source = std::fs::File::open(spool.path()).map_err(NetworkError::Io)?;
+    // A half-written copy must not stay under the final name either: that is
+    // the truncated instance the move exists to prevent.
+    let copied = std::io::copy(&mut source, &mut file).and_then(|_| file.sync_all());
+    match copied {
+        Ok(()) => Ok(path),
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            Err(NetworkError::Io(error))
         }
     }
 }
@@ -1134,16 +1176,31 @@ mod tests {
         assert!(!temp.exists(), "the adopted file dies with the instance");
         std::fs::remove_dir_all(&dir).ok();
 
-        // SpoolToDir keeps a copy under the directory.
-        let (body, dir) = spilled_body(&syntax, "dir");
+        // SpoolToDir moves the spool under the directory (B10): one atomic
+        // rename instead of a second full copy, so the kept file either is the
+        // whole instance or is absent, never truncated.
+        let (body, spool_dir) = spilled_body(&syntax, "dir");
+        let expected = body.spool().unwrap().read_all().unwrap();
+        let spool_path = body.spool().unwrap().path().to_path_buf();
         let out = std::env::temp_dir().join(format!("radicom-store-out-{}", std::process::id()));
         let instance = StoreSink::SpoolToDir(out.clone())
             .materialize_body(&body, &syntax)
             .unwrap();
         let kept = instance.path.expect("directory sink reports its path");
-        assert!(kept.exists(), "the spooled copy is kept");
+        assert!(kept.exists(), "the spooled instance is kept");
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            &expected[..],
+            "the kept file is the received instance, byte for byte"
+        );
+        assert!(!spool_path.exists(), "the spool was moved, not copied");
+        assert_eq!(
+            std::fs::read_dir(&out).unwrap().count(),
+            1,
+            "no partial or reserved file is left behind"
+        );
         std::fs::remove_dir_all(&out).ok();
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&spool_dir).ok();
     }
 
     #[test]

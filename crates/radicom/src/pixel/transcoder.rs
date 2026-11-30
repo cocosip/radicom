@@ -679,12 +679,21 @@ mod tests {
         assert_eq!((direct.width(), direct.height()), (1, 1));
         assert_eq!(direct.as_bytes(), &[30, 20, 40, 255]);
         let image = crate::render::DicomImage::from_dataset_frame(&source, 1).unwrap();
+        // Construction no longer decodes (B1), so the accessors report the
+        // dataset's stored geometry; this mock codec rewrites the dimensions to
+        // 1x1 (a real codec keeps the declared ones), which only shows through
+        // the rendered frame.
         assert_eq!(
             (image.width(), image.height(), image.number_of_frames()),
-            (1, 1, 2)
+            (1, 2, 2)
         );
-        assert!(!image.is_grayscale());
-        assert_eq!(image.render().unwrap().as_bytes(), direct.as_bytes());
+        // The stored SamplesPerPixel is 1; the mock codec re-reports 3 after a
+        // decode. A conformant compressed dataset declares the same value the
+        // decoded stream has, so this split only exists for the mock.
+        assert!(image.is_grayscale());
+        let rendered = image.render().unwrap();
+        assert_eq!((rendered.width(), rendered.height()), (1, 1));
+        assert_eq!(rendered.as_bytes(), direct.as_bytes());
         crate::pixel::codec::reset_codec_registry();
     }
     #[test]

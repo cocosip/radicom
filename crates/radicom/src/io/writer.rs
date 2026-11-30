@@ -116,6 +116,26 @@ impl Charsets {
     }
 }
 
+/// The lengths measured once for a write pass.
+#[derive(Debug, Default)]
+struct Measured {
+    /// The byte count the element's length field carries: an SQ body, else 0 (a
+    /// leaf's header writer derives its own value length).
+    vl: u64,
+    /// The element's whole serialized length (tag through delimiter).
+    total: u64,
+    /// One entry per sequence item (empty for a leaf).
+    items: Vec<MeasuredItem>,
+}
+
+#[derive(Debug, Default)]
+struct MeasuredItem {
+    /// The byte count the item's length field carries (its dataset only).
+    payload: u64,
+    /// One entry per element of the item's dataset, in `items()` order.
+    elements: Vec<Measured>,
+}
+
 /// DICOM dataset writer (WR-01).
 #[derive(Debug, Clone, Default)]
 pub struct DicomWriter {
@@ -136,13 +156,100 @@ impl DicomWriter {
     ) -> Result<u64, Error> {
         let mut target = ByteTargetWriter::new(out, syntax.endian());
         let mut written = 0u64;
-        self.write_dataset_into(ds, syntax, None, &mut target, &mut written)?;
+        // One measurement pass feeds the whole write; nested sequences would
+        // otherwise re-measure every enclosing subtree (WR: measured once).
+        let measured = self.measure_dataset(ds, syntax, None)?;
+        self.write_dataset_into(ds, syntax, None, &measured, &mut target, &mut written)?;
         Ok(written)
     }
 
     /// Encoded size of `ds` under `syntax` (WR-02).
     pub fn dataset_length(&self, ds: &Dataset, syntax: &TransferSyntax) -> Result<u64, Error> {
         self.dataset_len(ds, syntax, None)
+    }
+
+    /// Measures `ds` in one pass, in `items()` order, so the write pass never
+    /// re-measures a value (a binary buffer's `size()` is a real read on a lazy
+    /// file window) and the length field always matches what the body writes.
+    fn measure_dataset(
+        &self,
+        ds: &Dataset,
+        syntax: &TransferSyntax,
+        inherited: Option<&Charsets>,
+    ) -> Result<Vec<Measured>, Error> {
+        // (0008,0005) is inherited by nested items (PS3.5 §6.1.2.5.2), so the
+        // resolved set must reach the values here exactly as it does on write.
+        let charset = Charsets::resolve(ds, inherited);
+        let charset = charset.as_ref();
+        let mut measured = Vec::with_capacity(ds.len());
+        // PS3.5 §7.1: a tag may appear at most once. Checking during the
+        // measurement (rather than while writing) means a duplicate fails before
+        // any byte reaches the target.
+        let mut previous: Option<(u16, u16)> = None;
+        for item in ds.items() {
+            check_duplicate_tag(&mut previous, item.tag())?;
+            measured.push(self.measure_item(item, syntax, charset)?);
+        }
+        Ok(measured)
+    }
+
+    fn measure_item(
+        &self,
+        item: &DicomItem,
+        syntax: &TransferSyntax,
+        charset: Option<&Charsets>,
+    ) -> Result<Measured, Error> {
+        // PS3.5 §7.5: the FFFE group carries no VR and exists only as the Value
+        // of a Data Element with VR SQ. A data-set-level orphan (the reader's
+        // T5 tolerance) therefore has no legal encoding: writing it would emit
+        // an item tag followed by a VR, which every reader (this one included)
+        // parses as a length - the rest of the stream then desynchronizes.
+        if item.tag().group() == 0xFFFE {
+            return Err(Error::other(format!(
+                "{}: item and delimiter tags cannot appear in a data set \
+                 (PS3.5 §7.5); remove the orphan item before writing",
+                item.tag()
+            )));
+        }
+        let DicomItem::Sequence(seq) = item else {
+            return Ok(Measured {
+                vl: 0,
+                total: self.item_len(item, syntax, charset)?,
+                items: Vec::new(),
+            });
+        };
+        let mut items = Vec::with_capacity(seq.items().len());
+        for item_ds in seq.items() {
+            let elements = self.measure_dataset(item_ds, syntax, charset)?;
+            let payload: u64 = elements.iter().map(|element| element.total).sum();
+            u32_length(seq.tag(), payload)?;
+            items.push(MeasuredItem { payload, elements });
+        }
+        let defined = self.sequence_has_defined_length(seq, syntax);
+        let item_delimiter = if self.options.explicit_length_sequence_items {
+            0
+        } else {
+            8
+        };
+        let body: u64 = items
+            .iter()
+            .map(|measured| 8 + measured.payload + item_delimiter)
+            .sum();
+        if defined {
+            u32_length(seq.tag(), body)?;
+        }
+        Ok(Measured {
+            vl: body,
+            total: header_len(seq.tag(), Vr::Sq, body, syntax) + body + if defined { 0 } else { 8 },
+            items,
+        })
+    }
+
+    /// Whether `seq` is written with a defined length: an explicit-length
+    /// private SQ only exists in Explicit VR (fo-dicom rule, §8).
+    fn sequence_has_defined_length(&self, seq: &DicomSequence, syntax: &TransferSyntax) -> bool {
+        (self.options.explicit_length_sequences && !seq.tag().is_private())
+            || (seq.tag().is_private() && syntax.is_explicit_vr())
     }
 
     // -- write path ---------------------------------------------------------
@@ -152,39 +259,61 @@ impl DicomWriter {
         ds: &Dataset,
         syntax: &TransferSyntax,
         inherited: Option<&Charsets>,
+        measured: &[Measured],
         out: &mut ByteTargetWriter<W>,
         written: &mut u64,
     ) -> Result<(), Error> {
         let charset = Charsets::resolve(ds, inherited);
         let charset = charset.as_ref();
         let mut group: Option<u16> = None;
-        // PS3.5 §7.1: a tag may appear at most once. Distinct private creators
-        // make two Tags compare unequal, so the raw pair is checked explicitly.
-        let mut previous: Option<(u16, u16)> = None;
-        for item in ds.items() {
+        // Group lengths are summed from the same measurement (a group length
+        // covers its group's elements, excluding itself: PS3.5 §7.2), so keeping
+        // them does not re-measure the group.
+        let group_lengths: std::collections::HashMap<u16, u32> = if self.options.keep_group_lengths
+        {
+            let mut sums: std::collections::HashMap<u16, u64> = std::collections::HashMap::new();
+            for (item, measured) in ds.items().zip(measured) {
+                // A group whose only element is its group length still gets an
+                // entry (a length of zero), as the previous pass did.
+                let total = sums.entry(item.tag().group()).or_default();
+                if item.tag().element() != 0 {
+                    *total += measured.total;
+                }
+            }
+            let mut lengths = std::collections::HashMap::with_capacity(sums.len());
+            for (group, total) in sums {
+                let tag = Tag::new(group, 0x0000);
+                let len = u32::try_from(total).map_err(|_| length_overflow(&tag, total))?;
+                lengths.insert(group, len);
+            }
+            lengths
+        } else {
+            std::collections::HashMap::new()
+        };
+        for (item, measured) in ds.items().zip(measured) {
             let g = item.tag().group();
-            check_duplicate_tag(&mut previous, item.tag())?;
             let is_group_length = item.tag().element() == 0x0000;
             if group != Some(g) {
                 group = Some(g);
                 // recalculate only a length that is present: a group without
                 // (gggg,0000) gets none (L2, fo-dicom parity)
-                if self.options.keep_group_lengths && ds.item(&Tag::new(g, 0x0000)).is_some() {
-                    let len = self.group_length(ds, g, syntax, charset)?;
-                    // UL is binary: its bytes follow the target byte order
-                    let len_bytes = match syntax.endian() {
-                        Endian::Little => len.to_le_bytes(),
-                        Endian::Big => len.to_be_bytes(),
-                    };
-                    *written +=
-                        self.write_leaf(&Tag::new(g, 0x0000), Vr::Ul, &len_bytes, syntax, out)?;
+                if let Some(len) = group_lengths.get(&g).copied() {
+                    if ds.item(&Tag::new(g, 0x0000)).is_some() {
+                        // UL is binary: its bytes follow the target byte order
+                        let len_bytes = match syntax.endian() {
+                            Endian::Little => len.to_le_bytes(),
+                            Endian::Big => len.to_be_bytes(),
+                        };
+                        *written +=
+                            self.write_leaf(&Tag::new(g, 0x0000), Vr::Ul, &len_bytes, syntax, out)?;
+                    }
                 }
             }
             if is_group_length {
                 // removed unless recalculated above (PS3.5 §7.2)
                 continue;
             }
-            *written += self.write_item(item, syntax, charset, out)?;
+            *written += self.write_item(item, measured, syntax, charset, out)?;
         }
         Ok(())
     }
@@ -192,6 +321,7 @@ impl DicomWriter {
     fn write_item<W: Write>(
         &self,
         item: &DicomItem,
+        measured: &Measured,
         syntax: &TransferSyntax,
         charset: Option<&Charsets>,
         out: &mut ByteTargetWriter<W>,
@@ -210,7 +340,7 @@ impl DicomWriter {
                     },
                 }
             }
-            DicomItem::Sequence(seq) => self.write_sequence(seq, syntax, charset, out),
+            DicomItem::Sequence(seq) => self.write_sequence(seq, measured, syntax, charset, out),
             DicomItem::Fragments(f) => self.write_fragments(f, syntax, out),
         }
     }
@@ -218,6 +348,7 @@ impl DicomWriter {
     fn write_sequence<W: Write>(
         &self,
         seq: &DicomSequence,
+        measured: &Measured,
         syntax: &TransferSyntax,
         charset: Option<&Charsets>,
         out: &mut ByteTargetWriter<W>,
@@ -228,44 +359,28 @@ impl DicomWriter {
         // item); writing it with undefined length lets the reader's T4 private
         // probe recover the sequence. Only then is the body length needed
         // (review CORE-05).
-        let defined = (self.options.explicit_length_sequences && !seq.tag().is_private())
-            || (seq.tag().is_private() && syntax.is_explicit_vr());
-        let body = if defined {
-            Some(self.sequence_body_len(seq, syntax, charset)?)
-        } else {
-            None
-        };
+        let defined = self.sequence_has_defined_length(seq, syntax);
+        let body = defined.then_some(measured.vl);
         let mut written = self.write_header(seq.tag(), Vr::Sq, body, syntax, out)?;
-        for item_ds in seq.items() {
-            written += self.write_item_header(item_ds, syntax, charset, out)?;
+        let items_defined = self.options.explicit_length_sequence_items;
+        for (item_ds, measured) in seq.items().iter().zip(&measured.items) {
+            written += write_item_tag(out, measured.payload, items_defined)?;
+            let mut inner = 0u64;
+            self.write_dataset_into(
+                item_ds,
+                syntax,
+                charset,
+                &measured.elements,
+                out,
+                &mut inner,
+            )?;
+            written += inner;
+            if !items_defined {
+                written += write_delimiter(0xE00D, out)?;
+            }
         }
         if !defined {
             written += write_delimiter(0xE0DD, out)?;
-        }
-        Ok(written)
-    }
-
-    /// Writes one sequence item: header, content and (when undefined) the
-    /// item delimiter.
-    fn write_item_header<W: Write>(
-        &self,
-        item: &Dataset,
-        syntax: &TransferSyntax,
-        charset: Option<&Charsets>,
-        out: &mut ByteTargetWriter<W>,
-    ) -> Result<u64, Error> {
-        let defined = self.options.explicit_length_sequence_items;
-        let body = if defined {
-            self.dataset_len(item, syntax, charset)?
-        } else {
-            0
-        };
-        let mut written = write_item_tag(out, body, defined)?;
-        let mut inner = 0u64;
-        self.write_dataset_into(item, syntax, charset, out, &mut inner)?;
-        written += inner;
-        if !defined {
-            written += write_delimiter(0xE00D, out)?;
         }
         Ok(written)
     }
@@ -445,6 +560,15 @@ impl DicomWriter {
         syntax: &TransferSyntax,
         charset: Option<&Charsets>,
     ) -> Result<u64, Error> {
+        // Same rule as `write_item`: a length that cannot be written must not be
+        // measured either, or the caller fails at the wrong place.
+        if item.tag().group() == 0xFFFE {
+            return Err(Error::other(format!(
+                "{}: item and delimiter tags cannot appear in a data set \
+                 (PS3.5 §7.5); remove the orphan item before writing",
+                item.tag()
+            )));
+        }
         Ok(match item {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
@@ -638,7 +762,22 @@ fn encode_value<'a>(
                 c.strict_ascii,
             ))
         }
-        Some(_) => std::borrow::Cow::Borrowed(text.as_bytes()),
+        Some(_) => {
+            // PS3.5 §6.1.2.3: the (0008,0005) replacement repertoire applies only
+            // to SH, LO, ST, LT, PN, UC and UT. Every other string VR (AE, CS,
+            // DA, TM, DT, AS, DS, IS, UI, UR) stays in the Default Character
+            // Repertoire, so a declared character set does not license writing
+            // UTF-8 bytes into them.
+            if !e.vr().is_character_encoded() && !text.is_ascii() {
+                return Err(Error::other(format!(
+                    "{}: {:?} must use the Default Character Repertoire, \
+                     not the declared character set",
+                    e.tag(),
+                    e.vr()
+                )));
+            }
+            std::borrow::Cow::Borrowed(text.as_bytes())
+        }
         // No declared charset and no fallback encoding: the default
         // repertoire is ISO-IR 6, so raw UTF-8 would be decoded as
         // Latin-1 garbage. Refuse to write it (WR-03) instead of
@@ -858,6 +997,113 @@ mod tests {
         ))
         .unwrap();
         ds
+    }
+
+    #[test]
+    fn a_declared_charset_does_not_license_utf8_in_ae() {
+        // PS3.5 §6.1.2.3: the replacement repertoire applies only to
+        // SH/LO/ST/LT/PN/UC/UT. AE stays in the Default Character Repertoire
+        // (Table 6.2-1), so ISO_IR 192 must not admit UTF-8 bytes in an AE.
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO_IR 192");
+        ds.insert_str(Tag::RETRIEVE_AE_TITLE, Vr::Ae, "M\u{FC}ller");
+        let mut out = Vec::new();
+        let error = DicomWriter::default()
+            .write_dataset(&ds, &le(), &mut out)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Default Character Repertoire"),
+            "expected the AE repertoire error: {error}"
+        );
+    }
+
+    #[test]
+    fn defined_lengths_measure_each_value_once() {
+        // Three nested defined-length sequences: every enclosing body used to
+        // re-measure the innermost value (8 size() calls for one leaf). One
+        // measurement pass makes the depth irrelevant: the value is measured
+        // once and written once.
+        use crate::model::buffer::ByteBuffer;
+        use crate::model::element::DicomElement;
+        use crate::model::item::DicomItem;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static SIZES: AtomicUsize = AtomicUsize::new(0);
+
+        #[derive(Debug)]
+        struct CountingBuffer(Vec<u8>);
+        impl ByteBuffer for CountingBuffer {
+            fn size(&self) -> u64 {
+                SIZES.fetch_add(1, Ordering::SeqCst);
+                self.0.len() as u64
+            }
+            fn is_memory(&self) -> bool {
+                true
+            }
+            fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+                Ok(std::borrow::Cow::Borrowed(&self.0))
+            }
+            fn as_slice(&self) -> Option<&[u8]> {
+                Some(&self.0)
+            }
+        }
+
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::ROWS,
+            Vr::Us,
+            Arc::new(CountingBuffer(vec![0, 1])),
+        )));
+        for level in 0..3u16 {
+            let mut outer = Dataset::new();
+            outer
+                .insert_sequence(Tag::new(0x0008, 0x1115 + level))
+                .push(ds);
+            ds = outer;
+        }
+
+        SIZES.store(0, Ordering::SeqCst);
+        let options = WriteOptions {
+            explicit_length_sequences: true,
+            explicit_length_sequence_items: true,
+            ..WriteOptions::default()
+        };
+        let writer = DicomWriter::new(options);
+        let mut out = Vec::new();
+        writer.write_dataset(&ds, &le(), &mut out).unwrap();
+
+        let calls = SIZES.load(Ordering::SeqCst);
+        assert!(
+            calls <= 3,
+            "the leaf was measured {calls} times; one measurement plus the write is expected \
+             (it was 8 with three levels before the single-pass measure)"
+        );
+        // The measured tree and the standalone length API must agree.
+        assert_eq!(
+            out.len() as u64,
+            writer.dataset_length(&ds, &le()).unwrap(),
+            "written bytes differ from the measured length"
+        );
+    }
+
+    #[test]
+    fn a_data_set_level_item_tag_is_refused() {
+        // PS3.5 §7.5: the FFFE group only exists as the Value of an SQ and is
+        // encoded as Implicit VR; a data-set-level orphan (the reader's T5
+        // tolerance) has no legal encoding, so the writer must refuse instead of
+        // emitting an item tag followed by a VR (which every reader parses as a
+        // length, desynchronizing the stream).
+        let mut ds = Dataset::new();
+        ds.insert_sequence(Tag::ITEM).push(Dataset::new());
+        let mut out = Vec::new();
+        let error = DicomWriter::default()
+            .write_dataset(&ds, &le(), &mut out)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("FFFE"),
+            "the error should name the tag: {error}"
+        );
+        assert!(out.is_empty(), "a refused item must write nothing");
     }
 
     #[test]

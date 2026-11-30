@@ -471,6 +471,16 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             if content.contains('\\') || has_control(content, false) {
                 return Err(fail(vr, content, "backslash or control character"));
             }
+            // PS3.5 Table 6.2-1: AE is the Default Character Repertoire only -
+            // the replacement repertoire of (0008,0005) does not apply to AE and
+            // CS (§6.1.2.3), so UTF-8 bytes are never a legal AE value.
+            if !content.is_ascii() {
+                return Err(fail(
+                    vr,
+                    content,
+                    "non-ASCII (Default Character Repertoire only)",
+                ));
+            }
             Ok(())
         }
         Vr::As => {
@@ -568,10 +578,32 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
         // Unlimited Characters: free text, but no control characters
         Vr::Uc => validate_text_controls(vr, content),
         Vr::Ur => {
-            // a URI/URL: no control characters and no embedded whitespace
+            // PS3.5 Table 6.2-1: UR is the RFC 3986 subset of the Default
+            // Character Repertoire, "plus the space (20H) character permitted
+            // only as trailing padding"; characters outside that set must be
+            // percent-encoded by the caller, and the backslash is not a legal
+            // URI character (the table says so explicitly).
+            if !content.is_ascii() {
+                return Err(fail(
+                    vr,
+                    content,
+                    "non-ASCII URI (characters outside RFC 3986 must be percent-encoded)",
+                ));
+            }
+            if content.contains('\\') {
+                return Err(fail(vr, content, "URI contains a backslash"));
+            }
             validate_text_controls(vr, content)?;
-            if content.chars().any(char::is_whitespace) {
-                return Err(fail(vr, content, "URI contains whitespace"));
+            let body = content.trim_end_matches(' ');
+            // A trailing pad space is the only space a URI may carry; every
+            // other control character (ESC included, which the text VRs allow
+            // for ISO 2022) is outside the RFC 3986 subset.
+            if body.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(fail(
+                    vr,
+                    content,
+                    "URI contains embedded or leading whitespace",
+                ));
             }
             Ok(())
         }
@@ -728,6 +760,41 @@ mod tests {
 
     fn el(vr: Vr, text: &str) -> DicomElement {
         DicomElement::new_str(Tag::PATIENT_NAME, vr, text)
+    }
+
+    #[test]
+    fn ae_and_ur_follow_the_default_repertoire() {
+        // PS3.5 §6.1.2.3 Note: the (0008,0005) replacement repertoire does not
+        // apply to AE and CS, so AE can never carry UTF-8.
+        assert!(
+            validate_single(Vr::Ae, "M\u{FC}ller").is_err(),
+            "AE is ASCII-only"
+        );
+        assert!(validate_single(Vr::Ae, "CT_SCANNER").is_ok());
+
+        // Table 6.2-1: UR is the RFC 3986 subset of the Default Character
+        // Repertoire plus SPACE as trailing padding; the backslash is named as
+        // disallowed, and out-of-set characters must be percent-encoded.
+        assert!(
+            validate_single(Vr::Ur, "http://a/b\\c").is_err(),
+            "backslash"
+        );
+        assert!(
+            validate_single(Vr::Ur, "http://\u{4F8B}.jp/").is_err(),
+            "non-ASCII must be percent-encoded"
+        );
+        assert!(
+            validate_single(Vr::Ur, "http://a/b ").is_ok(),
+            "a trailing space is legal padding"
+        );
+        assert!(
+            validate_single(Vr::Ur, "http://a b").is_err(),
+            "embedded space"
+        );
+        assert!(
+            validate_single(Vr::Ur, "http://a/%E4%BE%8B").is_ok(),
+            "a percent-encoded path is legal"
+        );
     }
 
     #[test]

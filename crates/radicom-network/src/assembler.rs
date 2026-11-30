@@ -531,17 +531,24 @@ impl PdvAssembler {
     /// bounded by [`SpoolConfig::max_message_length`] rather than by the flat
     /// in-memory ceiling.
     fn push_spilled_pdv(&mut self, pdv: &Pdv) -> Result<Option<MessageUnit>> {
-        let config = self
-            .spool
-            .clone()
-            .ok_or_else(|| NetworkError::protocol("an armed stream requires a spool config"))?;
+        // A data set arrives as thousands of PDVs, so copy the two scalars
+        // instead of cloning the config (and its directory path) per PDV; the
+        // whole config is needed only to open the spill, once per data set.
+        let (memory_threshold, max_message_length) = match self.spool.as_ref() {
+            Some(config) => (config.memory_threshold, config.max_message_length),
+            None => {
+                return Err(NetworkError::protocol(
+                    "an armed stream requires a spool config",
+                ))
+            }
+        };
         let context_id = pdv.context_id;
         let key = (context_id, Stream::Data);
 
         if !self.spilling.contains_key(&context_id) {
             let buffered = self.buffers.get(&key).map_or(0, bytes::BytesMut::len);
             let total = buffered + pdv.data.len();
-            if total <= config.memory_threshold {
+            if total <= memory_threshold {
                 if self.aggregate_len().saturating_add(pdv.data.len()) > self.max_buffered_bytes {
                     self.drop_buffer(key);
                     self.armed.remove(&context_id);
@@ -564,7 +571,7 @@ impl PdvAssembler {
                     spool: None,
                 }));
             }
-            if total as u64 > config.max_message_length {
+            if total as u64 > max_message_length {
                 self.drop_buffer(key);
                 self.armed.remove(&context_id);
                 return Err(NetworkError::MessageTooLarge);
@@ -578,6 +585,10 @@ impl PdvAssembler {
                 return Err(NetworkError::MessageTooLarge);
             }
             let prefix = self.drop_buffer(key).unwrap_or_default();
+            let config = self
+                .spool
+                .clone()
+                .expect("checked at entry: an armed stream has a spool config");
             let writer = match self.open_spill(&config, &prefix) {
                 Ok(writer) => writer,
                 Err(error) => {
@@ -593,7 +604,7 @@ impl PdvAssembler {
             .spilling
             .get(&context_id)
             .map_or(0, SpillWriter::written);
-        if written + pdv.data.len() as u64 > config.max_message_length {
+        if written + pdv.data.len() as u64 > max_message_length {
             self.spilling.remove(&context_id);
             self.spilled = self.spilled.saturating_sub(written as usize);
             self.armed.remove(&context_id);

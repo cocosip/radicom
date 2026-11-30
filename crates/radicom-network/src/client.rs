@@ -316,6 +316,11 @@ impl DicomClient {
                 // a callback error is the caller's business error: the batch
                 // may continue on the same association
                 | NetworkError::Callback(_) => {}
+                // PS3.7 Table 9.3-4 / Annex C: a response without Status cannot
+                // be interpreted, but its command set (and any dataset it
+                // announced) was already parsed in full, so the PDU stream is in
+                // step. Only this request fails; the association stays usable.
+                NetworkError::MissingStatus { .. } => {}
                 // PS3.8 §9.3.8: an association-level protocol violation is ended
                 // with A-ABORT, so the peer learns the association is dead
                 // instead of waiting on a stream this side will not use again.
@@ -1574,6 +1579,87 @@ mod tests {
             let error = mixed_peer_error(mode).await;
             assert!(!matches!(error, NetworkError::RequestTimedOut { .. }));
         }
+    }
+
+    #[tokio::test]
+    async fn a_response_without_status_fails_only_its_request() {
+        // A10 (PS3.7 Table 9.3-4 / Annex C): a peer response that omits the
+        // mandatory Status fails that request. The command set was parsed in
+        // full and its (0000,0800) bit says no dataset follows, so the stream is
+        // in step and the association must stay usable: the next C-ECHO on the
+        // same association succeeds instead of seeing an A-ABORT.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = crate::test_wire::accept_association(&mut stream).await;
+
+            let Some(crate::pdu::Pdu::PData(first)) =
+                crate::transport::read_pdu(&mut stream).await.unwrap()
+            else {
+                panic!("expected the first request")
+            };
+            let request = crate::server::command_from_bytes(&first.pdvs[0].data).unwrap();
+            let mut response =
+                crate::dimse::Command::response(&request, crate::dimse::status::SUCCESS).unwrap();
+            response.status = None;
+            let reply = crate::pdu::Pdu::PData(crate::pdu::PData {
+                pdvs: vec![crate::pdu::Pdv {
+                    context_id: first.pdvs[0].context_id,
+                    is_command: true,
+                    is_last: true,
+                    data: bytes::Bytes::from(crate::test_wire::command_bytes(&response)),
+                }],
+            });
+            crate::transport::write_pdu(&mut stream, &reply)
+                .await
+                .unwrap();
+
+            let Some(crate::pdu::Pdu::PData(second)) =
+                crate::transport::read_pdu(&mut stream).await.unwrap()
+            else {
+                panic!("the association must survive a response without Status")
+            };
+            let request = crate::server::command_from_bytes(&second.pdvs[0].data).unwrap();
+            let response =
+                crate::dimse::Command::response(&request, crate::dimse::status::SUCCESS).unwrap();
+            let reply = crate::pdu::Pdu::PData(crate::pdu::PData {
+                pdvs: vec![crate::pdu::Pdv {
+                    context_id: second.pdvs[0].context_id,
+                    is_command: true,
+                    is_last: true,
+                    data: bytes::Bytes::from(crate::test_wire::command_bytes(&response)),
+                }],
+            });
+            crate::transport::write_pdu(&mut stream, &reply)
+                .await
+                .unwrap();
+
+            if let Ok(Some(crate::pdu::Pdu::ReleaseRq)) =
+                crate::transport::read_pdu(&mut stream).await
+            {
+                let _ = crate::transport::write_pdu(&mut stream, &crate::pdu::Pdu::ReleaseRp).await;
+            }
+        });
+
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        let error = client
+            .send_c_echo(sop_class::VERIFICATION)
+            .await
+            .expect_err("a response without Status is not a successful verification");
+        assert!(
+            matches!(error, NetworkError::MissingStatus { .. }),
+            "got {error:?}"
+        );
+        assert!(error.to_string().contains("Status"), "got {error}");
+        assert!(error.to_string().contains("C-ECHO"), "got {error}");
+        let again = client
+            .send_c_echo(sop_class::VERIFICATION)
+            .await
+            .expect("the association stays usable after a request-scoped fault");
+        assert_eq!(again.status, crate::dimse::status::SUCCESS);
+        client.release().await;
+        peer.await.unwrap();
     }
 
     #[tokio::test]

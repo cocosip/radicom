@@ -15,6 +15,52 @@ use crate::model::uid::Uid;
 use crate::model::vr::Vr;
 use crate::rules::match_rule::MatchRuleSet;
 
+/// A regular expression compiled on first use, so a rule applied to every file
+/// of a batch compiles its pattern once instead of once per dataset (B11/B12).
+#[cfg(feature = "regex-rules")]
+#[derive(Debug, Clone, Default)]
+pub struct RegexPattern {
+    pattern: String,
+    compiled: std::sync::OnceLock<Option<regex::Regex>>,
+}
+
+#[cfg(feature = "regex-rules")]
+impl RegexPattern {
+    /// Wraps a pattern; an invalid expression is reported as a non-match.
+    pub fn new(pattern: impl Into<String>) -> Self {
+        RegexPattern {
+            pattern: pattern.into(),
+            compiled: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The pattern text as supplied.
+    pub fn as_str(&self) -> &str {
+        &self.pattern
+    }
+
+    /// The compiled expression, or `None` when the pattern is invalid.
+    pub fn get(&self) -> Option<&regex::Regex> {
+        self.compiled
+            .get_or_init(|| regex::Regex::new(&self.pattern).ok())
+            .as_ref()
+    }
+}
+
+#[cfg(feature = "regex-rules")]
+impl From<String> for RegexPattern {
+    fn from(pattern: String) -> Self {
+        RegexPattern::new(pattern)
+    }
+}
+
+#[cfg(feature = "regex-rules")]
+impl From<&str> for RegexPattern {
+    fn from(pattern: &str) -> Self {
+        RegexPattern::new(pattern)
+    }
+}
+
 /// Which end(s) to trim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrimPosition {
@@ -36,7 +82,7 @@ pub enum TransformRule {
     CopyValue(Tag, Tag),
     /// Regex replace on `(tag)` (`regex-rules` feature).
     #[cfg(feature = "regex-rules")]
-    Regex(Tag, String, String),
+    Regex(Tag, RegexPattern, String),
     /// Prepend a string to `(tag)`.
     Prefix(Tag, String),
     /// Append a string to `(tag)`.
@@ -138,7 +184,7 @@ impl TransformRule {
             #[cfg(feature = "regex-rules")]
             TransformRule::Regex(tag, pattern, replacement) => {
                 if let Some(value) = dataset.try_get_str(tag) {
-                    if let Ok(re) = regex::Regex::new(pattern) {
+                    if let Some(re) = pattern.get() {
                         record(&mut modified, dataset, tag);
                         let replaced = re.replace_all(&value, replacement.as_str()).into_owned();
                         let vr = tag_vr_or(dataset, tag.clone());
@@ -308,9 +354,22 @@ fn record(modified: &mut Option<&mut Dataset>, dataset: &Dataset, tag: &Tag) {
     let Some(target) = modified.as_deref_mut() else {
         return;
     };
-    if let Some(item) = dataset.items().find(|i| i.tag() == tag).cloned() {
-        target.insert_or_update(item);
+    // `item` normalizes a dictionary-style private key to the stored block
+    // ((0029,0001:ACME) → (0029,1001:ACME)). Comparing raw keys never matched
+    // those, so the original private value was changed without being recorded.
+    let Some(item) = dataset.item(tag) else {
+        return;
+    };
+    let stored = item.tag().clone();
+    // PS3.5 §7.8.2: a private element is only meaningful together with its
+    // creator, so the recorded item carries the creator slot (gggg,00bb) too.
+    if stored.is_private() && stored.element() > 0x00FF && stored.private_creator().is_some() {
+        let slot = Tag::new(stored.group(), stored.element() >> 8);
+        if let Some(creator) = dataset.item(&slot) {
+            target.insert_or_update(creator.clone());
+        }
     }
+    target.insert_or_update(item.clone());
 }
 
 /// Pads `value` to `total_length` characters with `pad`.
@@ -467,6 +526,54 @@ mod tests {
 
     fn value(ds: &Dataset, group: u16, element: u16) -> Option<String> {
         ds.try_get_str(Tag::new(group, element))
+    }
+
+    #[test]
+    #[cfg(feature = "regex-rules")]
+    fn a_regex_pattern_compiles_once_and_an_invalid_one_never_matches() {
+        // B11: the table compiled the same expression once per dataset.
+        let pattern = RegexPattern::new("\\d+");
+        let first = pattern.get().expect("a valid pattern compiles") as *const regex::Regex;
+        let second = pattern.get().expect("the compiled pattern is cached") as *const regex::Regex;
+        assert_eq!(first, second, "the compiled expression is reused");
+
+        let invalid = RegexPattern::new("(");
+        assert!(
+            invalid.get().is_none(),
+            "an invalid pattern is a non-match, as fo-dicom treats it"
+        );
+    }
+
+    #[test]
+    fn a_private_rule_records_the_original_value() {
+        // PS3.3 C.12.1.1.2: the Modified Attributes Sequence carries the original
+        // values. The dictionary-style key only resolved for the write, never
+        // for the record, so the original private value went unrecorded.
+        let rule_tag = Tag::parse("(0029,0001:ACME)").unwrap();
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::new(0x0029, 0x0010), Vr::Lo, "ACME");
+        ds.insert_str(rule_tag.clone(), Vr::Lo, "original");
+
+        let rules = TransformRuleSet::new()
+            .with(TransformRule::SetValue(rule_tag.clone(), "changed".into()));
+        let mut modified = Dataset::new();
+        rules.apply_recording(&mut ds, &mut modified);
+
+        assert_eq!(
+            ds.try_get_str(&rule_tag).as_deref(),
+            Some("changed"),
+            "the private value is rewritten"
+        );
+        assert_eq!(
+            modified.try_get_str(&rule_tag).as_deref(),
+            Some("original"),
+            "the original value is recorded under its stored tag"
+        );
+        assert_eq!(
+            modified.try_get_str(Tag::new(0x0029, 0x0010)).as_deref(),
+            Some("ACME"),
+            "the recorded item carries the creator that gives it meaning (PS3.5 §7.8.2)"
+        );
     }
 
     #[test]

@@ -583,11 +583,14 @@ impl Command {
                 "response Message ID Being Responded To is missing",
             ));
         }
-        // PS3.7 Table E.1-1: every response carries (0000,0900) Status (Type 1).
-        if !field.is_request() {
-            ds.get::<u16>(tag::STATUS)
-                .map_err(|_| NetworkError::protocol("response Command Set has no Status"))?;
-        }
+        // PS3.7 Table 9.3-4 / Annex C: a response is interpreted only through
+        // Status (0000,0900), whose absence is enforced by each service's
+        // `from_command` (a request-only decode must not require it). Deliberately
+        // not rejected here: this decoder runs before an announced dataset has
+        // been consumed, so failing here would turn a request-scoped fault into
+        // an association-level one (and leave the dataset unread). (0000,0800)
+        // *is* required above: without it this side cannot know whether a dataset
+        // follows, which is a genuine PS3.8 protocol error.
 
         Ok(Command {
             field,
@@ -1420,7 +1423,18 @@ mod tests {
         assert!(Command::from_dataset(&response).is_err());
 
         response.insert_value(tag::MESSAGE_ID_BEING_RESPONDED_TO, 0u16);
-        assert!(Command::from_dataset(&response).is_err());
+        // A10, an intentional behaviour change: a response without Status is no
+        // longer rejected here. This decoder runs before an announced dataset has
+        // been consumed, so failing here would turn a request-scoped fault into an
+        // association-level abort and leave a dataset unread. It parses the
+        // command set (status: None) and the service parser — which runs once the
+        // message is complete — rejects it with a request-scoped error.
+        let decoded = Command::from_dataset(&response).expect("the command set still parses");
+        assert_eq!(decoded.status, None);
+        assert!(matches!(
+            crate::cfind::CFindResponse::from_command(&decoded, None),
+            Err(NetworkError::MissingStatus { .. })
+        ));
     }
 
     #[test]

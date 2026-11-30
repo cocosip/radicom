@@ -93,9 +93,16 @@ impl CEchoResponse {
         if command.field != CommandField::CEchoRsp {
             return Err(NetworkError::protocol("not a C-ECHO response"));
         }
+        // PS3.7 Table 9.3-4 / Annex C: Status is the only carrier of the
+        // verification outcome, so its absence is a request-scoped protocol
+        // fault, not a failed verification (the command set is fully parsed).
+        let message_id_being_responded_to = command.message_id_being_responded_to.unwrap_or(0);
+        let status = command
+            .status
+            .ok_or_else(|| NetworkError::missing_status("C-ECHO", message_id_being_responded_to))?;
         Ok(CEchoResponse {
-            message_id_being_responded_to: command.message_id_being_responded_to.unwrap_or(0),
-            status: command.status.unwrap_or(status::PROCESSING_FAILURE),
+            message_id_being_responded_to,
+            status,
             affected_sop_class_uid: command.affected_sop_class_uid.clone().unwrap_or_default(),
         })
     }
@@ -204,9 +211,10 @@ impl CStoreResponse {
                 .ok_or(NetworkError::protocol(
                     "C-STORE response has no valid Message ID Being Responded To",
                 ))?;
-        let status = command
-            .status
-            .ok_or(NetworkError::protocol("C-STORE response has no Status"))?;
+        // PS3.7 Table 9.3-4 / Annex C: Status alone carries the storage outcome.
+        let status = command.status.ok_or_else(|| {
+            NetworkError::missing_status("C-STORE", message_id_being_responded_to)
+        })?;
         let affected_sop_class_uid = command.affected_sop_class_uid.clone().unwrap_or_default();
         let affected_sop_instance_uid = command
             .affected_sop_instance_uid
@@ -750,6 +758,26 @@ mod tests {
     }
 
     #[test]
+    fn echo_response_without_a_status_is_a_typed_protocol_fault() {
+        // A10 (PS3.7 Table 9.3-4 / Annex C): the verification result travels in
+        // Status only, so a response without it must not be read as a failed
+        // verification. The error names the response and its message id.
+        let request = CEchoRequest {
+            message_id: 3,
+            affected_sop_class_uid: sop_class::VERIFICATION.to_string(),
+        };
+        let mut command = CEchoResponse::success(&request).to_command();
+        command.status = None;
+        let error = CEchoResponse::from_command(&command).unwrap_err();
+        assert!(
+            matches!(error, NetworkError::MissingStatus { message_id: 3, .. }),
+            "got {error:?}"
+        );
+        assert!(error.to_string().contains("C-ECHO"), "got {error}");
+        assert!(error.to_string().contains("Status"), "got {error}");
+    }
+
+    #[test]
     fn wrong_command_fields_are_rejected() {
         let command = Command::request(CommandField::CFindRq, 1);
         assert!(CEchoRequest::from_command(&command).is_err());
@@ -851,7 +879,18 @@ mod tests {
         assert!(CStoreResponse::from_command(&command).is_err());
         command.message_id_being_responded_to = Some(1);
         command.status = None;
-        assert!(CStoreResponse::from_command(&command).is_err());
+        // A10: a missing Status is a typed, request-scoped fault naming the
+        // response — not a stored instance that failed.
+        let error = CStoreResponse::from_command(&command).unwrap_err();
+        assert!(
+            matches!(error, NetworkError::MissingStatus { message_id: 1, .. }),
+            "got {error:?}"
+        );
+        assert!(
+            error.to_string().contains("C-STORE response"),
+            "got {error}"
+        );
+        assert!(error.to_string().contains("Status"), "got {error}");
         command.status = Some(status::SUCCESS);
         command.affected_sop_class_uid = None;
         assert!(CStoreResponse::from_command(&command)

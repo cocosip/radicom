@@ -1360,23 +1360,36 @@ struct Crc32 {
     value: u32,
 }
 
+/// The byte-at-a-time CRC-32 table, built once: eight shift/xor rounds per
+/// byte became one table load (PNG checksums cover whole chunks).
+static CRC_TABLE: std::sync::LazyLock<[u32; 256]> = std::sync::LazyLock::new(|| {
+    let mut table = [0u32; 256];
+    for (index, slot) in table.iter_mut().enumerate() {
+        let mut value = index as u32;
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                0xEDB8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
+        }
+        *slot = value;
+    }
+    table
+});
+
 impl Crc32 {
     fn new() -> Self {
         Crc32 { value: 0xFFFF_FFFF }
     }
 
     fn update(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            let mut c = (self.value ^ b as u32) & 0xFF;
-            for _ in 0..8 {
-                c = if c & 1 != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-            }
-            self.value = (self.value >> 8) ^ c;
+        let table = &*CRC_TABLE;
+        let mut value = self.value;
+        for &byte in bytes {
+            value = table[((value ^ u32::from(byte)) & 0xFF) as usize] ^ (value >> 8);
         }
+        self.value = value;
     }
 
     fn finish(self) -> u32 {
@@ -1721,10 +1734,6 @@ fn ycbcr_to_rgb(y: f64, cb: f64, cr: f64) -> (u8, u8, u8) {
     )
 }
 
-fn decode_for_render(dataset: &Dataset) -> Result<Dataset, Error> {
-    render_transcoder(dataset).transcode_dataset(dataset)
-}
-
 fn decode_render_frame(dataset: &Dataset, frame: u32) -> Result<(Dataset, bool), Error> {
     let transcoder = render_transcoder(dataset);
     match transcoder.decode_frame_dataset(dataset, frame)? {
@@ -1878,6 +1887,21 @@ pub struct DicomImage {
     /// Overlay planes resolved at construction, so a render does not re-probe
     /// the 128 overlay groups every frame (§10).
     overlays: Vec<OverlayData>,
+    /// Encapsulated pixel data decoded on first use and kept for the frame it
+    /// belongs to. Pure cache: the decoded dataset is a function of the frame,
+    /// so clones share it. An image that is only inspected (geometry, LUTs,
+    /// metadata) never pays for a decode.
+    decoded: Arc<std::sync::Mutex<FrameCache>>,
+}
+
+#[derive(Debug, Default)]
+struct FrameCache {
+    /// The frame `dataset` was decoded for.
+    frame: u32,
+    /// The codec could not isolate one frame, so `dataset` holds the whole
+    /// series and answers any index.
+    whole: bool,
+    dataset: Option<Arc<Dataset>>,
 }
 
 impl DicomImage {
@@ -1886,15 +1910,22 @@ impl DicomImage {
         Self::from_dataset_frame(dataset, 0)
     }
 
-    /// Wraps a dataset at a specific frame, verifying pixel data is readable.
+    /// Wraps a dataset at a specific frame.
+    ///
+    /// Geometry, LUTs and overlays are resolved here. Encapsulated pixel data
+    /// is decoded on the first render of a frame and cached, so construction
+    /// reports the structural problems (geometry, a transfer syntax without a
+    /// registered codec) while a decode error surfaces from `render_frame`
+    /// (§10).
     pub fn from_dataset_frame(dataset: &Dataset, frame: u32) -> Result<Self, Error> {
         // One clone: validate and read the geometry from it, then keep it as the
         // owned dataset (the previous code cloned twice, §10).
-        let owned = if dataset.transfer_syntax().is_encapsulated() {
-            decode_for_render(dataset)?
-        } else {
-            dataset.clone()
-        };
+        let owned = dataset.clone();
+        if owned.transfer_syntax().is_encapsulated() {
+            // Fail early on the structural problem only: the pixel decode is
+            // what must not happen at construction (§B1).
+            crate::pixel::codec::codec_registry().get_codec(&owned.transfer_syntax())?;
+        }
         let (width, height, number_of_frames, samples_per_pixel) = {
             let pixel = PixelDataRef::from_dataset(&owned)?;
             (
@@ -1917,6 +1948,7 @@ impl DicomImage {
             modality_lut: parse_modality_lut(&owned),
             palette_lut,
             overlays,
+            decoded: Arc::new(std::sync::Mutex::new(FrameCache::default())),
             dataset: owned,
             frame,
             window_override: None,
@@ -2035,14 +2067,57 @@ impl DicomImage {
 
     /// Renders `frame` applying the window override, overlays, transform and
     /// scale in order.
+    ///
+    /// An encapsulated image is decoded here, per frame, and the most recent
+    /// decode is cached; a codec without frame isolation decodes the whole
+    /// series once and serves every frame from it.
     pub fn render_frame(&self, frame: u32) -> Result<RawImage, Error> {
+        if !self.dataset.transfer_syntax().is_encapsulated() {
+            return self.render_decoded(&self.dataset, frame, frame);
+        }
+        // The cache lock covers the decode only: the render itself must not hold
+        // it, or two threads rendering two frames of one image would serialize
+        // on an operation that used to be lock-free.
+        let (dataset, decoded_frame) = {
+            let mut cache = self
+                .decoded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let reusable = match cache.dataset.as_ref() {
+                Some(_) => cache.whole || cache.frame == frame,
+                None => false,
+            };
+            if !reusable {
+                let (decoded, isolated) = decode_render_frame(&self.dataset, frame)?;
+                cache.dataset = Some(Arc::new(decoded));
+                cache.frame = frame;
+                cache.whole = !isolated;
+            }
+            let decoded_frame = if cache.whole { frame } else { 0 };
+            (
+                Arc::clone(cache.dataset.as_ref().expect("decoded above")),
+                decoded_frame,
+            )
+        };
+        // Overlays live on the source data set and are selected by the requested
+        // frame: an isolated decoded frame carries none, and its index is 0.
+        self.render_decoded(&dataset, decoded_frame, frame)
+    }
+
+    /// Renders one frame of an already decoded dataset.
+    ///
+    /// `overlay_frame` is the index in the source data set, which is what an
+    /// overlay group's `ImageFrameOrigin` refers to.
+    fn render_decoded(
+        &self,
+        dataset: &Dataset,
+        frame: u32,
+        overlay_frame: u32,
+    ) -> Result<RawImage, Error> {
         use crate::pixel::photometric::PhotometricInterpretation as Pi;
-        let pi = match self
-            .dataset
-            .try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION)
-        {
+        let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
             Some(s) => Pi::parse(s),
-            None => Pi::infer_from_dataset(&self.dataset),
+            None => Pi::infer_from_dataset(dataset),
         };
         // Only true monochrome goes through the window pipeline; palettes are
         // single-sample but must use the palette path (not grayscale windowing).
@@ -2052,13 +2127,13 @@ impl DicomImage {
             // Reuse the LUT tables parsed once at construction (§10); only the
             // window is resolved per frame.
             let (options, automatic_window) = GrayscaleRenderOptions::from_dataset_frame_parts(
-                &self.dataset,
+                dataset,
                 frame,
                 self.voi_lut.clone(),
                 self.modality_lut.clone(),
             );
             render_grayscale_with_threshold(
-                &self.dataset,
+                dataset,
                 frame,
                 options,
                 automatic_window,
@@ -2081,9 +2156,9 @@ impl DicomImage {
             // A cached palette LUT is threaded in; the free entry point still
             // resolves its own for one-off renders.
             if matches!(pi, Pi::PaletteColor) {
-                render_palette_frame(&self.dataset, frame, self.palette_lut.as_deref())?
+                render_palette_frame(dataset, frame, self.palette_lut.as_deref())?
             } else {
-                render_frame(&self.dataset, frame)?
+                render_frame(dataset, frame)?
             }
         };
 
@@ -2099,7 +2174,7 @@ impl DicomImage {
                 &mut image,
                 &self.dataset,
                 &self.overlays,
-                frame,
+                overlay_frame,
                 self.overlay_color,
             );
         }
@@ -2354,39 +2429,65 @@ enum YbrSampling {
 /// away from zero), and no fixed-point coefficient can place both signs of that
 /// tie on the same side (see the exhaustive
 /// `ybr_full_offset_tables_match_the_float_formula_for_every_sample` test).
-struct YbrFullOffsets {
+struct YbrOffsets {
+    /// The Y term, already expanded to full scale for the studio-range form.
+    luma: [f64; 256],
     r: [f64; 256],
     g_cb: [f64; 256],
     g_cr: [f64; 256],
     b: [f64; 256],
 }
 
-impl YbrFullOffsets {
-    fn new() -> YbrFullOffsets {
-        let mut offsets = YbrFullOffsets {
+impl YbrOffsets {
+    /// Full-range tables (Cb/Cr centred on 128), mirroring [`ybr_full_to_rgb`].
+    fn full() -> YbrOffsets {
+        Self::new(false)
+    }
+
+    /// Studio-range tables, mirroring [`ybr_partial_to_rgb`]: Y is expanded from
+    /// 16-235 and the chroma from 16-240 to the full range first. The expansion
+    /// is per sample value, so it folds into the same tables as the full-range
+    /// form; both then run one integer-add kernel.
+    fn partial() -> YbrOffsets {
+        Self::new(true)
+    }
+
+    fn new(partial: bool) -> YbrOffsets {
+        let mut offsets = YbrOffsets {
+            luma: [0.0; 256],
             r: [0.0; 256],
             g_cb: [0.0; 256],
             g_cr: [0.0; 256],
             b: [0.0; 256],
         };
         for value in 0..256 {
-            let centred = value as f64 - 128.0;
-            offsets.r[value] = 1.402 * centred;
-            offsets.g_cb[value] = 0.344_136 * centred;
-            offsets.g_cr[value] = 0.714_136 * centred;
-            offsets.b[value] = 1.772 * centred;
+            let value = value as f64;
+            let (luma, chroma) = if partial {
+                (
+                    ((value - 16.0) * (255.0 / 219.0)).clamp(0.0, 255.0),
+                    ((value - 128.0) * (255.0 / 224.0)).clamp(-128.0, 127.0),
+                )
+            } else {
+                (value, value - 128.0)
+            };
+            offsets.luma[value as usize] = luma;
+            offsets.r[value as usize] = 1.402 * chroma;
+            offsets.g_cb[value as usize] = 0.344_136 * chroma;
+            offsets.g_cr[value as usize] = 0.714_136 * chroma;
+            offsets.b[value as usize] = 1.772 * chroma;
         }
         offsets
     }
 
-    /// One clamped BGRA pixel; the same operations [`ybr_full_to_rgb`] performs.
+    /// One clamped BGRA pixel; the same operations [`ybr_full_to_rgb`] /
+    /// [`ybr_partial_to_rgb`] perform, in the same association order.
     #[inline(always)]
     fn pixel(&self, y: u8, cb: u8, cr: u8) -> [u8; 4] {
         #[inline(always)]
         fn clamp(value: f64) -> u8 {
             value.round().clamp(0.0, 255.0) as u8
         }
-        let y = f64::from(y);
+        let y = self.luma[y as usize];
         let r = clamp(y + self.r[cr as usize]);
         let g = clamp((y - self.g_cb[cb as usize]) - self.g_cr[cr as usize]);
         let b = clamp(y + self.b[cb as usize]);
@@ -2406,21 +2507,27 @@ fn ybr_sample<const SIXTEEN: bool, F: Fn(u16) -> u8>(raw: &[u8], map: &F, index:
     }
 }
 
-/// Full-range YCbCr → RGB for `YBR_FULL` / `YBR_FULL_422` layouts (interleaved
-/// or planar 4:4:4, and interleaved 4:2:2). `sample_map` turns one raw stored
-/// sample into its 8-bit-range value, so the per-pixel work is clamped adds.
-fn render_ybr_full_bytes<F: Fn(u16) -> u8>(
+/// YCbCr → RGB for the full-range and studio-range layouts (interleaved or
+/// planar 4:4:4, interleaved 4:2:2, planar 4:2:0). `sample_map` turns one raw
+/// stored sample into its 8-bit-range value, so the per-pixel work is clamped
+/// adds, and `partial` selects the range-expanding tables.
+fn render_ybr_bytes<F: Fn(u16) -> u8>(
     raw: &[u8],
-    width: usize,
-    height: usize,
+    dims: (usize, usize),
     bits: u16,
     sampling: YbrSampling,
     planar: bool,
+    partial: bool,
     sample_map: &F,
 ) -> Result<Vec<u8>, Error> {
+    let (width, height) = dims;
     let count = width * height;
     let unit = if bits == 8 { 1 } else { 2 };
-    let offsets = YbrFullOffsets::new();
+    let offsets = if partial {
+        YbrOffsets::partial()
+    } else {
+        YbrOffsets::full()
+    };
     let mut bytes = vec![0xFFu8; count * 4];
     match sampling {
         YbrSampling::Full if planar => {
@@ -2465,8 +2572,29 @@ fn render_ybr_full_bytes<F: Fn(u16) -> u8>(
             }
         }
         YbrSampling::H2V2 => {
-            // 4:2:0 is studio-range only; the float path below owns it.
-            return Err(unsupported("4:2:0 is not a full-range YBR layout"));
+            // 4:2:0 is studio-range only (PS3.3 C.7.6.3.1.2 lists it as
+            // YBR_PARTIAL_420). The Y plane is stored with rows padded to an even
+            // width, followed by the Cb and Cr planes.
+            if !partial {
+                return Err(unsupported("4:2:0 is not a full-range YBR layout"));
+            }
+            let cols = width.div_ceil(2) * 2;
+            let chroma_cols = cols / 2;
+            let chroma_rows = height.div_ceil(2);
+            let luma_samples = cols * height;
+            let chroma_samples = chroma_cols * chroma_rows;
+            if raw.len() < (luma_samples + 2 * chroma_samples) * unit {
+                return Err(unsupported(
+                    "4:2:0 frame is shorter than its subsampled layout",
+                ));
+            }
+            if bits == 8 {
+                emit_ybr_420::<false, F>(
+                    raw, width, height, cols, sample_map, &offsets, &mut bytes,
+                );
+            } else {
+                emit_ybr_420::<true, F>(raw, width, height, cols, sample_map, &offsets, &mut bytes);
+            }
         }
     }
     Ok(bytes)
@@ -2475,7 +2603,7 @@ fn render_ybr_full_bytes<F: Fn(u16) -> u8>(
 fn emit_ybr_444_interleaved<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     raw: &[u8],
     map: &F,
-    offsets: &YbrFullOffsets,
+    offsets: &YbrOffsets,
     bytes: &mut [u8],
 ) {
     let (chunks, _) = bytes.as_chunks_mut::<4>();
@@ -2493,7 +2621,7 @@ fn emit_ybr_444_planar<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     raw: &[u8],
     count: usize,
     map: &F,
-    offsets: &YbrFullOffsets,
+    offsets: &YbrOffsets,
     bytes: &mut [u8],
 ) {
     let (chunks, _) = bytes.as_chunks_mut::<4>();
@@ -2511,7 +2639,7 @@ fn emit_ybr_422<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     width: usize,
     height: usize,
     map: &F,
-    offsets: &YbrFullOffsets,
+    offsets: &YbrOffsets,
     bytes: &mut [u8],
 ) {
     // 4 samples (Y1, Y2, Cb, Cr) per pixel pair, `width / 2` pairs per row.
@@ -2533,6 +2661,34 @@ fn emit_ybr_422<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     }
 }
 
+/// 4:2:0 (PS3.3 C.7.6.3.1.3): the luma plane with rows padded to an even width,
+/// then the Cb and Cr planes, each one sample per 2×2 luma group.
+fn emit_ybr_420<const SIXTEEN: bool, F: Fn(u16) -> u8>(
+    raw: &[u8],
+    width: usize,
+    height: usize,
+    cols: usize,
+    map: &F,
+    offsets: &YbrOffsets,
+    bytes: &mut [u8],
+) {
+    let chroma_cols = cols / 2;
+    let luma_samples = cols * height;
+    let chroma_samples = chroma_cols * height.div_ceil(2);
+    for row in 0..height {
+        let out_row = &mut bytes[row * width * 4..(row + 1) * width * 4];
+        for col in 0..width {
+            let y = ybr_sample::<SIXTEEN, F>(raw, map, row * cols + col);
+            let chroma = (row / 2) * chroma_cols + col / 2;
+            let cb = ybr_sample::<SIXTEEN, F>(raw, map, luma_samples + chroma);
+            let cr = ybr_sample::<SIXTEEN, F>(raw, map, luma_samples + chroma_samples + chroma);
+            let [b, g, r, _] = offsets.pixel(y, cb, cr);
+            let pixel = col * 4;
+            out_row[pixel..pixel + 3].copy_from_slice(&[b, g, r]);
+        }
+    }
+}
+
 /// YCbCr → RGB pipelines (docs §2, PS3.3 C.7.6.3.1.2): YBR_FULL (4:4:4 full
 /// range), YBR_FULL_422 (4:2:2, full range), YBR_PARTIAL_422 (4:2:2,
 /// studio/limited range) and YBR_PARTIAL_420 (4:2:0, studio range). Compressed
@@ -2545,6 +2701,17 @@ fn render_ybr_frame(
     sampling: YbrSampling,
 ) -> Result<RawImage, Error> {
     let pixel = PixelDataRef::from_dataset(dataset)?;
+    // PS3.3 C.7.6.3.1.2/3: every YBR interpretation is three-sample. A dataset
+    // claiming otherwise is inconsistent, and reading it as YCbCr would
+    // reinterpret an alpha sample or padding as chroma and return a plausible
+    // but wrong image instead of failing (docs §10).
+    if pixel.samples_per_pixel() != 3 {
+        return Err(unsupported(&format!(
+            "{:?} requires samples per pixel 3, got {}",
+            pixel.photometric_interpretation(),
+            pixel.samples_per_pixel()
+        )));
+    }
     // PS3.3 C.7.6.3.1.3: YBR_FULL may be planar (configuration 1); 4:2:2 is
     // defined only interleaved. 4:2:0 is always stored as Y/Cb/Cr planes (the
     // frame-size rule in `pixel::uncompressed_frame_size`), so Planar
@@ -2598,47 +2765,46 @@ fn render_ybr_frame(
     let unit = if bits == 8 { 1usize } else { 2usize };
     let count = (width as usize) * (height as usize);
 
-    // Full-range fast path: hoist the BT.601 chroma products and the raw-sample
-    // normalization out of the pixel loop. It is only taken when every converted
-    // sample fits `u8` — 8-bit frames, and 16-bit frames whose depth metadata
-    // keeps the shifted sample in 0..=255. Partial-range YCbCr keeps the exact
-    // float loop below.
-    if !partial && (depth.stored == bits || depth.high_bit < bits) {
+    // Table fast path: hoist the BT.601 chroma products, the studio-range
+    // expansion and the raw-sample normalization out of the pixel loop. It is
+    // only taken when every converted sample fits `u8` — 8-bit frames, and
+    // 16-bit frames whose depth metadata keeps the shifted sample in 0..=255.
+    if depth.stored == bits || depth.high_bit < bits {
         let pixels = if bits == 8 {
             let lut: Vec<u8> = (0..=u8::MAX)
                 .map(|value| to8(u16::from(value)) as u8)
                 .collect();
-            render_ybr_full_bytes(
+            render_ybr_bytes(
                 raw,
-                width as usize,
-                height as usize,
+                (width as usize, height as usize),
                 bits,
                 sampling,
                 planar,
+                partial,
                 &|value: u16| lut[value as usize],
             )?
         } else if count * 3 >= (1 << 16) {
             // a 16-bit frame large enough to amortize the 64 KiB table
             let lut: Vec<u8> = (0..=u16::MAX).map(|value| to8(value) as u8).collect();
-            render_ybr_full_bytes(
+            render_ybr_bytes(
                 raw,
-                width as usize,
-                height as usize,
+                (width as usize, height as usize),
                 bits,
                 sampling,
                 planar,
+                partial,
                 &|value: u16| lut[value as usize],
             )?
         } else {
             // a small 16-bit frame: computing the shift per sample beats
             // building a 64 KiB table for a handful of pixels
-            render_ybr_full_bytes(
+            render_ybr_bytes(
                 raw,
-                width as usize,
-                height as usize,
+                (width as usize, height as usize),
                 bits,
                 sampling,
                 planar,
+                partial,
                 &|value: u16| to8(value) as u8,
             )?
         };
@@ -4193,6 +4359,173 @@ mod tests {
     }
 
     #[test]
+    fn an_encapsulated_image_decodes_lazily_and_caches_the_frame() {
+        // §B1: construction resolves structure only; the pixel decode happens on
+        // the first render and the frame is then cached.
+        use crate::model::transfer_syntax::syntaxes;
+        use crate::pixel::codec::{Codec, CodecRegistry};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DECODES: AtomicUsize = AtomicUsize::new(0);
+
+        struct CountingCodec;
+        impl Codec for CountingCodec {
+            fn name(&self) -> &str {
+                "counting"
+            }
+            fn transfer_syntax(&self) -> &'static crate::model::transfer_syntax::TransferSyntax {
+                &syntaxes::RLE_LOSSLESS
+            }
+            fn encode(
+                &self,
+                _src: &crate::pixel::PixelDataRef<'_>,
+                _dst: &mut crate::pixel::PixelData<'_>,
+                _params: &crate::pixel::codec::CodecParams,
+            ) -> Result<(), Error> {
+                Err(Error::other("the counting codec only decodes"))
+            }
+            fn decode(
+                &self,
+                src: &crate::pixel::PixelDataRef<'_>,
+                dst: &mut crate::pixel::PixelData<'_>,
+                _params: &crate::pixel::codec::CodecParams,
+            ) -> Result<(), Error> {
+                DECODES.fetch_add(1, Ordering::SeqCst);
+                let ds = dst.dataset_mut();
+                ds.insert_value(Tag::ROWS, src.height());
+                ds.insert_value(Tag::COLUMNS, src.width());
+                ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+                ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
+                ds.insert_value(Tag::BITS_STORED, 8u16);
+                ds.insert_value(Tag::HIGH_BIT, 7u16);
+                ds.insert_value(Tag::PLANAR_CONFIGURATION, 0u16);
+                ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+                ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+                for _ in 0..src.number_of_frames() {
+                    dst.add_frame([10, 20, 30, 40])?;
+                }
+                Ok(())
+            }
+        }
+
+        struct CountingRegistry;
+        impl CodecRegistry for CountingRegistry {
+            fn has_codec(&self, syntax: &crate::model::transfer_syntax::TransferSyntax) -> bool {
+                syntax.uid() == syntaxes::RLE_LOSSLESS.uid()
+            }
+            fn can_transcode(
+                &self,
+                from: &crate::model::transfer_syntax::TransferSyntax,
+                to: &crate::model::transfer_syntax::TransferSyntax,
+            ) -> bool {
+                (!from.is_encapsulated() || self.has_codec(from)) && !to.is_encapsulated()
+            }
+            fn get_codec(
+                &self,
+                syntax: &crate::model::transfer_syntax::TransferSyntax,
+            ) -> Result<Arc<dyn Codec>, Error> {
+                if !self.has_codec(syntax) {
+                    return Err(Error::Codec(crate::error::CodecError::NotRegistered(
+                        syntax.uid().to_string(),
+                    )));
+                }
+                Ok(Arc::new(CountingCodec))
+            }
+        }
+
+        let _guard = crate::pixel::codec::lock_registry();
+        crate::pixel::codec::set_codec_registry(Arc::new(CountingRegistry));
+
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        ds.insert_value(Tag::ROWS, 2u16);
+        ds.insert_value(Tag::COLUMNS, 2u16);
+        ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
+        ds.insert_value(Tag::BITS_STORED, 8u16);
+        ds.insert_value(Tag::HIGH_BIT, 7u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        // A Graphics overlay covering the second frame only (ImageFrameOrigin
+        // is 1-based), so the frame the overlay is drawn on is observable.
+        ds.insert_value(Tag::new(0x6000, 0x0010), 1u16);
+        ds.insert_value(Tag::new(0x6000, 0x0011), 1u16);
+        ds.insert_str(Tag::new(0x6000, 0x0040), Vr::Cs, "G");
+        ds.insert_value(Tag::new(0x6000, 0x0051), 2u16);
+        ds.insert_value_with_vr(Tag::new(0x6000, 0x3000), Vr::Ob, vec![1u8]);
+        ds.set_transfer_syntax(syntaxes::RLE_LOSSLESS.clone());
+        let mut pixel = crate::pixel::PixelData::create_new(&mut ds).unwrap();
+        pixel.add_frame([1, 2, 3, 4]).unwrap();
+        pixel.add_frame([5, 6, 7, 8]).unwrap();
+
+        let image = DicomImage::from_dataset(&ds).expect("structure is valid");
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            0,
+            "construction must not decode pixel data"
+        );
+        assert_eq!(image.width(), 2, "geometry is resolved at construction");
+
+        let rendered = image.render_frame(0).unwrap();
+        assert_eq!(rendered.width(), 2);
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            1,
+            "the first render decodes"
+        );
+
+        image.render_frame(0).unwrap();
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            1,
+            "a second render of the same frame reuses the cache"
+        );
+
+        // Overlays are selected by the requested frame, not by the isolated
+        // decoded frame's index (which is always 0): the overlay covers frame 1
+        // only, so frame 0 must stay clean and frame 1 must match the free
+        // entry point that decodes and composites the same way.
+        let first = image.render_frame(0).unwrap();
+        let second = image.render_frame(1).unwrap();
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            2,
+            "each distinct frame is decoded once"
+        );
+        assert_ne!(
+            &first.as_bytes()[0..4],
+            &second.as_bytes()[0..4],
+            "the frame-1 overlay must not be drawn on frame 0"
+        );
+        // The free entry point decodes (and composites) the same way, so it is
+        // the reference for the requested-frame mapping.
+        let reference =
+            crate::render::render_frame_with_overlays(&ds, 1, crate::render::DEFAULT_OVERLAY_COLOR)
+                .unwrap();
+        assert_eq!(
+            second.as_bytes(),
+            reference.as_bytes(),
+            "the overlay must be composited for the requested frame"
+        );
+
+        crate::pixel::codec::reset_codec_registry();
+    }
+
+    #[test]
+    fn ybr_with_four_samples_is_rejected() {
+        // PS3.3 C.7.6.3.1.2: YBR is three-sample. With four samples the frame
+        // length check still passes and the chroma reads reinterpret the extra
+        // sample, returning a plausible but wrong image (docs §10).
+        let samples = vec![128u8; 4 * 4 * 4];
+        let mut ds = ybr_full_image(4, 4, 0, &samples);
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 4u16);
+        let error = render_frame(&ds, 0).unwrap_err();
+        assert!(
+            error.to_string().contains("samples per pixel"),
+            "expected a samples-per-pixel error: {error}"
+        );
+    }
+
+    #[test]
     fn a_planar_ybr_full_frame_renders_like_the_interleaved_one() {
         // 2x2 pixels p0..p3 = (Y,Cb,Cr): (128,128,128), (100,150,200),
         // (200,100,50), (50,128,128). Planar = the three channel planes.
@@ -4214,7 +4547,7 @@ mod tests {
 
     #[test]
     fn ybr_full_offset_tables_match_the_float_formula() {
-        let offsets = YbrFullOffsets::new();
+        let offsets = YbrOffsets::full();
         let check = |y: u8, cb: u8, cr: u8| {
             let (r, g, b) = ybr_full_to_rgb(f64::from(y), f64::from(cb), f64::from(cr));
             let pixel = offsets.pixel(y, cb, cr);
@@ -4246,9 +4579,79 @@ mod tests {
     }
 
     #[test]
+    fn ybr_partial_offset_tables_match_the_float_formula() {
+        // The studio-range tables fold the 16-235 / 16-240 expansion into the
+        // same offsets, so they must agree with `ybr_partial_to_rgb` exactly.
+        let offsets = YbrOffsets::partial();
+        for y in (0..=255u8).step_by(3) {
+            for cb in (0..=255u8).step_by(5) {
+                for cr in (0..=255u8).step_by(7) {
+                    let (r, g, b) = ybr_partial_to_rgb(f64::from(y), f64::from(cb), f64::from(cr));
+                    let pixel = offsets.pixel(y, cb, cr);
+                    assert_eq!(
+                        (pixel[2], pixel[1], pixel[0]),
+                        (r, g, b),
+                        "y={y} cb={cb} cr={cr}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_partial_422_frame_matches_the_float_formula() {
+        // One Y1/Y2/Cb/Cr pair through the table kernel.
+        let ds = ybr422_image("YBR_PARTIAL_422", 2, &[100, 140, 90, 180]);
+        let image = render_frame(&ds, 0).unwrap();
+        let b = image.as_bytes();
+        for (index, y) in [100u8, 140].into_iter().enumerate() {
+            let (r, g, bl) = ybr_partial_to_rgb(f64::from(y), 90.0, 180.0);
+            let px = &b[index * 4..index * 4 + 4];
+            assert_eq!((px[2], px[1], px[0]), (r, g, bl), "pixel {index}");
+        }
+    }
+
+    #[test]
+    fn a_partial_420_frame_matches_the_float_formula() {
+        // 4x4 4:2:0: luma plane, then 2x2 Cb and Cr planes. Every pixel must be
+        // the float formula applied to its own Y and its group's chroma.
+        let (width, height) = (4usize, 4usize);
+        let mut samples = Vec::new();
+        for row in 0..height {
+            for col in 0..width {
+                samples.push((16 + row * 40 + col * 7) as u8);
+            }
+        }
+        let cb_plane: Vec<u8> = (0..4u8).map(|i| 100 + i * 10).collect();
+        let cr_plane: Vec<u8> = (0..4u8).map(|i| 150 - i * 10).collect();
+        samples.extend_from_slice(&cb_plane);
+        samples.extend_from_slice(&cr_plane);
+        let ds = ybr420_image(width as u16, height as u16, &samples);
+        let image = render_frame(&ds, 0).unwrap();
+        let b = image.as_bytes();
+        for row in 0..height {
+            for col in 0..width {
+                let y = samples[row * width + col];
+                let chroma = (row / 2) * 2 + col / 2;
+                let (r, g, bl) = ybr_partial_to_rgb(
+                    f64::from(y),
+                    f64::from(cb_plane[chroma]),
+                    f64::from(cr_plane[chroma]),
+                );
+                let px = &b[(row * width + col) * 4..][..4];
+                assert_eq!(
+                    (px[2], px[1], px[0], px[3]),
+                    (r, g, bl, 0xFF),
+                    "row {row} col {col}"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "exhaustive 256^3 YBR sweep; run with --release -- --ignored"]
     fn ybr_full_offset_tables_match_the_float_formula_for_every_sample() {
-        let offsets = YbrFullOffsets::new();
+        let offsets = YbrOffsets::full();
         for y in 0..=255u8 {
             for cb in 0..=255u8 {
                 for cr in 0..=255u8 {

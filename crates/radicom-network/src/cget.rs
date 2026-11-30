@@ -253,9 +253,12 @@ impl CGetResponse {
                     "C-GET response has no valid Message ID Being Responded To",
                 ))?;
         let affected_sop_class_uid = command.affected_sop_class_uid.clone().unwrap_or_default();
+        // PS3.7 Table 9.3-4 / Annex C: Status alone carries the outcome, so a
+        // response without it is uninterpretable. Request-scoped: the command set
+        // is parsed in full, so the association stays usable.
         let status = command
             .status
-            .ok_or(NetworkError::protocol("C-GET response has no Status"))?;
+            .ok_or_else(|| NetworkError::missing_status("C-GET", message_id_being_responded_to))?;
         let remaining = command.remaining_suboperations;
         if matches!(
             crate::dimse::classify(status),

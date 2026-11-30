@@ -638,7 +638,17 @@ impl<T: FromElement> FromElement for Vec<T> {
         // Split a string value once and convert each part in place instead of
         // re-splitting the whole value per element (review CORE-12).
         if e.vr().is_string() {
-            let s = select(e, None)?;
+            // Borrow an in-memory value instead of materializing the whole
+            // string only to split it; a byte-backed value still goes through
+            // `select` (which may decode it).
+            let owned: String;
+            let s: &str = match e.value() {
+                ElementValue::Str(text) => text.as_str(),
+                ElementValue::Bytes(_) => {
+                    owned = select(e, None)?;
+                    owned.as_str()
+                }
+            };
             if s.is_empty() {
                 return Ok(Vec::new());
             }

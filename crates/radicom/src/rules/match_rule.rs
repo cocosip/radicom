@@ -7,6 +7,8 @@
 
 use crate::model::dataset::Dataset;
 use crate::model::tag::Tag;
+#[cfg(feature = "regex-rules")]
+use crate::rules::transform::RegexPattern;
 
 /// How a [`MatchRuleSet`] combines its rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,7 @@ pub enum MatchRule {
     OneOf(Tag, Vec<String>),
     /// Regex match (`regex-rules` feature).
     #[cfg(feature = "regex-rules")]
-    Regex(Tag, String),
+    Regex(Tag, RegexPattern),
     /// Always true / always false.
     Bool(bool),
     /// Logical negation.
@@ -86,23 +88,36 @@ impl MatchRuleSet {
 impl MatchRule {
     /// Evaluates the rule against a dataset (fo-dicom `Match`).
     pub fn matches(&self, dataset: &Dataset) -> bool {
-        let value = |tag: &Tag| dataset.try_get_str(tag).unwrap_or_default();
+        // Borrowed values: matching a rule set per dataset must not allocate a
+        // String for every comparison. A value the borrowed view cannot serve
+        // (byte-backed, not contiguous UTF-8) still decodes through
+        // `try_get_str`, so a rule never silently stops matching such a value.
+        let value = |tag: &Tag| -> std::borrow::Cow<'_, str> {
+            match dataset.try_get_str_ref(tag) {
+                Some(text) => std::borrow::Cow::Borrowed(text),
+                None => {
+                    std::borrow::Cow::Owned(dataset.try_get_str(tag).unwrap_or_default().to_owned())
+                }
+            }
+        };
         match self {
             MatchRule::Exists(tag) => dataset.contains(tag),
             MatchRule::IsEmpty(tag) => value(tag).is_empty(),
-            MatchRule::Equals(tag, s) => &value(tag) == s,
+            MatchRule::Equals(tag, s) => value(tag).as_ref() == s.as_str(),
             MatchRule::StartsWith(tag, s) => value(tag).starts_with(s.as_str()),
             MatchRule::EndsWith(tag, s) => value(tag).ends_with(s.as_str()),
             MatchRule::Contains(tag, s) => value(tag).contains(s.as_str()),
-            MatchRule::Wildcard(tag, pattern) => dicom_wildcard_match(&value(tag), pattern),
+            MatchRule::Wildcard(tag, pattern) => dicom_wildcard_match(value(tag).as_ref(), pattern),
             MatchRule::OneOf(tag, values) => {
                 let v = value(tag);
-                values.contains(&v)
+                values
+                    .iter()
+                    .any(|candidate| candidate.as_str() == v.as_ref())
             }
             #[cfg(feature = "regex-rules")]
-            MatchRule::Regex(tag, pattern) => regex::Regex::new(pattern)
-                .map(|re| re.is_match(&value(tag)))
-                .unwrap_or(false),
+            MatchRule::Regex(tag, pattern) => pattern
+                .get()
+                .is_some_and(|re| re.is_match(value(tag).as_ref())),
             MatchRule::Bool(b) => *b,
             MatchRule::Negate(inner) => !inner.matches(dataset),
             MatchRule::Set(set) => set.matches(dataset),
@@ -201,6 +216,43 @@ mod tests {
         assert!(MatchRule::EndsWith(Tag::PATIENT_NAME, "John".into()).matches(&ds));
         assert!(MatchRule::Contains(Tag::ACCESSION_NUMBER, "ACC".into()).matches(&ds));
         assert!(!MatchRule::Equals(Tag::MODALITY, "MR".into()).matches(&ds));
+    }
+
+    #[test]
+    fn a_value_outside_the_borrowed_view_still_matches() {
+        // A byte-backed value that cannot be viewed contiguously (a spilled
+        // window) has no borrowed form: the rule must decode it instead of
+        // reporting every comparison as a miss.
+        #[derive(Debug)]
+        struct Spilled(Vec<u8>);
+        impl crate::model::buffer::ByteBuffer for Spilled {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn is_memory(&self) -> bool {
+                false
+            }
+            fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+                Ok(std::borrow::Cow::Borrowed(&self.0))
+            }
+            fn as_slice(&self) -> Option<&[u8]> {
+                None
+            }
+        }
+
+        let mut ds = Dataset::new();
+        ds.insert_or_update(crate::model::element::DicomElement::new_bytes(
+            Tag::MODALITY,
+            Vr::Cs,
+            std::sync::Arc::new(Spilled(b"CT".to_vec())),
+        ));
+        assert!(
+            ds.try_get_str_ref(&Tag::MODALITY).is_none(),
+            "the fixture is outside the borrowed view"
+        );
+        assert!(MatchRule::Equals(Tag::MODALITY, "CT".into()).matches(&ds));
+        assert!(MatchRule::Wildcard(Tag::MODALITY, "C*".into()).matches(&ds));
+        assert!(!MatchRule::IsEmpty(Tag::MODALITY).matches(&ds));
     }
 
     #[test]

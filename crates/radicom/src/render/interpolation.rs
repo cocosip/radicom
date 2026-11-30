@@ -110,6 +110,18 @@ pub fn bilinear_bgra32(
     let y_f = ratio(input_height, output_height);
     let x_max = input_width.saturating_sub(1);
     let y_max = input_height.saturating_sub(1);
+    // The column mapping is the same on every row, so it is computed once per
+    // call instead of once per output pixel (a 4096² rescale repeated it 16.7M
+    // times). Same expressions, same f64 results: the output is bit-identical.
+    let columns: Vec<(usize, usize, f64, f64)> = (0..output_width)
+        .map(|x| {
+            let ox0 = x as f64 * x_f;
+            let ox1 = ox0 as usize;
+            let ox2 = if ox1 == x_max { ox1 } else { ox1 + 1 };
+            let dx1 = ox0 - ox1 as f64;
+            (ox1 * 4, ox2 * 4, dx1, 1.0 - dx1)
+        })
+        .collect();
 
     for y in 0..output_height {
         let oy0 = y as f64 * y_f;
@@ -120,14 +132,7 @@ pub fn bilinear_bgra32(
         let row1 = input_width * oy1 * 4;
         let row2 = input_width * oy2 * 4;
 
-        for x in 0..output_width {
-            let ox0 = x as f64 * x_f;
-            let ox1 = ox0 as usize;
-            let ox2 = if ox1 == x_max { ox1 } else { ox1 + 1 };
-            let dx1 = ox0 - ox1 as f64;
-            let dx2 = 1.0 - dx1;
-            let x1 = ox1 * 4;
-            let x2 = ox2 * 4;
+        for (x, &(x1, x2, dx1, dx2)) in columns.iter().enumerate() {
             let base = (output_width * y + x) * 4;
             for c in 0..3 {
                 let v = dy2

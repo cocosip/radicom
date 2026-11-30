@@ -255,7 +255,13 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
         // ISO 2022 IR 13: ESC ( I / ESC ) I put JIS X 0201 katakana in G0/G1.
         // The 7-bit GL codes 0x21-0x5F are the half-width katakana (63 positions,
         // Shift_JIS 0xA1-0xDF); Shift_JIS decodes them from that 8-bit form.
-        if katakana {
+        //
+        // Only a pure 7-bit run may be shifted: a byte with the high bit set
+        // means the producer used the 8-bit form (G1 invoked by the high bit),
+        // where a 0x21-0x7E byte can be the trail of a double-byte character
+        // (real files mix JIS X 0208 bytes under this designator). Shifting
+        // those corrupted them and broke write → parse → write stability.
+        if katakana && !slice.iter().any(|b| *b >= 0x80) {
             let shifted: Vec<u8> = slice
                 .iter()
                 .map(|b| {
@@ -496,7 +502,7 @@ pub fn iso2022_designator_for_term(term: &str) -> Option<&'static [u8]> {
     match normalize_term(term).as_str() {
         "ISO2022IR58" => Some(b"\x1B$)A"),
         "ISO2022IR149" => Some(b"\x1B$)C"),
-        "ISO2022IR13" => Some(b"\x1B(J"),
+        "ISO2022IR13" => Some(b"\x1B)I"),
         "ISO2022IR100" => Some(b"\x1B-A"),
         "ISO2022IR101" => Some(b"\x1B-B"),
         "ISO2022IR109" => Some(b"\x1B-C"),
@@ -779,7 +785,11 @@ fn escape_for_encoding(enc: &'static Encoding) -> Option<&'static [u8]> {
         "ISO-8859-5" => Some(b"\x1B-L"),
         "ISO-8859-9" => Some(b"\x1B-M"),
         "windows-874" => Some(b"\x1B-T"),
-        "Shift_JIS" => Some(b"\x1B(J"),
+        // Shift_JIS only reaches this path as the ISO 2022 IR 13 alternative:
+        // its non-ASCII half-width bytes are G1 katakana, so the designation is
+        // ESC ) I (PS3.5 §6.1.2.3 Note 3: IR 13 is the G1 element). ESC ( J
+        // designates IR 14 romaji as G0 and must not carry katakana bytes.
+        "Shift_JIS" => Some(b"\x1B)I"),
         // ISO-2022-JP emits its own switches, including any leading ASCII run.
         "ISO-2022-JP" => None,
         "GBK" => Some(b"\x1B$)A"),
@@ -794,6 +804,51 @@ fn escape_for_encoding(enc: &'static Encoding) -> Option<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ir13_uses_the_katakana_designator() {
+        // PS3.5 §6.1.2.3 Note 3: IR 13 is the G1 element (katakana), so the
+        // designation is ESC ) I; ESC ( J designates IR 14 romaji as G0.
+        assert_eq!(
+            iso2022_designator_for_term("ISO 2022 IR 13"),
+            Some(&b"\x1B)I"[..]),
+            "the declared IR 13 term must designate G1 katakana"
+        );
+
+        let latin1 = charset_encoding("ISO_IR 100");
+        let katakana = charset_encoding("ISO 2022 IR 13");
+        let text = "\u{FF71}\u{FF72}\u{FF73}"; // half-width katakana
+        let bytes = encode_multi_charset(text, latin1, &[katakana], false);
+        assert!(
+            bytes.windows(3).any(|w| w == b"\x1B)I"),
+            "expected the ESC ) I designation: {bytes:02X?}"
+        );
+        assert!(
+            !bytes.windows(3).any(|w| w == b"\x1B(J"),
+            "ESC ( J would label the katakana bytes as romaji: {bytes:02X?}"
+        );
+        assert_eq!(
+            decode_multi_charset(&bytes, latin1, false),
+            text,
+            "the written value must read back through the same declaration"
+        );
+    }
+
+    #[test]
+    fn the_decoder_accepts_both_ir13_designations() {
+        // Stored files carry either designation depending on the writer that
+        // produced them; both must decode to the same katakana.
+        let latin1 = charset_encoding("ISO_IR 100");
+        for designator in [&b"\x1B)I"[..], &b"\x1B(J"[..]] {
+            let mut bytes = designator.to_vec();
+            bytes.extend_from_slice(&[0xB1, 0xB2, 0xB3]);
+            assert_eq!(
+                decode_multi_charset(&bytes, latin1, false),
+                "\u{FF71}\u{FF72}\u{FF73}",
+                "designation {designator:02X?} must decode as katakana"
+            );
+        }
+    }
 
     #[test]
     fn ascii_text_is_returned_without_the_segment_scan() {

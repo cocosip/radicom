@@ -610,11 +610,17 @@ impl ByteBuffer for EndianBuffer {
 #[derive(Debug, Clone)]
 pub struct EvenLengthBuffer {
     inner: SharedBuffer,
+    /// The padded value, materialized at most once per buffer (clones share
+    /// this). Padding used to rebuild the whole `Vec` on every `data()` call.
+    padded: OnceLock<Vec<u8>>,
 }
 
 impl EvenLengthBuffer {
     pub fn new(inner: SharedBuffer) -> Self {
-        EvenLengthBuffer { inner }
+        EvenLengthBuffer {
+            inner,
+            padded: OnceLock::new(),
+        }
     }
 
     /// Wraps only when the inner size is odd.
@@ -622,7 +628,7 @@ impl EvenLengthBuffer {
         if inner.size().is_multiple_of(2) {
             inner
         } else {
-            Arc::new(EvenLengthBuffer { inner })
+            Arc::new(EvenLengthBuffer::new(inner))
         }
     }
 }
@@ -638,9 +644,16 @@ impl ByteBuffer for EvenLengthBuffer {
         if self.inner.size().is_multiple_of(2) {
             return self.inner.data();
         }
+        if let Some(padded) = self.padded.get() {
+            return Ok(std::borrow::Cow::Borrowed(padded.as_slice()));
+        }
         let mut out = self.inner.data()?.into_owned();
         out.push(0);
-        Ok(std::borrow::Cow::Owned(out))
+        // A racing thread may materialize an identical copy; either is the
+        // value, and the winner is the one every later call reads.
+        Ok(std::borrow::Cow::Borrowed(
+            self.padded.get_or_init(|| out).as_slice(),
+        ))
     }
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
         checked_range(offset, buf.len(), self.size())?;

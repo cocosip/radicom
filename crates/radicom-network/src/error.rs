@@ -126,6 +126,24 @@ pub enum NetworkError {
     ClosedPrematurely { source: Option<Box<NetworkError>> },
     #[error("protocol violation: {0}")]
     Protocol(&'static str),
+    /// A response command set omitted the mandatory Status field.
+    ///
+    /// PS3.7 Table 9.3-4 lists Status `(0000,0900)` as a required response
+    /// field and Annex C makes it the only carrier of the operation's outcome,
+    /// so such a response cannot be interpreted at all. Unlike
+    /// [`Self::Protocol`], this leaves the association usable: the command set
+    /// (and any dataset it announced) was parsed in full before the service
+    /// rejected it, so the PDU stream is still in step and only the request
+    /// fails.
+    #[error(
+        "{response} response {message_id} has no Status (0000,0900), which PS3.7 Table 9.3-4 requires"
+    )]
+    MissingStatus {
+        /// The response service, e.g. `C-FIND`.
+        response: &'static str,
+        /// `(0000,0120) Message ID Being Responded To`.
+        message_id: u16,
+    },
     /// A user callback (the batch response handler) returned an error.
     ///
     /// This is the caller's business error, not a transport failure: the
@@ -181,6 +199,17 @@ impl NetworkError {
     /// Wraps a protocol violation with a static message.
     pub fn protocol(message: &'static str) -> Self {
         NetworkError::Protocol(message)
+    }
+
+    /// A response that omitted the mandatory Status field (PS3.7 Table 9.3-4).
+    ///
+    /// Not [`Self::Protocol`]: the message was parsed in full, so the
+    /// association stays usable and only the request fails.
+    pub fn missing_status(response: &'static str, message_id: u16) -> Self {
+        NetworkError::MissingStatus {
+            response,
+            message_id,
+        }
     }
 
     /// Wraps a TLS setup failure.

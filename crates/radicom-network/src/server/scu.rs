@@ -1454,7 +1454,7 @@ impl Association {
                 (crate::batch::DicomResponse::CMove(response), is_final)
             }
             crate::batch::RequestKind::NService => {
-                let response = crate::nservice::NServiceResponse::from_command(&command, dataset);
+                let response = crate::nservice::NServiceResponse::from_command(&command, dataset)?;
                 (crate::batch::DicomResponse::NService(response), true)
             }
         };
@@ -1831,9 +1831,11 @@ impl Association {
     ///
     /// fo-dicom gates its send loop on the negotiated `MaxAsyncOpsInvoked`
     /// (`Network/DicomService.cs:1145-1146`); this is the same window, with at
-    /// most 64 requests outstanding. Datasets are encoded lazily, at most one
-    /// window ahead of the send, so peak memory stays bounded; responses are
-    /// matched by message ID, so a peer may answer out of order.
+    /// most 64 requests outstanding. Each dataset is encoded and written as soon
+    /// as the window has room, so at most one instance's bytes are held at a
+    /// time (`64 × 5 MiB = 320 MiB` when the whole window was materialised
+    /// first); responses are matched by message ID, so a peer may answer out of
+    /// order.
     ///
     /// The peer controls provider concurrency through its negotiated window.
     /// One malformed response fails the batch.
@@ -1844,17 +1846,13 @@ impl Association {
         let window = self.window().max(1);
         let mut inflight: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
         let mut responses: Vec<Option<CStoreResponse>> = vec![None; files.len()];
-        // Encode at most a window's worth ahead of the send, then send it and
-        // free the window for the next file: peak memory is O(window * max_pdu
-        // + one instance), not O(Σ instances) as when the whole batch was
-        // materialised up front (A). Responses match by message id.
-        let mut ready: std::collections::VecDeque<(u16, usize, Vec<crate::pdu::PData>)> =
-            std::collections::VecDeque::new();
         let mut next = 0usize;
         let result = async {
-            while next < files.len() || !ready.is_empty() || !inflight.is_empty() {
-                // encode only enough files to fill the async-operations window
-                while next < files.len() && ready.len() + inflight.len() < window {
+            while next < files.len() || !inflight.is_empty() {
+                // Fill the async-operations window, writing each instance right
+                // after it is encoded: peak memory is one instance, not one
+                // window's worth (B2). Responses match by message id.
+                while next < files.len() && inflight.len() < window {
                     let (message_id, context_id, target, command) =
                         self.plan_c_store(files[next], None, None)?;
                     let dataset = &files[next].dataset;
@@ -1884,14 +1882,10 @@ impl Association {
                     let pdus =
                         self.splitter
                             .split_message_bytes(context_id, command, Some(payload))?;
-                    ready.push_back((message_id, next, pdus));
-                    next += 1;
-                }
-                // send every entry encoded so far; they all fit the window
-                while let Some((message_id, index, pdus)) = ready.pop_front() {
                     write_pdata_batch(&mut self.stream, pdus).await?;
-                    inflight.insert(message_id, index);
+                    inflight.insert(message_id, next);
                     self.pending.insert(message_id);
+                    next += 1;
                 }
                 let message_id = *inflight.keys().next().expect("a request is pending");
                 let Some(pdu) = self.read_request_pdu(message_id, false).await? else {
@@ -3078,10 +3072,7 @@ impl Association {
                 ));
             }
         }
-        Ok(crate::nservice::NServiceResponse::from_command(
-            &response_command,
-            response_dataset,
-        ))
+        crate::nservice::NServiceResponse::from_command(&response_command, response_dataset)
     }
 
     /// Reads the N-service response command (plus any dataset) for `message_id`.

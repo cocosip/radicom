@@ -173,9 +173,20 @@ impl OverlayData {
                 return Ok(data.clone());
             }
             let mut out = vec![0; frame_bits.div_ceil(8)];
-            for bit in 0..frame_bits {
-                out[bit / 8] |=
-                    ((bytes[(start + bit) / 8] >> ((start + bit) % 8)) & 1) << (bit % 8);
+            // One shift per output byte instead of two per bit: a frame offset
+            // that is not a multiple of eight is a bit-slice across byte pairs.
+            let offset = (start % 8) as u32;
+            for (src, slot) in (start / 8..).zip(out.iter_mut()) {
+                let low = u16::from(bytes.get(src).copied().unwrap_or(0));
+                let high = u16::from(bytes.get(src + 1).copied().unwrap_or(0));
+                *slot = ((low | (high << 8)) >> offset) as u8;
+            }
+            // The tail byte may only carry the bits the frame actually has.
+            let spare = out.len() * 8 - frame_bits;
+            if spare > 0 {
+                if let Some(last) = out.last_mut() {
+                    *last &= (1u8 << (8 - spare)) - 1;
+                }
             }
             return Ok(Arc::new(MemoryBuffer::from(out)));
         }

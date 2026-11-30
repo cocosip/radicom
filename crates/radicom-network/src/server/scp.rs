@@ -2043,14 +2043,16 @@ where
                 ));
             }
         }
-        Ok((
-            crate::dimse::classify(
-                response
-                    .status
-                    .unwrap_or(crate::dimse::status::PROCESSING_FAILURE),
-            ),
-            cancelled,
-        ))
+        // PS3.7 Table 9.3-4 / Annex C: a response's outcome is carried by Status
+        // alone, so a reverse C-STORE reply without one is not a storage failure.
+        // The command set is fully parsed here, so only the sub-operation fails.
+        let status = response.status.ok_or_else(|| {
+            NetworkError::missing_status(
+                "C-STORE",
+                response.message_id_being_responded_to.unwrap_or(message_id),
+            )
+        })?;
+        Ok((crate::dimse::classify(status), cancelled))
     }
 
     /// Message IDs for reverse sub-operations; the SCP side of a C-GET owns

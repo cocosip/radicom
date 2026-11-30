@@ -318,20 +318,43 @@ impl Anonymizer {
     }
 
     /// Rewrites a UID element to a consistent replacement (§12.5).
+    ///
+    /// UI is multi-valued (PS3.5 §6.4; VM 1-n, e.g. `(0008,0058)`
+    /// FailedSOPInstanceUIDList), so each component is an independent UID and
+    /// goes through the same table as a single-valued occurrence of it. Reading
+    /// the whole `\`-joined value as one key collapsed the list to a single
+    /// replacement, and gave the same UID a different replacement depending on
+    /// whether it appeared alone or inside a list.
     fn replace_uid(
         &self,
         dataset: &mut Dataset,
         tag: &Tag,
         replaced: &mut HashMap<String, String>,
     ) {
-        let old = dataset.try_get_str(tag).unwrap_or_default();
+        let Some(old) = dataset.try_get_str(tag) else {
+            return;
+        };
         if old.trim().is_empty() {
             return; // no need to replace empty UIDs
         }
-        let new_uid = replaced
-            .entry(old)
-            .or_insert_with(Uid::generate_value)
-            .clone();
+        let new_uid = old
+            .split('\\')
+            .map(|value| {
+                let value = value.trim();
+                if value.is_empty() {
+                    return String::new();
+                }
+                match replaced.get(value) {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        let fresh = Uid::generate_value();
+                        replaced.insert(value.to_string(), fresh.clone());
+                        fresh
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\\");
         dataset.insert_str(tag.clone(), Vr::Ui, new_uid);
     }
 
@@ -575,6 +598,29 @@ mod tests {
         ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4"); // SOPInstanceUID: U
         ds.insert_str(Tag::MODALITY, Vr::Cs, "CT"); // Modality: not in table → keep
         ds
+    }
+
+    #[test]
+    fn multi_valued_uid_list_keeps_its_vm_and_shares_the_map() {
+        // UI is multi-valued (PS3.5 §6.4). The whole `\`-joined value used to be
+        // one map key, so a list collapsed to a single UID and the same UID got
+        // a different replacement depending on where it appeared.
+        let mut ds = dataset();
+        ds.insert_str(Tag::STUDY_INSTANCE_UID, Vr::Ui, "1.2.3");
+        ds.insert_str(Tag::REFERENCED_SOP_INSTANCE_UID, Vr::Ui, "1.2.3");
+        ds.insert_str(Tag::FAILED_SOP_INSTANCE_UID_LIST, Vr::Ui, "1.2.3\\1.2.4");
+        Anonymizer::basic().anonymize_in_place(&mut ds).unwrap();
+
+        let study = ds.try_get_str(Tag::STUDY_INSTANCE_UID).unwrap();
+        let referenced = ds.try_get_str(Tag::REFERENCED_SOP_INSTANCE_UID).unwrap();
+        let list = ds.try_get_str(Tag::FAILED_SOP_INSTANCE_UID_LIST).unwrap();
+
+        assert_eq!(study, referenced, "the same UID maps to one replacement");
+        let parts: Vec<&str> = list.split('\\').collect();
+        assert_eq!(parts.len(), 2, "the list keeps its VM: {list}");
+        assert_eq!(parts[0], study, "the shared UID maps consistently: {list}");
+        assert_ne!(parts[1], study, "a different UID gets its own replacement");
+        assert_ne!(parts[0], parts[1], "components are not collapsed: {list}");
     }
 
     #[test]
