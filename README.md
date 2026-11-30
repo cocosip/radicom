@@ -87,17 +87,17 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.3.2"
-radicom-network = "0.3.2"   # only if you need DIMSE networking
-radicom-json = "0.3.2"      # only if you need DICOM JSON / XML
+radicom = "0.4.0"
+radicom-network = "0.4.0"   # only if you need DIMSE networking
+radicom-json = "0.4.0"      # only if you need DICOM JSON / XML
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
 `radicom-codecs` is a separate crate, not a feature of `radicom`. For compressed images, add a
-companion release whose `radicom` dependency accepts `0.3`, then call `radicom_codecs::install()`
+companion release whose `radicom` dependency accepts `0.4`, then call `radicom_codecs::install()`
 once at startup (see [Image Codecs](#image-codecs)). The codec interfaces are unchanged, but a codecs
 release that pins an older `radicom` creates two core versions with separate codec registries; it does
-not register codecs in the `0.3` core.
+not register codecs in the `0.4` core.
 
 Optional features of `radicom`:
 
@@ -107,7 +107,7 @@ Optional features of `radicom`:
 | `anonymize` | Compatibility feature; `radicom::anonymizer` is available without it |
 
 ```toml
-radicom = { version = "0.3.2", features = ["render", "anonymize"] }
+radicom = { version = "0.4.0", features = ["render", "anonymize"] }
 ```
 
 Other workspace features:
@@ -810,8 +810,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.3.2
-git push origin v0.3.2
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -823,6 +823,29 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Migrating from 0.3 to 0.4
+
+Three source-level breaks and one semantic one:
+
+- `TransformRule::Regex` and `MatchRule::Regex` hold a `RegexPattern` instead of a `String`, so the
+  expression is compiled once instead of once per dataset. `"pattern".into()` still works; a `String`
+  variable needs `.into()` (or `RegexPattern::new`).
+- `NServiceResponse::from_command` returns `Result<Self>`: an N-service response without Status
+  `(0000,0900)` is now an error instead of a silent Processing Failure. Add `?`.
+- `DicomImage` no longer decodes at construction: it resolves geometry, LUTs and overlays, then decodes
+  the requested frame on the first `render_frame` and caches it. `width`/`height`/`is_grayscale`
+  describe the stored metadata, and a decode failure surfaces from `render_frame`, not the constructor.
+- A response with no Status fails only its own request and leaves the association usable; it used to
+  abort the association. `Command::from_dataset` accepts such a command set and each service parser
+  rejects it.
+
+Behavior changes that can reject data a `0.3` build accepted: the writer refuses a data-set-level
+`FFFE` item, non-ASCII AE/CS/UI/UR values, and non-ASCII text in a VR the declared character set does
+not cover (§6.1.2.3); UR validation keeps only the RFC 3986 subset plus trailing-space padding; and a
+value is stripped of at most one trailing pad character, so a stored value ending in a space keeps it.
+JSON output with `tags_as_keywords` runs bulk-data callbacks, and reports the first error, in output
+key order. Upgrade the companion codec crate to a release whose `radicom` dependency accepts `0.4`.
 
 ### Migrating from 0.2 to 0.3
 

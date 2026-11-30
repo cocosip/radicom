@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.3.2] - 2026-11-26
+## [0.4.0] - 2026-11-30
 
 ### Changed
 
@@ -11,13 +11,39 @@
   literal tags; pixel transcoding and frame rendering clone only the needed items, and an encapsulated
   multi-frame dataset decodes just the requested frame while keeping its per-frame functional group; DIMSE
   P-DATA framing writes the header in place and the transport coalesces ready spool fragments.
-- Updated `cc` to 1.11.3, `crc32fast` to 1.5.6 and `pin-project-lite` to 0.2.18, plus compatible transitive
-  dependency updates. No radicom item signatures changed.
+- The writer measures every value once per write and sums a kept group length from that measurement, so a
+  nested sequence no longer re-measures its subtree once per level. A duplicate tag pair is rejected before
+  any byte reaches the target, and the YBR full and studio ranges share one table kernel that now also covers
+  4:2:0. Regex rules compile once, private creators are interned, the CRC32 is table-driven, and a bilinear
+  rescale builds its column map once per call.
+- `DicomImage` resolves geometry, LUTs and overlays at construction and decodes the requested frame on the
+  first render, caching that frame; the cache lock no longer covers the render itself, and overlays are
+  composited for the requested frame. An image that is only inspected pays no decode.
+- A C-STORE batch encodes and writes each instance as soon as the asynchronous-operations window has room,
+  holding one instance instead of one window's worth, and the spool sink moves the received file into the
+  store directory instead of copying it, so a crash cannot leave a truncated instance behind.
+- DICOM JSON with keyword keys writes the map in output key order, so bulk-data callbacks and the first error
+  follow the emitted order instead of DICOM tag order.
+- Updated `cc` to 1.12.0 and `find-msvc-tools` to 0.1.16, plus compatible transitive dependency updates;
+  every direct dependency is already at its latest published release.
 
 ### Fixed
 
-- DICOM JSON serialization with keyword keys reports the first value error and runs bulk-data callbacks in
-  DICOM tag order, matching `dataset_to_value`.
+- Anonymization maps each component of a multi-valued UI (`0008,0058` and friends) through the shared table:
+  the list keeps its VM and a UID keeps one replacement wherever it appears.
+- The writer refuses a data-set-level `FFFE` item (PS3.5 §7.5 gives those tags no data-set encoding) and
+  refuses non-ASCII AE/CS/UI/UR values, which stay in the Default Character Repertoire whatever
+  `(0008,0005)` declares (§6.1.2.3, Table 6.2-1); UR also rejects a backslash and accepts only trailing-space
+  padding.
+- A private-keyed rule records the original value it overwrote, including the private creator slot, so the
+  Modified Attributes Sequence no longer loses those entries.
+- ISO 2022 IR 13 is designated with `ESC ) I` (katakana as G1), and the decoder shifts a 7-bit run to
+  half-width katakana only when the run is pure 7-bit, so an 8-bit double-byte trail is no longer mangled.
+- Value decoding strips at most one pad character, so a stored value that ends in a space keeps it.
+- A YBR frame with `SamplesPerPixel != 3` is rejected instead of being decoded at a wrong sample stride.
+- A response without Status `(0000,0900)` fails that request with a typed error and leaves the association
+  usable (PS3.7 Table 9.3-4, Annex C); C-FIND, C-GET, C-MOVE, C-ECHO, C-STORE and the N-services all report
+  it instead of inventing a Processing Failure status.
 
 ## [0.3.1] - 2026-11-19
 
