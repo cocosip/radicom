@@ -93,11 +93,11 @@ radicom-json = "0.4.0"      # only if you need DICOM JSON / XML
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
-`radicom-codecs` is a separate crate, not a feature of `radicom`. For compressed images, add a
-companion release whose `radicom` dependency accepts `0.4`, then call `radicom_codecs::install()`
-once at startup (see [Image Codecs](#image-codecs)). The codec interfaces are unchanged, but a codecs
-release that pins an older `radicom` creates two core versions with separate codec registries; it does
-not register codecs in the `0.4` core.
+`radicom-codecs` is a separate crate. The published `radicom-codecs` 0.3.x line depends on
+`radicom` 0.3. Using it with `radicom` 0.4 creates two core versions with separate codec
+registries, and `radicom_codecs::install()` registers codecs in the 0.3 core. For compressed
+images with `radicom` 0.4, use a companion release whose `radicom` dependency accepts `0.4`,
+then call `radicom_codecs::install()` once at startup. See [Image Codecs](#image-codecs).
 
 Optional features of `radicom`:
 

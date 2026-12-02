@@ -24,8 +24,9 @@
   store directory instead of copying it, so a crash cannot leave a truncated instance behind.
 - DICOM JSON with keyword keys writes the map in output key order, so bulk-data callbacks and the first error
   follow the emitted order instead of DICOM tag order.
-- Updated `cc` to 1.12.0 and `find-msvc-tools` to 0.1.16, plus compatible transitive dependency updates;
-  every direct dependency is already at its latest published release.
+- Updated the locked transitive dependencies `cc` to 1.12.0, `crc32fast` to 1.5.6,
+  `find-msvc-tools` to 0.1.16, and `pin-project-lite` to 0.2.18. All direct dependencies
+  are on their latest stable releases. The workspace still supports Rust 1.89.
 
 ### Fixed
 
