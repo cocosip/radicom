@@ -478,11 +478,27 @@ impl Dataset {
     /// # Panics
     ///
     /// Panics when the tag is dictionary-style private and its private group
-    /// has no free creator block. The infallible insert helpers have no
-    /// `Result`; the fallible [`Self::try_insert_or_update`] is the channel
-    /// that reports it.
+    /// has no free creator block. Use [`Self::try_insert_sequence`] to report it
+    /// instead — data-driven tags reach this path from file input and must not
+    /// abort the process.
     pub fn insert_sequence(&mut self, tag: Tag) -> &mut DicomSequence {
         let tag = self.resolved_insert_tag(tag);
+        self.insert_sequence_at(tag)
+    }
+
+    /// [`Self::insert_sequence`] with the exhausted-private-group case as an
+    /// error instead of a panic.
+    pub fn try_insert_sequence(&mut self, tag: Tag) -> Result<&mut DicomSequence, Error> {
+        let (group, element) = (tag.group(), tag.element());
+        let Some(tag) = self.get_private_tag_ref(&tag, true) else {
+            return Err(Error::Data(DataError::PrivateTagResolution {
+                tag: TagRef(group, element),
+            }));
+        };
+        Ok(self.insert_sequence_at(tag))
+    }
+
+    fn insert_sequence_at(&mut self, tag: Tag) -> &mut DicomSequence {
         self.remove_wire_twins(&tag);
         self.items.insert(
             tag.clone(),
@@ -517,9 +533,29 @@ impl Dataset {
     /// # Panics
     ///
     /// Panics when the tag is dictionary-style private and its private group
-    /// has no free creator block (see [`Self::insert_sequence`]).
+    /// has no free creator block (see [`Self::try_insert_fragments`]).
     pub fn insert_fragments(&mut self, tag: Tag, vr: Vr) -> &mut DicomFragmentSequence {
         let tag = self.resolved_insert_tag(tag);
+        self.insert_fragments_at(tag, vr)
+    }
+
+    /// [`Self::insert_fragments`] with the exhausted-private-group case as an
+    /// error instead of a panic.
+    pub fn try_insert_fragments(
+        &mut self,
+        tag: Tag,
+        vr: Vr,
+    ) -> Result<&mut DicomFragmentSequence, Error> {
+        let (group, element) = (tag.group(), tag.element());
+        let Some(tag) = self.get_private_tag_ref(&tag, true) else {
+            return Err(Error::Data(DataError::PrivateTagResolution {
+                tag: TagRef(group, element),
+            }));
+        };
+        Ok(self.insert_fragments_at(tag, vr))
+    }
+
+    fn insert_fragments_at(&mut self, tag: Tag, vr: Vr) -> &mut DicomFragmentSequence {
         self.remove_wire_twins(&tag);
         self.items.insert(
             tag.clone(),
@@ -1708,6 +1744,40 @@ mod tests {
             )),
         );
         let _ = ds.insert_sequence(overflow);
+    }
+
+    #[test]
+    fn try_insert_sequence_reports_a_full_private_group() {
+        // The fallible twins exist so data-driven insertion never aborts the
+        // process on a peer-supplied tag.
+        let mut ds = Dataset::new();
+        for i in 0..240u32 {
+            let creator = Arc::new(crate::model::private_creator::PrivateCreator::new(format!(
+                "C{i}"
+            )));
+            assert!(ds
+                .get_private_tag(Tag::private(0x002B, 0x0001, creator), true)
+                .is_some());
+        }
+        let overflow = Tag::private(
+            0x002B,
+            0x0001,
+            Arc::new(crate::model::private_creator::PrivateCreator::new(
+                "overflow",
+            )),
+        );
+        assert!(ds.try_insert_sequence(overflow.clone()).is_err());
+        assert!(ds.try_insert_fragments(overflow, Vr::Ob).is_err());
+
+        // and they still work on the happy path
+        let mut ds = Dataset::new();
+        let tag = Tag::private(
+            0x002B,
+            0x0001,
+            Arc::new(crate::model::private_creator::PrivateCreator::new("PROBE")),
+        );
+        assert!(ds.try_insert_sequence(tag).is_ok());
+        assert!(ds.try_insert_fragments(Tag::PIXEL_DATA, Vr::Ob).is_ok());
     }
 
     #[test]

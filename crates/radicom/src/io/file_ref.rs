@@ -184,12 +184,23 @@ impl TempFileProvider {
         Ok(PathFile::new(path))
     }
 
-    /// Deletes `file`, queuing it for a retry if it is currently locked.
+    /// Deletes `file`, queuing it for a retry if removal fails.
+    ///
+    /// A failure is queued because the caller has no better recovery than
+    /// [`sweep`](Self::sweep), but the reason is logged: silently reporting
+    /// success for a permission error would leak the temporary file (often PHI)
+    /// with no trace.
     pub fn delete(&self, file: &PathFile) -> Result<(), Error> {
         match fs::remove_file(file.path()) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(_) => {
+            Err(e) => {
+                tracing::warn!(
+                    target: crate::logging::targets::IO,
+                    path = %file.path().display(),
+                    %e,
+                    "temporary file could not be deleted; queued for the next sweep"
+                );
                 self.pending
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())

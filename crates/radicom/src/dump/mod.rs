@@ -12,6 +12,7 @@ use crate::model::item::DicomItem;
 use crate::model::tag::Tag;
 use crate::model::uid::Uid;
 use crate::model::vr::Vr;
+use std::fmt::Write as _;
 
 /// Dump formatting options (INF-04).
 #[derive(Debug, Clone)]
@@ -73,64 +74,81 @@ fn write_level(
             continue;
         }
         let name = dictionary.entry(tag).keyword;
-        let tag_text = format!("({:04X},{:04X})", tag.group(), tag.element());
         match item {
             DicomItem::Element(e) => {
-                let value = with_uid_name(e, render_value(e.value(), e.vr(), options));
-                out.push_str(&format!(
-                    "{pad}{tag_text} {:<2} {name:<30} {value} # {}\n",
-                    e.vr().code(),
-                    element_length(e.value())
-                ));
+                // Write straight into `out`: the previous `format!` built a
+                // throwaway String per element (and per hex byte below).
+                let _ = write!(
+                    out,
+                    "{pad}({:04X},{:04X}) {:<2} {name:<30} ",
+                    tag.group(),
+                    tag.element(),
+                    e.vr().code()
+                );
+                with_uid_name(e, options, out);
+                let _ = writeln!(out, " # {}", element_length(e.value()));
             }
             DicomItem::Sequence(s) => {
-                out.push_str(&format!(
-                    "{pad}{tag_text} SQ {name:<30} ({} item(s))\n",
+                let _ = writeln!(
+                    out,
+                    "{pad}({:04X},{:04X}) SQ {name:<30} ({} item(s))",
+                    tag.group(),
+                    tag.element(),
                     s.items().len()
-                ));
+                );
                 for (index, item_ds) in s.items().iter().enumerate() {
-                    out.push_str(&format!(
-                        "{pad}{}item #{index}\n",
-                        " ".repeat(options.indent)
-                    ));
+                    let _ = writeln!(out, "{pad}{}item #{index}", " ".repeat(options.indent));
                     write_level(item_ds, depth + 2, options, dictionary, out);
                 }
             }
             DicomItem::Fragments(f) => {
-                let sizes: Vec<String> = f
-                    .fragments()
-                    .iter()
-                    .map(|fragment| fragment.size().to_string())
-                    .collect();
-                let detail = if sizes.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {} bytes", sizes.join(" + "))
-                };
-                out.push_str(&format!(
-                    "{pad}{tag_text} {:<2} {name:<30} ({} fragment(s){detail})\n",
+                let _ = write!(
+                    out,
+                    "{pad}({:04X},{:04X}) {:<2} {name:<30} ({} fragment(s)",
+                    tag.group(),
+                    tag.element(),
                     f.vr().code(),
                     f.fragments().len()
-                ));
+                );
+                // One separator per fragment, streamed: no Vec<String> of sizes.
+                for (index, fragment) in f.fragments().iter().enumerate() {
+                    let _ = write!(
+                        out,
+                        "{}{}",
+                        if index == 0 { ": " } else { " + " },
+                        fragment.size()
+                    );
+                }
+                if !f.fragments().is_empty() {
+                    out.push_str(" bytes");
+                }
+                out.push_str(")\n");
             }
         }
     }
 }
 
-/// Renders an element value with truncation (INF-04).
-fn render_value(value: &ElementValue, vr: crate::model::vr::Vr, options: &DumpOptions) -> String {
+/// Writes an element value with truncation straight into `out` (INF-04).
+fn render_value(
+    out: &mut String,
+    value: &ElementValue,
+    vr: crate::model::vr::Vr,
+    options: &DumpOptions,
+) {
     match value {
         ElementValue::Str(text) => {
             let text = text.as_str();
             if text.is_empty() {
-                return "(empty)".to_string();
+                out.push_str("(empty)");
+                return;
             }
-            render_str(text, options)
+            render_str(out, text, options);
         }
         ElementValue::Bytes(buffer) => {
             let size = buffer.size();
             if size == 0 {
-                return "(empty)".to_string();
+                out.push_str("(empty)");
+                return;
             }
             // Never materialize a large on-demand value just to preview a few
             // bytes (review CORE-09): read only the preview range.
@@ -140,7 +158,10 @@ fn render_value(value: &ElementValue, vr: crate::model::vr::Vr, options: &DumpOp
                 Some(slice) => &slice[..shown.min(slice.len())],
                 None => match buffer.get_byte_range(0, &mut preview) {
                     Ok(()) => &preview,
-                    Err(e) => return format!("(unreadable: {e})"),
+                    Err(e) => {
+                        let _ = write!(out, "(unreadable: {e})");
+                        return;
+                    }
                 },
             };
             if vr.is_string() {
@@ -150,54 +171,62 @@ fn render_value(value: &ElementValue, vr: crate::model::vr::Vr, options: &DumpOp
                     if let Ok(text) = std::str::from_utf8(full) {
                         let text = text.trim_end_matches('\0');
                         if text.is_empty() {
-                            return "(empty)".to_string();
+                            out.push_str("(empty)");
+                            return;
                         }
                         if text
                             .chars()
                             .take(options.max_value_chars)
                             .all(|c| !c.is_control() || c == '\n')
                         {
-                            return render_str(text, options);
+                            render_str(out, text, options);
+                            return;
                         }
                     }
                 }
             }
-            let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02X}")).collect();
-            let suffix = if size > shown as u64 {
-                format!(" … ({size} bytes)")
-            } else {
-                String::new()
-            };
-            format!("[{}]{suffix}", hex.join(" "))
+            // Streamed hex: a Vec<String> of two-char strings per byte, as the
+            // old `hex.join(" ")` built, allocated twice per binary element.
+            out.push('[');
+            for (index, byte) in bytes.iter().enumerate() {
+                if index > 0 {
+                    out.push(' ');
+                }
+                let _ = write!(out, "{byte:02X}");
+            }
+            out.push(']');
+            if size > shown as u64 {
+                let _ = write!(out, " … ({size} bytes)");
+            }
         }
     }
 }
 
-fn render_str(text: &str, options: &DumpOptions) -> String {
-    let truncated = text.chars().count() > options.max_value_chars;
-    let shown: String = text.chars().take(options.max_value_chars).collect();
-    let escaped = escape_text(&shown);
-    if truncated {
-        format!("{escaped}… ({} chars)", text.chars().count())
-    } else {
-        escaped
+fn render_str(out: &mut String, text: &str, options: &DumpOptions) {
+    let mut chars = text.chars();
+    for c in chars.by_ref().take(options.max_value_chars) {
+        escape_char(out, c);
+    }
+    // `chars` is only exhausted when the value fit; otherwise it has a tail and
+    // the advertised count costs one more walk of what is left.
+    if chars.next().is_some() {
+        let total = options.max_value_chars + 1 + chars.count();
+        let _ = write!(out, "… ({total} chars)");
     }
 }
 
 /// Escapes control characters so a dumped value cannot drive the terminal
 /// (ESC/CR in a PN or an ISO 2022 escape in a text value, for example).
-fn escape_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\x{:02X}", c as u32)),
-            c => out.push(c),
+fn escape_char(out: &mut String, c: char) {
+    match c {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        c if c.is_control() => {
+            let _ = write!(out, "\\x{:02X}", c as u32);
         }
+        c => out.push(c),
     }
-    out
 }
 
 /// The element's in-memory byte length (fo-dicom `DicomElement.Length`).
@@ -213,20 +242,22 @@ fn element_length(value: &ElementValue) -> u64 {
 
 /// Appends the UID registry name to a rendered UI value, as fo-dicom's dump
 /// does (`FO-DICOM.Dump/DumpWalker.cs:53-61`).
-fn with_uid_name(element: &DicomElement, rendered: String) -> String {
-    if element.vr() != Vr::Ui {
-        return rendered;
+fn with_uid_name(element: &DicomElement, options: &DumpOptions, out: &mut String) {
+    let value = element.value();
+    let vr = element.vr();
+    render_value(out, value, vr, options);
+    if vr != Vr::Ui {
+        return;
     }
-    let Some(text) = element.value().as_str() else {
-        return rendered;
+    let Some(text) = value.as_str() else {
+        return;
     };
     let first = text.split('\\').next().unwrap_or("").trim();
     let Some(uid) = Uid::query(first) else {
-        return rendered;
+        return;
     };
-    match uid.name() {
-        Some(name) => format!("{rendered} ({name})"),
-        None => rendered,
+    if let Some(name) = uid.name() {
+        let _ = write!(out, " ({name})");
     }
 }
 
@@ -535,6 +566,21 @@ mod tests {
             ..DumpOptions::default()
         };
         assert!(dump_dataset(&long, &options).contains("… (10 chars)"));
+
+        // exactly max_value_chars is complete, not truncated: the count walk
+        // must not add an ellipsis when nothing was dropped
+        let mut exact = Dataset::new();
+        exact.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "abcd");
+        let exact_out = dump_dataset(&exact, &options);
+        assert!(exact_out.contains("abcd "), "{exact_out}");
+        assert!(!exact_out.contains("chars)"), "{exact_out}");
+
+        // max_value_chars = 0 truncates everything and still counts all of it
+        let none = DumpOptions {
+            max_value_chars: 0,
+            ..DumpOptions::default()
+        };
+        assert!(dump_dataset(&long, &none).contains("… (10 chars)"));
     }
 
     #[test]
@@ -562,6 +608,22 @@ mod tests {
         assert!(
             out.contains("(1 fragment(s): 4 bytes)"),
             "per-fragment sizes are printed: {out}"
+        );
+
+        // Two fragments are joined with " + " and the unit follows the last one:
+        // the streamed writer must not put "bytes" after each size.
+        let mut multi = Dataset::new();
+        let fragments = multi.insert_fragments(Tag::PIXEL_DATA, Vr::Ob);
+        for size in [4usize, 5] {
+            fragments.push_fragment(Arc::new(crate::model::buffer::MemoryBuffer::from(vec![
+                0u8;
+                size
+            ])));
+        }
+        let multi_out = dump_dataset(&multi, &DumpOptions::default());
+        assert!(
+            multi_out.contains("(2 fragment(s): 4 + 5 bytes)"),
+            "fragment sizes are separated, one unit: {multi_out}"
         );
     }
 

@@ -959,6 +959,51 @@ fn read_meta_block(
     }
 }
 
+/// Why a group-0002 element cannot be consumed from the buffer it sits in.
+enum MetaStep {
+    /// Fewer bytes than a full element header are buffered.
+    Incomplete,
+    /// The two bytes where the VR belongs are not a VR.
+    BadVr,
+    /// The declared value length overflows the address space (CORE-22).
+    Overflow,
+    /// The header is complete but the value runs past the buffer.
+    Truncated,
+}
+
+/// End offset of the group-0002 element at `pos` in `buf`.
+///
+/// Group-0002 elements are always Explicit VR Little Endian, so the header can
+/// be walked without a transfer syntax. The single walker is shared by the
+/// streaming [`scan_meta`] (which turns every failure into "read more") and the
+/// in-memory [`split_meta`] (which reports it), so the two paths cannot disagree
+/// about where the meta group ends.
+fn meta_element_end(buf: &[u8], pos: usize) -> Result<usize, MetaStep> {
+    if pos + 8 > buf.len() {
+        return Err(MetaStep::Incomplete);
+    }
+    let vr = Vr::try_parse(&[buf[pos + 4], buf[pos + 5]]).ok_or(MetaStep::BadVr)?;
+    let (len, header) = if vr.is_16bit_length() {
+        (u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize, 8)
+    } else {
+        if pos + 12 > buf.len() {
+            return Err(MetaStep::Incomplete);
+        }
+        (
+            u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]) as usize,
+            12,
+        )
+    };
+    let end = pos
+        .checked_add(header)
+        .and_then(|p| p.checked_add(len))
+        .ok_or(MetaStep::Overflow)?;
+    if end > buf.len() {
+        return Err(MetaStep::Truncated);
+    }
+    Ok(end)
+}
+
 /// Walks group-0002 elements (always Explicit VR LE) over `buf`.
 fn scan_meta(buf: &[u8]) -> MetaScan {
     if buf.len() < 8 {
@@ -972,31 +1017,11 @@ fn scan_meta(buf: &[u8]) -> MetaScan {
         if u16::from_le_bytes([buf[pos], buf[pos + 1]]) != 0x0002 {
             return MetaScan::Run(pos);
         }
-        let vr = match Vr::try_parse(&[buf[pos + 4], buf[pos + 5]]) {
-            Some(v) => v,
-            None => return MetaScan::More,
-        };
-        let (len, header) = if vr.is_16bit_length() {
-            (u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize, 8)
-        } else {
-            if pos + 12 > buf.len() {
-                return MetaScan::More;
-            }
-            (
-                u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]])
-                    as usize,
-                12,
-            )
-        };
-        let end = match pos.checked_add(header).and_then(|p| p.checked_add(len)) {
-            Some(end) => end,
-            // CORE-22: overflow means "more bytes needed", never a wrapped
-            // length that would slice past the buffer
-            None => return MetaScan::More,
-        };
-        if end > buf.len() {
+        // every failure means the buffered prefix is not a complete element:
+        // ask for more bytes and let the caller's EOF check report it
+        let Ok(end) = meta_element_end(buf, pos) else {
             return MetaScan::More;
-        }
+        };
         pos = end;
     }
     // all buffered bytes consumed; if that is exactly an element boundary the
@@ -1049,38 +1074,25 @@ fn split_meta(raw: &[u8]) -> Result<(Option<&[u8]>, &[u8]), Error> {
         if g != 0x0002 {
             break;
         }
-        let vr = Vr::try_parse(&[raw[pos + 4], raw[pos + 5]]).ok_or_else(|| {
-            Error::File(FileError::InvalidFormat(format!(
-                "bad meta VR at offset {pos}"
-            )))
-        })?;
-        let (len, header) = if vr.is_16bit_length() {
-            (u16::from_le_bytes([raw[pos + 6], raw[pos + 7]]) as usize, 8)
-        } else {
-            if pos + 12 > raw.len() {
-                break;
+        pos = match meta_element_end(raw, pos) {
+            Ok(end) => end,
+            Err(MetaStep::Incomplete) => break,
+            Err(MetaStep::BadVr) => {
+                return Err(Error::File(FileError::InvalidFormat(format!(
+                    "bad meta VR at offset {pos}"
+                ))))
             }
-            (
-                u32::from_le_bytes([raw[pos + 8], raw[pos + 9], raw[pos + 10], raw[pos + 11]])
-                    as usize,
-                12,
-            )
-        };
-        let end = match pos.checked_add(header).and_then(|p| p.checked_add(len)) {
-            Some(end) => end,
-            // CORE-22: a declared length near u32::MAX must not wrap `usize`
-            None => {
+            Err(MetaStep::Overflow) => {
                 return Err(Error::File(FileError::InvalidFormat(
                     "meta group element length overflows the address space".into(),
                 )))
             }
+            Err(MetaStep::Truncated) => {
+                return Err(Error::File(FileError::InvalidFormat(
+                    "meta group is truncated".into(),
+                )))
+            }
         };
-        if end > raw.len() {
-            return Err(Error::File(FileError::InvalidFormat(
-                "meta group is truncated".into(),
-            )));
-        }
-        pos = end;
     }
     if pos == 0 {
         return Ok((None, raw));
@@ -1149,7 +1161,9 @@ fn first_elements_fit(dataset: &[u8], syntax: &TransferSyntax, total_len: u64) -
     let Some(end) = first else {
         return true; // undefined length: nothing to skip to
     };
-    if end >= total_len as usize || end + 8 > dataset.len() {
+    // Compare in `u64`: narrowing `total_len` to `usize` truncates on a 32-bit
+    // target and would make a wrong syntax look plausible (CORE-22).
+    if end as u64 >= total_len || end.saturating_add(8) > dataset.len() {
         return true; // nothing follows, or the probe stops before it
     }
     element_end(dataset, end, syntax, total_len).is_some()
@@ -1185,7 +1199,11 @@ fn element_end(
         return Some(None);
     }
     let end = at as u64 + header + value_len;
-    (end <= total_len).then_some(Some(end as usize))
+    if end > total_len {
+        return None;
+    }
+    // `end` addresses the probe slice, so it must fit the platform (CORE-22).
+    Some(usize::try_from(end).ok())
 }
 
 fn read_u16(bytes: &[u8], at: usize, endian: Endian) -> u16 {

@@ -40,11 +40,17 @@ impl ImageData {
     /// Builds an [`ImageData`] from one frame of a (possibly multi-frame)
     /// dataset, reading the frame's geometry from the functional groups.
     pub fn from_dataset_frame(dataset: &Dataset, frame: u32) -> Result<ImageData, Error> {
+        Self::try_from_frame(dataset, frame)?
+            .ok_or_else(|| invalid("slice has no geometry (needs orientation + position)"))
+    }
+
+    /// [`Self::from_dataset_frame`] for a caller that must tell "this frame
+    /// carries no geometry" (a legitimate `Ok(None)` — such a frame simply
+    /// cannot be placed in a volume) from a decode failure (`Err`).
+    fn try_from_frame(dataset: &Dataset, frame: u32) -> Result<Option<ImageData>, Error> {
         let geometry = FrameGeometry::from_dataset_frame(dataset, frame)?;
         if !geometry.has_geometry_data() {
-            return Err(invalid(
-                "slice has no geometry (needs orientation + position)",
-            ));
+            return Ok(None);
         }
         let pixels = read_grayscale(dataset, frame)?;
         let width = geometry.width();
@@ -59,14 +65,14 @@ impl ImageData {
             &geometry.direction_normal(),
             &point_to_vector(&geometry.point_top_left()),
         );
-        Ok(ImageData {
+        Ok(Some(ImageData {
             geometry,
             pixels,
             width,
             height,
             instance_number,
             sorting_value,
-        })
+        }))
     }
 
     /// The slice geometry.
@@ -130,6 +136,12 @@ impl VolumeData {
     ///
     /// All slices must share one frame of reference; at least one non-empty
     /// group of slices is required. Slices are sorted along the normal.
+    ///
+    /// A frame with no geometry (needs ImageOrientationPatient plus
+    /// ImagePositionPatient) cannot be placed in the volume and is skipped; any
+    /// other failure — an unreadable or short frame — is an error, because
+    /// dropping it would silently build a volume from an incomplete stack
+    /// (docs §10).
     pub fn from_datasets(datasets: &[Dataset]) -> Result<VolumeData, Error> {
         let mut images: Vec<ImageData> = Vec::new();
         for dataset in datasets {
@@ -138,7 +150,7 @@ impl VolumeData {
                 .unwrap_or(1)
                 .max(1);
             for frame in 0..frames {
-                if let Ok(image) = ImageData::from_dataset_frame(dataset, frame) {
+                if let Some(image) = ImageData::try_from_frame(dataset, frame)? {
                     images.push(image);
                 }
             }
@@ -484,14 +496,10 @@ fn read_grayscale(dataset: &Dataset, frame: u32) -> Result<Vec<f64>, Error> {
         signed,
     );
 
-    let slope = dataset
-        .try_get_str(crate::model::tag::Tag::RESCALE_SLOPE)
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(1.0);
-    let intercept = dataset
-        .try_get_str(crate::model::tag::Tag::RESCALE_INTERCEPT)
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(0.0);
+    // Numeric first, text second (docs §10): RescaleSlope/Intercept are DS, but
+    // some writers store them as FL/FD overrides, which a text-only read misses.
+    let slope = super::first_number(dataset, Tag::RESCALE_SLOPE).unwrap_or(1.0);
+    let intercept = super::first_number(dataset, Tag::RESCALE_INTERCEPT).unwrap_or(0.0);
     // Normalise and rescale together so both bit depths produce one slice buffer.
     let scale = |sample| normalise_sample(sample, &depth) * slope + intercept;
     Ok(match bits {
@@ -1077,6 +1085,26 @@ mod tests {
         all.push(flat);
         let volume = VolumeData::from_datasets(&all).unwrap();
         assert_eq!(volume.len(), 2, "the geometry-less slice is dropped");
+    }
+
+    #[test]
+    fn a_slice_that_cannot_be_decoded_fails_the_volume() {
+        // A geometry-less slice is legitimately absent from the volume, but a
+        // frame that has geometry and cannot be decoded must not be dropped:
+        // that would build a volume from an incomplete stack (docs §10).
+        let mut short = axial_slice(1.0, 20);
+        short.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ow,
+                Arc::new(crate::model::buffer::MemoryBuffer::from(vec![0u8; 8])),
+            ),
+        ));
+        let all = [axial_slice(0.0, 10), short];
+        assert!(
+            VolumeData::from_datasets(&all).is_err(),
+            "a truncated frame is an error, not a silently smaller volume"
+        );
     }
 
     #[test]

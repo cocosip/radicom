@@ -465,10 +465,11 @@ identical, so command goldens and existing callers are unaffected.
   which is inherent. Each streamed PDU carries one PDV; the final PDV ("last" bit) is only known at the
   end, so the tail is held back until the writer finishes. A failure mid-stream sends A-ABORT, so the
   association must be dropped afterwards.
-- An A-ASSOCIATE-AC carries `result` plus **one** transfer syntax per context, including rejected
-  contexts (where its value is ignored). It carries no abstract syntax; the client refills it from
-  its RQ by context id. A peer that echoes a redundant abstract syntax is tolerated (it is ignored), and
-  a peer may answer only the contexts it accepted.
+- An A-ASSOCIATE-AC carries `result` plus **one** transfer syntax per context — mandatory by PS3.8
+  Table 9-18 even when the context is rejected, where the value is not significant and is not tested
+  by the receiver. It carries no abstract syntax; the client refills it from its RQ by context id. A
+  peer that echoes a redundant abstract syntax is tolerated (it is ignored), and a peer may answer
+  only the contexts it accepted.
 - User-information sub-items:
   - Role selection (`0x54`): `uid_len (u16) + uid + scu (1) + scp (1)`.
     Roles describe the association requestor; without a selection for a SOP class, the requestor

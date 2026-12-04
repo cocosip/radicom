@@ -18,6 +18,7 @@
 //! not representable: PS3.19 has no `Fragment` element and allows at most one
 //! `<InlineBinary>` per attribute, so it is a typed error.
 
+use crate::is_binary;
 use base64::Engine as _;
 use radicom::model::dataset::Dataset;
 use radicom::model::element::DicomElement;
@@ -42,7 +43,7 @@ pub fn dataset_to_xml(dataset: &Dataset) -> Result<String, Error> {
 fn write_dataset(out: &mut String, dataset: &Dataset, depth: usize) -> Result<(), Error> {
     for item in dataset.items() {
         // PS3.19 A.1.2: Group Length elements are not encoded.
-        if item.tag().element() == 0x0000 {
+        if item.tag().is_group_length() {
             continue;
         }
         match item {
@@ -315,14 +316,6 @@ fn write_sequence(out: &mut String, sequence: &DicomSequence, depth: usize) -> R
     indent(out, depth);
     out.push_str("</DicomAttribute>\n");
     Ok(())
-}
-
-/// Binary VRs carried as base64 (§12.1).
-fn is_binary(vr: Vr) -> bool {
-    matches!(
-        vr,
-        Vr::Ob | Vr::Od | Vr::Of | Vr::Ol | Vr::Ov | Vr::Ow | Vr::Un
-    )
 }
 
 /// Escapes the five XML metacharacters and drops characters XML 1.0 does not

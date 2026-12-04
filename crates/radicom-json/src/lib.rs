@@ -195,10 +195,12 @@ struct TextWriter<'a, F> {
 impl<F: Formatter> TextWriter<'_, F> {
     fn datasets(&mut self, datasets: &[Dataset], array: bool) -> Result<()> {
         if array {
-            self.array(datasets, Self::dataset)
-        } else {
-            self.dataset(&datasets[0])
+            return self.array(datasets, Self::dataset);
         }
+        let dataset = datasets.first().ok_or(JsonError::Unsupported(
+            "a single-dataset document needs one dataset",
+        ))?;
+        self.dataset(dataset)
     }
 
     fn dataset(&mut self, dataset: &Dataset) -> Result<()> {
@@ -212,7 +214,7 @@ impl<F: Formatter> TextWriter<'_, F> {
         self.formatter.begin_object(self.bytes)?;
         let mut first = true;
         for item in dataset.items() {
-            if item.tag().element() == 0 {
+            if item.tag().is_group_length() {
                 continue;
             }
             self.formatter.begin_object_key(&mut self.bytes, first)?;
@@ -232,7 +234,7 @@ impl<F: Formatter> TextWriter<'_, F> {
     fn dataset_map(&mut self, dataset: &Dataset) -> Result<()> {
         let mut keys = Map::new();
         let mut items = Vec::with_capacity(dataset.len());
-        for item in dataset.items().filter(|item| item.tag().element() != 0) {
+        for item in dataset.items().filter(|item| !item.tag().is_group_length()) {
             let index = items.len();
             items.push(item);
             // Two private creators can share one group/element pair, so the key
@@ -417,7 +419,7 @@ fn has_duplicate_hex_key(dataset: &Dataset) -> bool {
     let mut previous = None;
     for item in dataset.items() {
         let tag = item.tag();
-        if tag.element() == 0 {
+        if tag.is_group_length() {
             continue;
         }
         let key = (tag.group(), tag.element());
@@ -437,7 +439,7 @@ fn has_duplicate_hex_key(dataset: &Dataset) -> bool {
 pub fn dataset_to_value(dataset: &Dataset, options: &JsonOptions) -> Result<Value> {
     let mut object = Map::new();
     for item in dataset.items() {
-        if item.tag().element() == 0x0000 {
+        if item.tag().is_group_length() {
             continue;
         }
         object.insert(key_for(item.tag(), options), item_to_value(item, options)?);
@@ -524,7 +526,7 @@ fn sequence_to_value(
 }
 
 /// True for VRs carried as a base64 `InlineBinary` (§12.1).
-fn is_binary(vr: Vr) -> bool {
+pub(crate) fn is_binary(vr: Vr) -> bool {
     matches!(
         vr,
         Vr::Ob | Vr::Od | Vr::Of | Vr::Ol | Vr::Ov | Vr::Ow | Vr::Un
@@ -1284,17 +1286,29 @@ fn attribute_to_item(tag: Tag, attribute: &Value) -> Result<DicomItem> {
                 reason: format!("VR {} must use Value, not InlineBinary", vr.code()),
             });
         }
-        // fo-dicom also accepts the single-element array form
+        // fo-dicom also accepts the single-element array form, but an array of
+        // two encodes two values and one InlineBinary can only carry one, so it
+        // is a malformed attribute rather than something to truncate.
         let encoded = match inline {
-            Value::String(text) => Some(text.as_str()),
-            Value::Array(values) => values.first().and_then(Value::as_str),
-            _ => None,
-        };
-        let Some(encoded) = encoded else {
-            return Err(JsonError::Malformed {
-                tag: tag.to_json_string(),
-                reason: "\"InlineBinary\" must be a base64 string".to_string(),
-            });
+            Value::String(text) => text.as_str(),
+            Value::Array(values) if values.len() == 1 => {
+                values[0].as_str().ok_or_else(|| JsonError::Malformed {
+                    tag: tag.to_json_string(),
+                    reason: "\"InlineBinary\" must be a base64 string".to_string(),
+                })?
+            }
+            Value::Array(_) => {
+                return Err(JsonError::Malformed {
+                    tag: tag.to_json_string(),
+                    reason: "\"InlineBinary\" carries exactly one base64 string".to_string(),
+                })
+            }
+            _ => {
+                return Err(JsonError::Malformed {
+                    tag: tag.to_json_string(),
+                    reason: "\"InlineBinary\" must be a base64 string".to_string(),
+                })
+            }
         };
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(encoded)
@@ -2646,7 +2660,7 @@ mod tests {
     #[test]
     fn malformed_attributes_are_typed_errors() {
         type Case = (&'static str, fn(&JsonError) -> bool);
-        let cases: [Case; 10] = [
+        let cases: [Case; 11] = [
             (r#"{"00100020":"not an object"}"#, |e| {
                 matches!(e, JsonError::Malformed { .. })
             }),
@@ -2678,6 +2692,12 @@ mod tests {
             (
                 r#"{"00280010":{"vr":"US","Value":["abc"]}}"#,
                 |e| matches!(e, JsonError::Malformed { tag, .. } if !tag.is_empty()),
+            ),
+            // One InlineBinary can only carry one value; an array of two would
+            // silently lose the second (PS3.18 F.2.2).
+            (
+                r#"{"7FE00010":{"vr":"OB","InlineBinary":["AQI=","AwQ="]}}"#,
+                |e| matches!(e, JsonError::Malformed { reason, .. } if reason.contains("exactly one")),
             ),
         ];
         for (json, predicate) in cases {

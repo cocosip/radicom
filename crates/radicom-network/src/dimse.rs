@@ -891,7 +891,7 @@ pub fn register_status_description(
 ) {
     STATUS_DESCRIPTIONS
         .write()
-        .unwrap()
+        .unwrap_or_else(|poison| poison.into_inner())
         .insert((code, service_class), description);
 }
 
@@ -906,7 +906,7 @@ pub fn status_description_for_service_class(
 ) -> &'static str {
     if let Some(description) = STATUS_DESCRIPTIONS
         .read()
-        .unwrap()
+        .unwrap_or_else(|poison| poison.into_inner())
         .get(&(code, service_class))
     {
         return description;

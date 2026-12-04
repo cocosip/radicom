@@ -139,20 +139,20 @@ impl<P: ServiceProvider + 'static> DicomServer<P> {
                             .await
                     {
                         if let Err(error) = serve_connection(stream, provider, options).await {
-                            tracing::debug!(target: "radicom::network", %error, "connection ended with an error");
+                            tracing::debug!(target: crate::LOG_TARGET, %error, "connection ended with an error");
                         }
                     } else {
                         // a failed or timed-out handshake used to vanish; a
                         // "modality cannot connect" report needs this line
                         tracing::warn!(
-                            target: "radicom::network",
+                            target: crate::LOG_TARGET,
                             "TLS handshake failed or timed out; connection dropped"
                         );
                     }
                     return;
                 }
                 if let Err(error) = serve_connection(stream, provider, options).await {
-                    tracing::debug!(target: "radicom::network", %error, "connection ended with an error");
+                    tracing::debug!(target: crate::LOG_TARGET, %error, "connection ended with an error");
                 }
             });
         }
@@ -214,9 +214,17 @@ where
     let mut stream = crate::observability::CountingStream::new(stream, metrics.clone());
 
     let result = serve_connection_inner(&mut stream, provider, options).await;
-    // a violation the dispatcher already answered with its own A-ABORT must not
-    // be aborted twice: `PeerViolation` is the typed signal for that (NET-26)
-    if matches!(result, Err(NetworkError::Protocol(_))) {
+    // A violation the dispatcher already answered with its own A-ABORT must not
+    // be aborted twice: `Protocol` is the typed signal for that (NET-26).
+    // `MessageTooLarge` is the other case where the stream is still usable but
+    // desynchronised — the refused message's remaining PDVs are in flight — so
+    // the peer is told instead of silently dropped (§11.2). A peer's own
+    // `Abort`, a dead transport (`Io`/`ClosedPrematurely`) and a peer that
+    // stopped reading (`WriteTimedOut`) get no second abort.
+    if matches!(
+        result,
+        Err(NetworkError::Protocol(_) | NetworkError::MessageTooLarge)
+    ) {
         let abort = Abort {
             source: AbortSource::Provider,
             reason: 0,
@@ -256,7 +264,7 @@ where
     if let Some(expected) = options.called_ae_title.as_deref() {
         if request.called_ae != expected {
             tracing::warn!(
-                target: "radicom::network",
+                target: crate::LOG_TARGET,
                 called_ae = %request.called_ae,
                 expected = %expected,
                 "association rejected: called AE title mismatch"
@@ -275,7 +283,7 @@ where
     // context; anything else is a rejection, not something to negotiate around.
     if request.protocol_version & 1 == 0 {
         tracing::warn!(
-            target: "radicom::network",
+            target: crate::LOG_TARGET,
             protocol_version = request.protocol_version,
             "association rejected: unsupported protocol version"
         );
@@ -289,7 +297,7 @@ where
     }
     if request.application_context != APPLICATION_CONTEXT {
         tracing::warn!(
-            target: "radicom::network",
+            target: crate::LOG_TARGET,
             application_context = %request.application_context,
             "association rejected: unsupported application context"
         );
@@ -338,7 +346,7 @@ where
     // "no reason given" — there is no dedicated "no acceptable context" code)
     if !negotiated.iter().any(|c| c.is_accepted()) {
         tracing::warn!(
-            target: "radicom::network",
+            target: crate::LOG_TARGET,
             proposed = request.presentation_contexts.len(),
             "association rejected: no proposed presentation context is supported"
         );
@@ -388,7 +396,7 @@ where
     if let Some(identity) = &request.user_information.user_identity {
         let Some(response) = options.user_identity.answer(identity) else {
             tracing::warn!(
-                target: "radicom::network",
+                target: crate::LOG_TARGET,
                 identity_type = identity.identity_type,
                 "association rejected: user identity refused"
             );
@@ -795,36 +803,9 @@ async fn decode_body_offloaded(
     })
     .await
     .map_err(|error| {
-        tracing::error!(target: "radicom::network", %error, "dataset decoding task failed");
+        tracing::error!(target: crate::LOG_TARGET, %error, "dataset decoding task failed");
         NetworkError::protocol("dataset decoding task failed")
     })?
-}
-
-/// The C-GET path: deliver instances back as reverse C-STORE sub-operations
-/// (§11.4).
-#[cfg(test)]
-pub async fn handle_c_get<P: ServiceProvider, S>(
-    serving: &mut Serving<'_, P, S>,
-    context_id: u8,
-    command: Command,
-    dataset_bytes: &[u8],
-    syntax: &Arc<radicom::model::transfer_syntax::TransferSyntax>,
-) -> Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let identifier = match decode_body_offloaded(
-        MessageBody::Memory(bytes::Bytes::copy_from_slice(dataset_bytes)),
-        syntax.clone(),
-        serving.options.fallback_encoding,
-        serving.options.store_spool.max_message_length,
-    )
-    .await
-    {
-        Ok(identifier) => identifier,
-        Err(error) => return serving.fail(context_id, &command, &error.to_string()).await,
-    };
-    handle_c_get_identifier(serving, context_id, command, identifier, syntax).await
 }
 
 async fn handle_c_get_identifier<P: ServiceProvider, S>(
@@ -1041,33 +1022,6 @@ where
     Ok(())
 }
 
-/// The C-MOVE path: decode the Identifier and relay the provider's progress
-/// (§11.4).
-#[cfg(test)]
-pub async fn handle_c_move<P: ServiceProvider, S>(
-    serving: &mut Serving<'_, P, S>,
-    context_id: u8,
-    command: Command,
-    dataset_bytes: &[u8],
-    syntax: &Arc<radicom::model::transfer_syntax::TransferSyntax>,
-) -> Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let identifier = match decode_body_offloaded(
-        MessageBody::Memory(bytes::Bytes::copy_from_slice(dataset_bytes)),
-        syntax.clone(),
-        serving.options.fallback_encoding,
-        serving.options.store_spool.max_message_length,
-    )
-    .await
-    {
-        Ok(identifier) => identifier,
-        Err(error) => return serving.fail(context_id, &command, &error.to_string()).await,
-    };
-    handle_c_move_identifier(serving, context_id, command, identifier, syntax).await
-}
-
 async fn handle_c_move_identifier<P: ServiceProvider, S>(
     serving: &mut Serving<'_, P, S>,
     context_id: u8,
@@ -1247,208 +1201,6 @@ where
     Ok(())
 }
 
-/// The C-FIND path: decode the Identifier and stream the matches back (§11.4).
-#[cfg(test)]
-pub async fn handle_c_find<P: ServiceProvider, S>(
-    serving: &mut Serving<'_, P, S>,
-    context_id: u8,
-    command: Command,
-    dataset_bytes: &[u8],
-    syntax: &Arc<radicom::model::transfer_syntax::TransferSyntax>,
-) -> Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let identifier = match crate::message::decode_dataset_with_fallback(
-        dataset_bytes,
-        syntax,
-        serving.options.fallback_encoding,
-    ) {
-        Ok(identifier) => identifier,
-        Err(error) => return serving.fail(context_id, &command, &error.to_string()).await,
-    };
-
-    let request = crate::cfind::CFindRequest {
-        message_id: command.message_id,
-        sop_class_uid: command.affected_sop_class_uid.clone().unwrap_or_default(),
-        priority: command.priority,
-        identifier,
-    };
-
-    // Clone the provider handle so its response stream can stay alive while
-    // the association writes each response. This keeps the first Pending
-    // response observable before a provider has finished producing results.
-    use futures::StreamExt;
-    let provider = serving.provider.clone();
-    let peer = serving.accepted.peer().clone();
-    let mut stream = provider.on_c_find_with(&request, &peer);
-    let mut matches = 0u16;
-    let mut terminated = false;
-    loop {
-        if let Some(unit) = serving.pending_units.pop_front() {
-            if unit.stream != Stream::Command {
-                serving.defer(unit)?;
-                continue;
-            }
-            let cancel = command_from_bytes(&unit.bytes)?;
-            if cancel.field == CommandField::CCancelRq {
-                if cancel.message_id_being_responded_to == Some(request.message_id)
-                    && unit.context_id == context_id
-                {
-                    let response = crate::cfind::CFindResponse::failure(
-                        &request,
-                        crate::dimse::status::CANCEL,
-                        "C-FIND cancelled",
-                    );
-                    serving.send(context_id, &response.to_command()).await?;
-                    return Ok(());
-                }
-                if serving.incoming_window > 1 {
-                    serving.defer(unit)?;
-                }
-                continue;
-            }
-            serving.defer(unit)?;
-            continue;
-        }
-        tokio::select! {
-            biased;
-            // A cancel already waiting on the socket wins a simultaneous
-            // provider response, preserving the wire order seen by the SCP.
-            pdu = serving.next_pdu() => {
-                let Some(pdu) = pdu? else { return Ok(()) };
-                match pdu {
-                    Pdu::PData(pdata) => {
-                        let units = serving.push_pdata_offloaded(pdata).await?;
-                        serving.pending_units.extend(units);
-                    }
-                    Pdu::Abort(abort) => {
-                        return Err(NetworkError::Abort { source_code: abort.source.code(), reason: abort.reason });
-                    }
-                    Pdu::ReleaseRq => {
-                        serving.send_pdu(&Pdu::ReleaseRp).await?;
-                        return Err(NetworkError::ClosedPrematurely { source: None });
-                    }
-                    _ => return Err(NetworkError::protocol("unexpected PDU while C-FIND is in flight")),
-                }
-            }
-            response = stream.next() => {
-                let Some(response) = response else { break };
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => crate::cfind::CFindResponse::failure(
-                        &request,
-                        crate::dimse::status::PROCESSING_FAILURE,
-                        error.to_string(),
-                    ),
-                };
-                let identifier = response.identifier.clone();
-                if response.is_pending() {
-                    matches = matches.saturating_add(1);
-                } else {
-                    matches = response.completed;
-                    terminated = true;
-                }
-                serving.send_with_dataset(context_id, &response.to_command(), identifier.as_ref(), syntax).await?;
-                if terminated {
-                    break;
-                }
-            }
-        }
-    }
-    if !terminated {
-        // matches already sent keep the documented "a provider that never
-        // terminates still gets a final answer"; no match at all is a provider
-        // that did nothing and must not read as a successful empty query (NET-09).
-        let mut response = if matches == 0 {
-            crate::cfind::CFindResponse::failure(
-                &request,
-                crate::dimse::status::PROCESSING_FAILURE,
-                "C-FIND provider ended without a response",
-            )
-        } else {
-            crate::cfind::CFindResponse::success(&request, matches)
-        };
-        response.completed = matches;
-        serving.send(context_id, &response.to_command()).await?;
-    }
-    Ok(())
-}
-
-/// The C-STORE path: spool the instance and hand it to the provider (§11.4).
-#[cfg(test)]
-pub async fn handle_c_store<P: ServiceProvider, S>(
-    serving: &mut Serving<'_, P, S>,
-    context_id: u8,
-    command: Command,
-    body: MessageBody,
-    syntax: &Arc<radicom::model::transfer_syntax::TransferSyntax>,
-) -> Result<()>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    if command.field != CommandField::CStoreRq {
-        return serving
-            .fail(
-                context_id,
-                &command,
-                "dataset is only supported for C-STORE",
-            )
-            .await;
-    }
-
-    // parse failures become a failure status; the connection survives (§11.2).
-    // The spool does synchronous file IO, so it runs on the blocking pool: a
-    // slow disk must not stall this (or any other) connection's runtime task
-    // (§11.2).
-    let sink = serving.options.store_sink.clone();
-    let syntax = syntax.clone();
-    let fallback = serving.options.fallback_encoding;
-    let max_materialized_length = serving.options.store_spool.max_message_length;
-    let instance = match tokio::task::spawn_blocking(move || {
-        sink.materialize_body_with_fallback_limited(
-            &body,
-            &syntax,
-            fallback,
-            max_materialized_length,
-        )
-    })
-    .await
-    {
-        Ok(Ok(instance)) => instance,
-        Ok(Err(error)) => return serving.fail(context_id, &command, &error.to_string()).await,
-        Err(join) => {
-            let message = format!("spool task failed: {join}");
-            return serving.fail(context_id, &command, &message).await;
-        }
-    };
-
-    let request = match crate::store::c_store_request_from_message(&command, instance) {
-        Ok(request) => request,
-        Err(error) => return serving.fail(context_id, &command, &error.to_string()).await,
-    };
-
-    // PS3.4 §F.1: the dataset must describe the same instance as the command
-    if let Some(comment) = crate::store::dataset_mismatch(&request) {
-        let response = crate::services::CStoreResponse::failure(
-            &request,
-            crate::store::DATASET_MISMATCH,
-            comment,
-        );
-        return serving.send(context_id, &response.to_command()).await;
-    }
-
-    let response = match serving
-        .provider
-        .on_c_store_with(&request, serving.accepted.peer())
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => crate::store::failure_response(&request, &error),
-    };
-    serving.send(context_id, &response.to_command()).await
-}
-
 /// The per-connection send side, so dispatch helpers stay small.
 pub struct Serving<'a, P: ServiceProvider, S> {
     pub(crate) stream: &'a mut S,
@@ -1565,7 +1317,7 @@ where
                     result?
                 }
                 Err(join) => {
-                    tracing::error!(target: "radicom::network", %join, "assembler blocking task failed");
+                    tracing::error!(target: crate::LOG_TARGET, %join, "assembler blocking task failed");
                     return Err(NetworkError::protocol("assembler blocking task failed"));
                 }
             }
@@ -2107,7 +1859,7 @@ pub struct CancelSlot {
 }
 
 impl CancelSlot {
-    fn register(map: &CancelMap, id: u16) -> Self {
+    pub(crate) fn register(map: &CancelMap, id: u16) -> Self {
         let (tx, rx) = tokio::sync::watch::channel(false);
         map.lock().unwrap().insert(id, tx);
         CancelSlot {
@@ -2127,7 +1879,7 @@ impl CancelSlot {
 
     /// Marks the request cancelled now (a C-CANCEL that arrived before
     /// registration).
-    fn signal(&self) {
+    pub(crate) fn signal(&self) {
         if let Some(tx) = self.map.lock().unwrap().get(&self.id) {
             let _ = tx.send(true);
         }

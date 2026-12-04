@@ -95,6 +95,13 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
         if stored == 0 || stored > bits || high_bit >= bits {
             return v;
         }
+        // Drop any junk above the high bit first, or the left shift below moves
+        // it into the value (render::bit_depth::BitDepth::normalize, review #6).
+        let v = if high_bit + 1 >= 16 {
+            v
+        } else {
+            v & ((1u16 << (high_bit + 1)) - 1)
+        };
         let up = bits - high_bit - 1;
         let down = bits - stored;
         v.checked_shl(up as u32)
@@ -105,18 +112,37 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
     // the image is signed: (0028,0103) PixelRepresentation 1 means each stored
     // sample is two's complement, not a large unsigned number
     let signed = pixel.pixel_representation() != 0;
-    let samples: Vec<i32> = if bits == 8 {
-        raw.iter()
-            .map(|&b| sample_value(normalise(b as u16), stored, signed))
-            .collect()
-    } else {
-        raw.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| sample_value(normalise(u16::from_ne_bytes([c[0], c[1]])), stored, signed))
-            .collect()
-    };
     let expected = (width as usize) * (height as usize);
+    // Only the frame's own samples matter; an element carrying padding or a
+    // longer buffer must not stretch the icon's min/max. The range is collected
+    // in the same pass that fills the buffer, so a signed image costs no extra
+    // traversal.
+    let mut range: Option<(i32, i32)> = None;
+    let push = |value: i32, out: &mut Vec<i32>, range: &mut Option<(i32, i32)>| {
+        out.push(value);
+        *range = Some(match *range {
+            Some((min, max)) => (min.min(value), max.max(value)),
+            None => (value, value),
+        });
+    };
+    let mut samples: Vec<i32> = Vec::with_capacity(expected);
+    if bits == 8 {
+        for &byte in raw.iter().take(expected) {
+            push(
+                sample_value(normalise(byte as u16), stored, signed),
+                &mut samples,
+                &mut range,
+            );
+        }
+    } else {
+        for chunk in raw.as_chunks::<2>().0.iter().take(expected) {
+            push(
+                sample_value(normalise(u16::from_ne_bytes(*chunk)), stored, signed),
+                &mut samples,
+                &mut range,
+            );
+        }
+    }
     if samples.len() < expected {
         return Ok(None);
     }
@@ -127,8 +153,7 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
     // actual min/max, like the renderer's automatic window, so negative values
     // are not turned into huge positives.
     let (offset, scale) = if signed {
-        let min = samples.iter().copied().min().unwrap_or(0);
-        let max = samples.iter().copied().max().unwrap_or(0);
+        let (min, max) = range.unwrap_or((0, 0));
         if max == min {
             (min, 0.0)
         } else {

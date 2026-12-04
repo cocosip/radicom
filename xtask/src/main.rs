@@ -13,6 +13,12 @@ use quick_xml::XmlVersion;
 
 mod coverage;
 
+// The PDU golden fixtures are shared verbatim with the drift test in
+// `crates/radicom-network/tests/goldens.rs`, so the generator and the checker
+// can never build different bytes for the same golden.
+#[path = "../../crates/radicom-network/tests/fixtures/pdu.rs"]
+mod pdu_fixtures;
+
 fn main() {
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -744,168 +750,18 @@ fn regen_goldens() {
         radicom_json::dataset_to_json(&file.dataset, &Default::default()).expect("encode json");
     fs::write(golden_dir.join("GH178.json"), json).expect("write GH178.json");
 
-    // PDU byte-stream goldens (docs/development-guide.md §3.4).
-    // Keep the fixtures below in sync with crates/radicom-network/tests/goldens.rs.
-    let pdu_cases = [
-        ("associate_rq.hex", fixture_associate_rq()),
-        ("associate_ac.hex", fixture_associate_ac()),
-        ("associate_rj.hex", fixture_associate_rj()),
-        ("release_rq.hex", fixture_release_rq()),
-        ("pdata_cecho.hex", fixture_pdata_cecho()),
-        (
-            "associate_rq_user_info.hex",
-            fixture_associate_rq_user_info(),
-        ),
-        ("cmd_n_get_rq.hex", fixture_command_n_get_rq()),
-        (
-            "cmd_cget_reverse_store_rq.hex",
-            fixture_command_cget_reverse_store_rq(),
-        ),
-        (
-            "cmd_cfind_pending_rsp.hex",
-            fixture_command_cfind_pending_rsp(),
-        ),
-    ];
-    for (name, bytes) in pdu_cases {
-        fs::write(golden_dir.join(name), hex_lines(&bytes))
-            .unwrap_or_else(|e| panic!("write {name}: {e}"));
+    // PDU byte-stream goldens (docs/development-guide.md §3.4). The fixtures are
+    // the shared module so the generator and the drift test
+    // (`crates/radicom-network/tests/goldens.rs`) build the same bytes.
+    for (name, bytes) in pdu_fixtures::pdu_goldens() {
+        let contents = pdu_fixtures::hex_lines(&bytes);
+        fs::write(golden_dir.join(name), contents).unwrap_or_else(|e| panic!("write {name}: {e}"));
     }
 
     eprintln!(
         "regen-goldens: wrote dump + json + pdu snapshots to {}",
         golden_dir.display()
     );
-}
-
-/// 16 hex bytes per line, uppercase, trailing newline. Whitespace is ignored by
-/// the comparison, so only the byte sequence matters.
-fn hex_lines(bytes: &[u8]) -> String {
-    let mut s = String::new();
-    for chunk in bytes.chunks(16) {
-        for (i, b) in chunk.iter().enumerate() {
-            if i > 0 {
-                s.push(' ');
-            }
-            let _ = write!(s, "{b:02X}");
-        }
-        s.push('\n');
-    }
-    s
-}
-
-fn fixture_associate_rq() -> Vec<u8> {
-    use radicom_network::pdu::encode;
-    use radicom_network::{Associate, Pdu, PresentationContext};
-    let mut associate = Associate::new("RADICOM_SCP", "RADICOM_SCU");
-    associate
-        .presentation_contexts
-        .push(PresentationContext::new(
-            1,
-            "1.2.840.10008.1.1",
-            vec!["1.2.840.10008.1.2.1".to_string()],
-        ));
-    encode(&Pdu::AssociateRq(associate)).expect("encode")
-}
-
-fn fixture_pdata_cecho() -> Vec<u8> {
-    use radicom_network::message::encode_command_set;
-    use radicom_network::pdu::encode;
-    use radicom_network::{Command, CommandField, PData, Pdu, Pdv};
-    let mut command = Command::request(CommandField::CEchoRq, 1);
-    command.affected_sop_class_uid = Some("1.2.840.10008.1.1".to_string());
-    let command_bytes = encode_command_set(&command).expect("encode command");
-    let pdv = Pdv {
-        context_id: 1,
-        is_command: true,
-        is_last: true,
-        data: command_bytes.into(),
-    };
-    encode(&Pdu::PData(PData { pdvs: vec![pdv] })).expect("encode")
-}
-
-fn fixture_associate_rq_user_info() -> Vec<u8> {
-    use radicom_network::pdu::encode;
-    use radicom_network::{Associate, Pdu, PresentationContext};
-    let mut associate = Associate::new("RADICOM_SCP", "RADICOM_SCU");
-    associate
-        .presentation_contexts
-        .push(PresentationContext::new(
-            1,
-            "1.2.840.10008.1.1",
-            vec!["1.2.840.10008.1.2.1".to_string()],
-        ));
-    associate.user_information = radicom_network::association::build_user_information(
-        16384,
-        "1.2.826.0.1.3680043.10.1330.2",
-        "RADICOM_0_1",
-        Vec::new(),
-    );
-    encode(&Pdu::AssociateRq(associate)).expect("encode")
-}
-
-fn fixture_command_n_get_rq() -> Vec<u8> {
-    use radicom_network::nservice::NServiceRequest;
-    use radicom_network::server::command_bytes;
-    use radicom_network::CommandField;
-    let mut request = NServiceRequest::new(CommandField::NGetRq, 7);
-    request.sop_class_uid = Some("1.2.840.10008.1.20.1".to_string());
-    request.sop_instance_uid = Some("1.2.3.4.5".to_string());
-    command_bytes(&request.to_command()).expect("encode command")
-}
-
-fn fixture_command_cget_reverse_store_rq() -> Vec<u8> {
-    use radicom_network::server::command_bytes;
-    use radicom_network::{Command, CommandField};
-    let mut command = Command::request(CommandField::CStoreRq, 1);
-    command.affected_sop_class_uid = Some("1.2.840.10008.1.2.4.50".to_string());
-    command.affected_sop_instance_uid = Some("1.2.3.4.5.6".to_string());
-    command.no_dataset = false;
-    command_bytes(&command).expect("encode command")
-}
-
-fn fixture_command_cfind_pending_rsp() -> Vec<u8> {
-    use radicom::model::dataset::Dataset;
-    use radicom_network::cfind::{CFindRequest, CFindResponse};
-    use radicom_network::server::command_bytes;
-    let request = CFindRequest::study_query(1);
-    let response = CFindResponse::pending(&request, Dataset::new());
-    command_bytes(&response.to_command()).expect("encode command")
-}
-
-fn fixture_associate_ac() -> Vec<u8> {
-    use radicom_network::pdu::encode;
-    use radicom_network::{Associate, Pdu, PresentationContext};
-    let mut accept = Associate::new("RADICOM_SCP", "RADICOM_SCU");
-    accept.presentation_contexts.push(PresentationContext {
-        id: 1,
-        abstract_syntax: String::new(),
-        transfer_syntaxes: vec!["1.2.840.10008.1.2.1".to_string()],
-        result: 0,
-    });
-    accept.user_information = radicom_network::association::build_user_information(
-        16384,
-        "1.2.826.0.1.3680043.10.1330.2",
-        "RADICOM_0_1",
-        Vec::new(),
-    );
-    encode(&Pdu::AssociateAc(accept)).expect("encode")
-}
-
-fn fixture_associate_rj() -> Vec<u8> {
-    use radicom_network::pdu::encode;
-    use radicom_network::Pdu;
-    encode(&Pdu::AssociateRj(radicom_network::AssociateRj {
-        result: radicom_network::RejectResult::Permanent,
-        source: radicom_network::RejectSource::User,
-        reason: 1,
-    }))
-    .expect("encode")
-}
-
-fn fixture_release_rq() -> Vec<u8> {
-    use radicom_network::pdu::encode;
-    use radicom_network::Pdu;
-    encode(&Pdu::ReleaseRq).expect("encode")
 }
 
 #[cfg(test)]

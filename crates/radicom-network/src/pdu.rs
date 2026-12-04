@@ -31,7 +31,10 @@ pub fn clamp_max_pdu_length(configured: u32) -> u32 {
 }
 
 /// The Application Context Name every DICOM association uses.
-pub const APPLICATION_CONTEXT: &str = "1.2.840.10008.3.1.1.1";
+///
+/// Bound to the generated constant so a dictionary regeneration keeps the
+/// negotiation identity in step (docs/architecture.md §2.1).
+pub const APPLICATION_CONTEXT: &str = radicom::uids::DICOM_APPLICATION_CONTEXT;
 
 /// PDU type codes (§11.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -897,6 +900,11 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
                 push_item(&mut body, item::TRANSFER_SYNTAX, syntax.as_bytes())?;
             }
         } else {
+            // PS3.8 Table 9-18: the Transfer Syntax sub-item is mandatory in an
+            // AC context item; when Result/Reason is not acceptance the value
+            // "shall not be significant and its value shall not be tested when
+            // received". So a rejected context must still carry one, and the
+            // placeholder is the named UID constant, not a second copy.
             let syntax = if pc.result == 0 {
                 pc.transfer_syntaxes
                     .first()
@@ -905,7 +913,7 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
                         "accepted presentation context has no transfer syntax",
                     ))?
             } else {
-                "1.2.840.10008.1.2"
+                radicom::uids::IMPLICIT_VR_LITTLE_ENDIAN
             };
             // an A-ASSOCIATE-AC carries exactly one accepted transfer syntax and
             // never repeats the abstract syntax (§9.3.3)

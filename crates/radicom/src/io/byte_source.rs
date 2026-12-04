@@ -107,10 +107,12 @@ impl<R: Read + Seek> ByteSourceReader<R> {
     }
 
     /// Relative skip.
+    ///
+    /// Seeks absolutely (`pos + n`, saturating at `u64::MAX`) so a length beyond
+    /// `i64::MAX` cannot wrap into a negative `SeekFrom::Current` and move the
+    /// stream backwards while `pos` moves forwards.
     pub fn skip(&mut self, n: u64) -> io::Result<()> {
-        self.inner.seek(SeekFrom::Current(n as i64))?;
-        self.pos = self.pos.saturating_add(n);
-        Ok(())
+        self.goto(self.pos.saturating_add(n))
     }
 
     /// True when fewer than `n` bytes remain.

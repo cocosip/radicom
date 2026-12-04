@@ -8637,282 +8637,237 @@ fn store_body(syntax: &Arc<radicom::model::transfer_syntax::TransferSyntax>) -> 
     ))
 }
 
-#[tokio::test]
-async fn the_inline_c_find_forwards_matches_and_terminates() {
-    let mut transport = NullTransport;
-    let splitter = PduSplitter::new(16384, 16);
-    let provider = Arc::new(InlineFind);
-    let options = ServerOptions::default();
-    let accepted = accepted_one(
-        sop_class::STUDY_ROOT_QR_FIND,
-        syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-    );
-    let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = Serving {
-        active_request_ids: Default::default(),
-        stream: &mut transport,
-        splitter: &splitter,
-        provider: &provider,
-        options: &options,
-        assembler: PdvAssembler::with_spool(options.store_spool.clone()),
-        pending_units: VecDeque::new(),
-        deferred_units: VecDeque::new(),
-        deferred_requests: 0,
-        incoming_window: 1,
-        accepted: &accepted,
-        reverse_message_id: 1,
-        transcoder_cache: std::collections::HashMap::new(),
-        pdu_reader: crate::transport::PduReader::new(),
-    };
-    let command = crate::cfind::CFindRequest::study_query(9).to_command();
-    handle_c_find(&mut serving, 1, command, &[], &syntax)
-        .await
-        .unwrap();
-}
+/// A malformed explicit-VR element: `ZZ` is not a valid VR.
+static MALFORMED_DATASET: [u8; 10] = [0x08, 0x00, 0x00, 0x00, b'Z', b'Z', 0x02, 0x00, 0x00, 0x00];
 
-#[tokio::test]
-async fn the_inline_c_find_fails_when_the_provider_says_nothing() {
-    for fail in [false, true] {
-        let provider = Arc::new(ScriptedFind { fail });
-        let mut transport = NullTransport;
-        let splitter = PduSplitter::new(16384, 16);
-        let options = ServerOptions::default();
-        let accepted = accepted_one(
-            sop_class::STUDY_ROOT_QR_FIND,
-            syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-        );
-        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-        let mut serving = Serving {
+macro_rules! inline_serving {
+    ($transport:ident, $splitter:ident, $provider:ident, $options:ident, $accepted:ident, $window:expr) => {
+        Serving {
             active_request_ids: Default::default(),
-            stream: &mut transport,
-            splitter: &splitter,
-            provider: &provider,
-            options: &options,
-            assembler: PdvAssembler::with_spool(options.store_spool.clone()),
+            stream: &mut $transport,
+            splitter: &$splitter,
+            provider: &$provider,
+            options: &$options,
+            assembler: PdvAssembler::with_spool($options.store_spool.clone()),
             pending_units: VecDeque::new(),
             deferred_units: VecDeque::new(),
             deferred_requests: 0,
-            incoming_window: 1,
-            accepted: &accepted,
+            incoming_window: $window,
+            accepted: &$accepted,
             reverse_message_id: 1,
             transcoder_cache: std::collections::HashMap::new(),
             pdu_reader: crate::transport::PduReader::new(),
+        }
+    };
+}
+
+#[tokio::test]
+async fn execute_c_find_forwards_matches_and_terminates() {
+    // The task path (`execute_c_find`) is the shipping implementation; the
+    // former `handle_c_find` twin tested a copy that has been deleted.
+    let provider = Arc::new(InlineFind);
+    let options = ServerOptions::default();
+    let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Outgoing>>(4);
+    let mut job = DispatchJob {
+        context_id: 1,
+        command: crate::cfind::CFindRequest::study_query(9).to_command(),
+        body: MessageBody::Memory(bytes::Bytes::new()),
+        syntax,
+        cancel: None,
+        peer: Default::default(),
+    };
+    execute_c_find(&mut job, &provider, &options, &tx)
+        .await
+        .unwrap();
+    drop(tx);
+
+    let mut statuses = Vec::new();
+    while let Some(outgoing) = rx.recv().await {
+        let outgoing = outgoing.unwrap();
+        assert_eq!(outgoing.command.field, CommandField::CFindRsp);
+        statuses.push(outgoing.command.status);
+    }
+    assert_eq!(
+        statuses.len(),
+        2,
+        "one pending match plus the terminal answer"
+    );
+    assert_eq!(
+        statuses.last().copied().flatten(),
+        Some(crate::dimse::status::SUCCESS)
+    );
+}
+
+#[tokio::test]
+async fn execute_c_find_fails_when_the_provider_says_nothing() {
+    for fail in [false, true] {
+        let provider = Arc::new(ScriptedFind { fail });
+        let options = ServerOptions::default();
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Outgoing>>(4);
+        let mut job = DispatchJob {
+            context_id: 1,
+            command: crate::cfind::CFindRequest::study_query(9).to_command(),
+            body: MessageBody::Memory(bytes::Bytes::new()),
+            syntax,
+            cancel: None,
+            peer: Default::default(),
         };
-        let command = crate::cfind::CFindRequest::study_query(9).to_command();
-        handle_c_find(&mut serving, 1, command, &[], &syntax)
+        execute_c_find(&mut job, &provider, &options, &tx)
             .await
             .unwrap();
+        // A provider that produced nothing must not read as a successful empty
+        // query, and a provider error must not either (NET-09).
+        let response = rx.recv().await.unwrap().unwrap();
+        assert_ne!(
+            response.command.status,
+            Some(crate::dimse::status::SUCCESS),
+            "fail={fail}"
+        );
     }
 }
 
 #[tokio::test]
-async fn the_inline_c_find_honours_a_matching_cancel() {
-    let mut transport = NullTransport;
-    let splitter = PduSplitter::new(16384, 16);
+async fn execute_c_find_honours_a_matching_cancel() {
     let provider = Arc::new(InlineFind);
     let options = ServerOptions::default();
-    let accepted = accepted_one(
-        sop_class::STUDY_ROOT_QR_FIND,
-        syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-    );
     let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = Serving {
-        active_request_ids: Default::default(),
-        stream: &mut transport,
-        splitter: &splitter,
-        provider: &provider,
-        options: &options,
-        assembler: PdvAssembler::with_spool(options.store_spool.clone()),
-        pending_units: VecDeque::new(),
-        deferred_units: VecDeque::new(),
-        deferred_requests: 0,
-        incoming_window: 1,
-        accepted: &accepted,
-        reverse_message_id: 1,
-        transcoder_cache: std::collections::HashMap::new(),
-        pdu_reader: crate::transport::PduReader::new(),
-    };
-    let mut cancel = Command::request(CommandField::CCancelRq, 0);
-    cancel.message_id_being_responded_to = Some(9);
-    serving.pending_units.push_back(MessageUnit {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Outgoing>>(4);
+    // Registered and signalled before the loop starts: `cancelled()` resolves
+    // immediately, so the cancel wins without depending on timing (SRV-08).
+    let cancels = CancelMap::default();
+    let slot = CancelSlot::register(&cancels, 9);
+    slot.signal();
+    let mut job = DispatchJob {
         context_id: 1,
-        stream: Stream::Command,
-        bytes: bytes::Bytes::from(command_bytes(&cancel).unwrap()),
-        spool: None,
-    });
-    let command = crate::cfind::CFindRequest::study_query(9).to_command();
-    handle_c_find(&mut serving, 1, command, &[], &syntax)
+        command: crate::cfind::CFindRequest::study_query(9).to_command(),
+        body: MessageBody::Memory(bytes::Bytes::new()),
+        syntax,
+        cancel: Some(slot),
+        peer: Default::default(),
+    };
+    execute_c_find(&mut job, &provider, &options, &tx)
         .await
         .unwrap();
+    let response = rx.recv().await.unwrap().unwrap();
+    assert_eq!(
+        response.command.status,
+        Some(crate::dimse::status::CANCEL),
+        "a cancelled C-FIND reports Cancel"
+    );
 }
 
 #[tokio::test]
-async fn the_inline_c_find_defers_a_non_command_unit() {
+async fn a_queued_dataset_is_refused_while_a_request_is_in_flight() {
+    // The inline C-GET loop parks units it cannot dispatch yet; with an
+    // asynchronous-operations window of one nothing may be parked at all.
     let mut transport = NullTransport;
     let splitter = PduSplitter::new(16384, 16);
-    let provider = Arc::new(InlineFind);
+    let provider = Arc::new(ScriptedFind { fail: false });
     let options = ServerOptions::default();
     let accepted = accepted_one(
-        sop_class::STUDY_ROOT_QR_FIND,
+        sop_class::STUDY_ROOT_QR_GET,
         syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
     );
     let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = Serving {
-        active_request_ids: Default::default(),
-        stream: &mut transport,
-        splitter: &splitter,
-        provider: &provider,
-        options: &options,
-        assembler: PdvAssembler::with_spool(options.store_spool.clone()),
-        pending_units: VecDeque::new(),
-        deferred_units: VecDeque::new(),
-        deferred_requests: 0,
-        incoming_window: 1,
-        accepted: &accepted,
-        reverse_message_id: 1,
-        transcoder_cache: std::collections::HashMap::new(),
-        pdu_reader: crate::transport::PduReader::new(),
-    };
+    let mut serving = inline_serving!(transport, splitter, provider, options, accepted, 1);
     serving.pending_units.push_back(MessageUnit {
         context_id: 1,
         stream: Stream::Data,
         bytes: bytes::Bytes::new(),
         spool: None,
     });
-    let command = crate::cfind::CFindRequest::study_query(9).to_command();
-    // window 1 forbids queueing another message mid-request: it is refused.
-    assert!(handle_c_find(&mut serving, 1, command, &[], &syntax)
+    assert!(
+        handle_command_with_dataset(
+            &mut serving,
+            1,
+            crate::cget::CGetRequest::study("1.2.3", 42).to_command(),
+            MessageBody::Memory(bytes::Bytes::new()),
+            &syntax,
+        )
         .await
-        .is_err());
+        .is_err(),
+        "a stray dataset may not be queued when the window is one"
+    );
 }
 
 #[tokio::test]
-async fn the_inline_c_store_accepts_a_matching_instance() {
-    let mut transport = NullTransport;
-    let splitter = PduSplitter::new(16384, 16);
+async fn execute_c_store_accepts_a_matching_instance() {
     let provider = Arc::new(OkStore);
     let options = ServerOptions::default();
-    let accepted = accepted_one(
-        "1.2.840.10008.5.1.4.1.1.7",
-        syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-    );
     let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = Serving {
-        active_request_ids: Default::default(),
-        stream: &mut transport,
-        splitter: &splitter,
-        provider: &provider,
-        options: &options,
-        assembler: PdvAssembler::with_spool(options.store_spool.clone()),
-        pending_units: VecDeque::new(),
-        deferred_units: VecDeque::new(),
-        deferred_requests: 0,
-        incoming_window: 1,
-        accepted: &accepted,
-        reverse_message_id: 1,
-        transcoder_cache: std::collections::HashMap::new(),
-        pdu_reader: crate::transport::PduReader::new(),
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Outgoing>>(4);
+    let job = DispatchJob {
+        context_id: 1,
+        command: store_command("1.2.3.4.5.6"),
+        body: store_body(&syntax),
+        syntax,
+        cancel: None,
+        peer: Default::default(),
     };
-    handle_c_store(
-        &mut serving,
-        1,
-        store_command("1.2.3.4.5.6"),
-        store_body(&syntax),
-        &syntax,
-    )
-    .await
-    .unwrap();
+    execute_c_store(job, &provider, &options, &tx)
+        .await
+        .unwrap();
+    let response = rx.recv().await.unwrap().unwrap();
+    assert_eq!(response.command.field, CommandField::CStoreRsp);
+    assert_eq!(
+        response.command.status,
+        Some(crate::dimse::status::SUCCESS),
+        "the provider accepted the instance"
+    );
 }
 
 #[tokio::test]
-async fn the_inline_c_store_refuses_a_mismatched_instance() {
-    let mut transport = NullTransport;
-    let splitter = PduSplitter::new(16384, 16);
+async fn execute_c_store_refuses_a_mismatched_instance() {
     let provider = Arc::new(OkStore);
     let options = ServerOptions::default();
-    let accepted = accepted_one(
-        "1.2.840.10008.5.1.4.1.1.7",
-        syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-    );
     let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = Serving {
-        active_request_ids: Default::default(),
-        stream: &mut transport,
-        splitter: &splitter,
-        provider: &provider,
-        options: &options,
-        assembler: PdvAssembler::with_spool(options.store_spool.clone()),
-        pending_units: VecDeque::new(),
-        deferred_units: VecDeque::new(),
-        deferred_requests: 0,
-        incoming_window: 1,
-        accepted: &accepted,
-        reverse_message_id: 1,
-        transcoder_cache: std::collections::HashMap::new(),
-        pdu_reader: crate::transport::PduReader::new(),
-    };
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Outgoing>>(4);
     // The command names another instance than the dataset carries.
-    handle_c_store(
-        &mut serving,
-        1,
-        store_command("9.9.9"),
-        store_body(&syntax),
-        &syntax,
-    )
-    .await
-    .unwrap();
+    let job = DispatchJob {
+        context_id: 1,
+        command: store_command("9.9.9"),
+        body: store_body(&syntax),
+        syntax,
+        cancel: None,
+        peer: Default::default(),
+    };
+    execute_c_store(job, &provider, &options, &tx)
+        .await
+        .unwrap();
+    let response = rx.recv().await.unwrap().unwrap();
+    assert_eq!(
+        response.command.status,
+        Some(crate::store::DATASET_MISMATCH),
+        "PS3.4 §F.1: a dataset that describes another instance is refused"
+    );
 }
 
 #[tokio::test]
-async fn the_inline_c_store_rejects_a_non_store_command_and_a_bad_dataset() {
-    let mut transport = NullTransport;
-    let splitter = PduSplitter::new(16384, 16);
+async fn execute_c_store_reports_an_undecodable_dataset() {
     let provider = Arc::new(OkStore);
     let options = ServerOptions::default();
-    let accepted = accepted_one(
-        "1.2.840.10008.5.1.4.1.1.7",
-        syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-    );
     let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = Serving {
-        active_request_ids: Default::default(),
-        stream: &mut transport,
-        splitter: &splitter,
-        provider: &provider,
-        options: &options,
-        assembler: PdvAssembler::with_spool(options.store_spool.clone()),
-        pending_units: VecDeque::new(),
-        deferred_units: VecDeque::new(),
-        deferred_requests: 0,
-        incoming_window: 1,
-        accepted: &accepted,
-        reverse_message_id: 1,
-        transcoder_cache: std::collections::HashMap::new(),
-        pdu_reader: crate::transport::PduReader::new(),
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Outgoing>>(4);
+    let job = DispatchJob {
+        context_id: 1,
+        command: store_command("1.2.3.4.5.6"),
+        body: MessageBody::Memory(bytes::Bytes::from_static(&MALFORMED_DATASET)),
+        syntax,
+        cancel: None,
+        peer: Default::default(),
     };
-
-    // A command that is not a C-STORE is answered, not stored.
-    let not_store = Command::request(CommandField::CEchoRq, 1);
-    handle_c_store(
-        &mut serving,
-        1,
-        not_store,
-        MessageBody::Memory(bytes::Bytes::new()),
-        &syntax,
-    )
-    .await
-    .unwrap();
-
-    // A dataset that does not parse becomes a failure status, not a drop.
-    handle_c_store(
-        &mut serving,
-        1,
-        store_command("1.2.3.4.5.6"),
-        MessageBody::Memory(bytes::Bytes::from_static(&[0xFF, 0x00])),
-        &syntax,
-    )
-    .await
-    .unwrap();
+    execute_c_store(job, &provider, &options, &tx)
+        .await
+        .unwrap();
+    let response = rx.recv().await.unwrap().unwrap();
+    assert_eq!(response.command.field, CommandField::CStoreRsp);
+    assert_ne!(
+        response.command.status,
+        Some(crate::dimse::status::SUCCESS),
+        "an undecodable instance becomes a failure status, not a dropped request"
+    );
 }
 
 // -- small pure branches -------------------------------------------------
@@ -9043,30 +8998,6 @@ async fn run_until_accepts_a_connection_through_the_limited_slot() {
     assert_eq!(clients.count(), 1, "the accepted connection is counted");
     shutdown.send(true).unwrap();
     let _ = handle.await.unwrap();
-}
-
-/// A malformed explicit-VR element: `ZZ` is not a valid VR.
-static MALFORMED_DATASET: [u8; 10] = [0x08, 0x00, 0x00, 0x00, b'Z', b'Z', 0x02, 0x00, 0x00, 0x00];
-
-macro_rules! inline_serving {
-    ($transport:ident, $splitter:ident, $provider:ident, $options:ident, $accepted:ident, $window:expr) => {
-        Serving {
-            active_request_ids: Default::default(),
-            stream: &mut $transport,
-            splitter: &$splitter,
-            provider: &$provider,
-            options: &$options,
-            assembler: PdvAssembler::with_spool($options.store_spool.clone()),
-            pending_units: VecDeque::new(),
-            deferred_units: VecDeque::new(),
-            deferred_requests: 0,
-            incoming_window: $window,
-            accepted: &$accepted,
-            reverse_message_id: 1,
-            transcoder_cache: std::collections::HashMap::new(),
-            pdu_reader: crate::transport::PduReader::new(),
-        }
-    };
 }
 
 struct ErrEcho;
@@ -9389,63 +9320,73 @@ async fn execute_n_service_routes_and_reports_errors() {
 }
 
 #[tokio::test]
-async fn handle_c_get_reports_a_malformed_identifier_and_honours_cancel() {
-    let mut transport = NullTransport;
-    let splitter = PduSplitter::new(16384, 16);
-    let provider = Arc::new(ScriptedFind { fail: false });
-    let options = ServerOptions::default();
-    let accepted = accepted_one(
-        sop_class::STUDY_ROOT_QR_GET,
-        syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-    );
-    let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = inline_serving!(transport, splitter, provider, options, accepted, 1);
-    let command = crate::cget::CGetRequest::study("1.2.3", 42).to_command();
-    handle_c_get(&mut serving, 1, command, &MALFORMED_DATASET, &syntax)
+async fn handle_command_with_dataset_reports_a_malformed_identifier() {
+    // C-GET and C-MOVE decode their Identifier on the inline dispatcher; a
+    // malformed one becomes a failure response, not a dropped request.
+    for (field, accepted_sop) in [
+        (CommandField::CGetRq, sop_class::STUDY_ROOT_QR_GET),
+        (CommandField::CMoveRq, sop_class::STUDY_ROOT_QR_MOVE),
+    ] {
+        let mut transport = NullTransport;
+        let splitter = PduSplitter::new(16384, 16);
+        let provider = Arc::new(ScriptedFind { fail: false });
+        let options = ServerOptions::default();
+        let accepted = accepted_one(accepted_sop, syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid());
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut serving = inline_serving!(transport, splitter, provider, options, accepted, 1);
+        let command = match field {
+            CommandField::CGetRq => crate::cget::CGetRequest::study("1.2.3", 42).to_command(),
+            _ => crate::cmove::CMoveRequest::study("1.2.3", "DEST", 42).to_command(),
+        };
+        handle_command_with_dataset(
+            &mut serving,
+            1,
+            command,
+            MessageBody::Memory(bytes::Bytes::from_static(&MALFORMED_DATASET)),
+            &syntax,
+        )
         .await
         .unwrap();
-
-    let mut cancel = Command::request(CommandField::CCancelRq, 0);
-    cancel.message_id_being_responded_to = Some(42);
-    serving.pending_units.push_back(MessageUnit {
-        context_id: 1,
-        stream: Stream::Command,
-        bytes: bytes::Bytes::from(command_bytes(&cancel).unwrap()),
-        spool: None,
-    });
-    let command = crate::cget::CGetRequest::study("1.2.3", 42).to_command();
-    handle_c_get(&mut serving, 1, command, &[], &syntax)
-        .await
-        .unwrap();
+    }
 }
 
 #[tokio::test]
-async fn handle_c_move_reports_a_malformed_identifier_and_honours_cancel() {
-    let mut transport = NullTransport;
-    let splitter = PduSplitter::new(16384, 16);
-    let provider = Arc::new(ScriptedFind { fail: false });
-    let options = ServerOptions::default();
-    let accepted = accepted_one(
-        sop_class::STUDY_ROOT_QR_MOVE,
-        syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid(),
-    );
-    let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
-    let mut serving = inline_serving!(transport, splitter, provider, options, accepted, 1);
-    let command = crate::cmove::CMoveRequest::study("1.2.3", "DEST", 42).to_command();
-    handle_c_move(&mut serving, 1, command, &MALFORMED_DATASET, &syntax)
+async fn handle_command_with_dataset_honours_a_matching_cancel_for_get_and_move() {
+    for field in [CommandField::CGetRq, CommandField::CMoveRq] {
+        let mut transport = NullTransport;
+        let splitter = PduSplitter::new(16384, 16);
+        let provider = Arc::new(ScriptedFind { fail: false });
+        let options = ServerOptions::default();
+        let accepted_sop = if field == CommandField::CGetRq {
+            sop_class::STUDY_ROOT_QR_GET
+        } else {
+            sop_class::STUDY_ROOT_QR_MOVE
+        };
+        let accepted = accepted_one(accepted_sop, syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid());
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut serving = inline_serving!(transport, splitter, provider, options, accepted, 1);
+        // A C-CANCEL for this request is already waiting on the socket queue.
+        let mut cancel = Command::request(CommandField::CCancelRq, 0);
+        cancel.message_id_being_responded_to = Some(42);
+        serving.pending_units.push_back(MessageUnit {
+            context_id: 1,
+            stream: Stream::Command,
+            bytes: bytes::Bytes::from(command_bytes(&cancel).unwrap()),
+            spool: None,
+        });
+        let command = if field == CommandField::CGetRq {
+            crate::cget::CGetRequest::study("1.2.3", 42).to_command()
+        } else {
+            crate::cmove::CMoveRequest::study("1.2.3", "DEST", 42).to_command()
+        };
+        handle_command_with_dataset(
+            &mut serving,
+            1,
+            command,
+            MessageBody::Memory(bytes::Bytes::new()),
+            &syntax,
+        )
         .await
         .unwrap();
-
-    let mut cancel = Command::request(CommandField::CCancelRq, 0);
-    cancel.message_id_being_responded_to = Some(42);
-    serving.pending_units.push_back(MessageUnit {
-        context_id: 1,
-        stream: Stream::Command,
-        bytes: bytes::Bytes::from(command_bytes(&cancel).unwrap()),
-        spool: None,
-    });
-    let command = crate::cmove::CMoveRequest::study("1.2.3", "DEST", 42).to_command();
-    handle_c_move(&mut serving, 1, command, &[], &syntax)
-        .await
-        .unwrap();
+    }
 }

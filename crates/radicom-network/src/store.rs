@@ -2,10 +2,9 @@
 //!
 //! The receiver streams the inbound dataset PDVs into a temporary file (H3,
 //! fo-dicom `DicomService.CreateCStoreReceiveStream`) and parses that file into
-//! a [`DicomFile`] only once the last fragment arrived. [`StoreSink::Memory`]
-//! parses and deletes the temp file; [`StoreSink::SpoolToTemp`] keeps the
-//! received file as the instance's spool; [`StoreSink::SpoolToDir`] moves the
-//! spool under the configured directory.
+//! a [`DicomFile`] only once the last fragment arrived. The parsed dataset owns
+//! that temp file for both [`StoreSink::Memory`] and [`StoreSink::SpoolToTemp`];
+//! [`StoreSink::SpoolToDir`] moves the spool under the configured directory.
 //!
 //! **Ceiling:** the *receive* phase is bounded by the PDU size
 //! ([`crate::assembler::SpoolConfig`]) instead of the instance size. Spool sinks
@@ -81,10 +80,11 @@ impl Drop for TempSpool {
 impl StoreSink {
     /// Materializes the instance from an already-received body (H3).
     ///
-    /// A body that was streamed to a temporary file is parsed from that file,
-    /// and the sink decides whether the file survives: `Memory` deletes it,
-    /// `SpoolToTemp` adopts it (no second copy), `SpoolToDir` keeps a copy under
-    /// the directory as before.
+    /// A body that was streamed to a temporary file is parsed from that file and
+    /// the parsed dataset owns the spool file (it is deleted when the instance
+    /// is), so `Memory` and `SpoolToTemp` are identical here — the difference
+    /// between them only exists for a body that arrived in memory. `SpoolToDir`
+    /// moves the file under the directory instead.
     pub fn materialize_body(
         &self,
         body: &MessageBody,
@@ -121,7 +121,9 @@ impl StoreSink {
         max_materialized_length: u64,
     ) -> Result<ReceivedInstance> {
         let MessageBody::Spilled(spool) = body else {
-            let bytes = body.in_memory().expect("a non-spilled body is in memory");
+            let bytes = body.in_memory().ok_or(NetworkError::protocol(
+                "message body is neither in memory nor spooled",
+            ))?;
             return self.materialize_with_fallback_limited(
                 bytes,
                 syntax,
@@ -134,17 +136,9 @@ impl StoreSink {
             return Err(NetworkError::MessageTooLarge);
         }
         match self {
-            StoreSink::Memory => {
-                let file =
-                    file_from_spooled_file(spool, syntax, fallback, max_materialized_length)?;
-                spool.keep();
-                Ok(ReceivedInstance {
-                    file,
-                    path: None,
-                    temp: None,
-                })
-            }
-            StoreSink::SpoolToTemp => {
+            // Both sinks hand the spool to the parsed dataset (which deletes it
+            // when the instance is dropped); only `SpoolToDir` keeps the file.
+            StoreSink::Memory | StoreSink::SpoolToTemp => {
                 let file =
                     file_from_spooled_file(spool, syntax, fallback, max_materialized_length)?;
                 spool.keep();

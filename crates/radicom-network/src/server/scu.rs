@@ -223,7 +223,7 @@ impl Association {
                 result
             }
             Err(join) => {
-                tracing::error!(target: "radicom::network", %join, "assembler blocking task failed");
+                tracing::error!(target: crate::LOG_TARGET, %join, "assembler blocking task failed");
                 Err(NetworkError::protocol("assembler blocking task failed"))
             }
         }
@@ -439,6 +439,13 @@ impl Association {
                 options.max_command_buffer.map(|limit| limit as usize),
                 options.max_data_buffer.map(|limit| limit as usize),
             ),
+            // Deliberately larger than the SCP's
+            // `DEFAULT_MAX_NON_STORAGE_MESSAGE`: an association we *requested*
+            // can receive reverse C-STORE datasets (C-GET), which are whole
+            // instances, and without `reverse_spool` they stay in memory — the
+            // 16 MiB non-storage ceiling would refuse a legitimate instance.
+            // With a spool configured the dataset is spilled and bounded by
+            // `SpoolConfig::max_message_length` instead.
             assembler: match options.reverse_spool.clone() {
                 Some(spool) => PdvAssembler::with_spool(spool),
                 None => PdvAssembler::new(),
@@ -553,10 +560,7 @@ impl Association {
                 if !outgoing.is_empty() {
                     write_pdata_batch(&mut self.stream, outgoing).await?;
                 }
-                let message_id = *inflight
-                    .keys()
-                    .next()
-                    .expect("at least one request is pending");
+                let message_id = Self::next_inflight_id(&inflight)?;
                 let Some(pdu) = self.read_request_pdu(message_id, false).await? else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
@@ -610,10 +614,7 @@ impl Association {
                     _ => return Err(NetworkError::protocol("unexpected PDU during C-ECHO batch")),
                 }
             }
-            Ok(responses
-                .into_iter()
-                .map(|response| response.expect("every request completed"))
-                .collect())
+            Self::collected_batch(responses)
         }
         .await;
         for id in inflight.keys().copied().chain(reserved_ids.iter().copied()) {
@@ -930,10 +931,7 @@ impl Association {
                     }
                 }
 
-                let message_id = *inflight
-                    .keys()
-                    .next()
-                    .expect("a mixed request is in flight");
+                let message_id = Self::next_inflight_id(&inflight)?;
                 let pdu = if let Some(receiver) = cancellation_receiver.as_mut() {
                     tokio::select! {
                         pdu = self.read_request_pdu(message_id, !datasets.is_empty()) => pdu?,
@@ -1887,7 +1885,7 @@ impl Association {
                     self.pending.insert(message_id);
                     next += 1;
                 }
-                let message_id = *inflight.keys().next().expect("a request is pending");
+                let message_id = Self::next_inflight_id(&inflight)?;
                 let Some(pdu) = self.read_request_pdu(message_id, false).await? else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
@@ -1966,10 +1964,7 @@ impl Association {
                     }
                 }
             }
-            Ok(responses
-                .into_iter()
-                .map(|response| response.expect("every request completed"))
-                .collect())
+            Self::collected_batch(responses)
         }
         .await;
         for id in inflight.keys() {
@@ -2043,7 +2038,7 @@ impl Association {
                     self.pending.insert(request.message_id);
                     next += 1;
                 }
-                let message_id = *inflight.keys().next().expect("a request is pending");
+                let message_id = Self::next_inflight_id(&inflight)?;
                 let Some(pdu) = self.read_request_pdu(message_id, awaiting.is_some()).await? else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
@@ -2170,6 +2165,38 @@ impl Association {
             0 => 64,
             finite => usize::from(finite).min(64),
         }
+    }
+
+    /// One message id to wait on, for the batch loops.
+    ///
+    /// Every caller runs this inside `while next < len || !inflight.is_empty()`
+    /// with `window() >= 1`, so `inflight` cannot be empty here. The check is
+    /// kept as a typed error rather than `expect`: a stall in a batch should
+    /// surface as a protocol error on the association, not a panic in a caller
+    /// that has no way to recover.
+    fn next_inflight_id<K, V, S>(inflight: &std::collections::HashMap<K, V, S>) -> Result<K>
+    where
+        K: Copy,
+        S: std::hash::BuildHasher,
+    {
+        inflight
+            .keys()
+            .next()
+            .copied()
+            .ok_or_else(|| NetworkError::protocol("batch stalled with no request in flight"))
+    }
+
+    /// Turns a batch's `Vec<Option<_>>` into the response list.
+    ///
+    /// The loops only exit once every request was answered, so a `None` here is
+    /// a broken invariant — reported, not `expect`ed.
+    fn collected_batch<T>(responses: Vec<Option<T>>) -> Result<Vec<T>> {
+        responses
+            .into_iter()
+            .map(|response| {
+                response.ok_or_else(|| NetworkError::protocol("a batch request never completed"))
+            })
+            .collect()
     }
     /// Runs a C-FIND and returns every match plus the terminal response (§11.4).
     ///
@@ -3320,6 +3347,26 @@ impl Association {
 #[cfg(test)]
 mod mixed_response_tests {
     use super::*;
+
+    #[test]
+    fn a_stalled_batch_reports_a_protocol_error_instead_of_panicking() {
+        // Every batch loop guards `if next < len || !inflight.is_empty()`, so an
+        // empty map is a broken invariant; it must surface as an error on the
+        // association rather than abort the caller's process.
+        let empty: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+        let error = Association::next_inflight_id(&empty).unwrap_err();
+        assert!(matches!(error, NetworkError::Protocol(_)), "{error:?}");
+
+        let one = std::collections::HashMap::from([(9u16, 0usize)]);
+        assert_eq!(Association::next_inflight_id(&one).unwrap(), 9);
+    }
+
+    #[test]
+    fn an_unanswered_batch_request_is_a_protocol_error() {
+        assert!(Association::collected_batch::<u8>(vec![Some(1), Some(2)]).is_ok());
+        let error = Association::collected_batch(vec![Some(1u8), None]).unwrap_err();
+        assert!(matches!(error, NetworkError::Protocol(_)), "{error:?}");
+    }
 
     fn pending(kind: crate::batch::RequestKind) -> MixedPending {
         MixedPending {
