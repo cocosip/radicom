@@ -77,20 +77,17 @@ impl HostedServerConfig {
 
     /// Validates the AE title (PS3.5: ≤16 printable chars, no leading/trailing
     /// space). Returns the offending reason on failure.
+    ///
+    /// Reuses the wire-level rule the SCU applies to its own titles, so the two
+    /// sides of the library cannot disagree about what a legal AE title is.
     fn validate(&self) -> Result<()> {
         let ae = &self.ae_title;
-        if ae.is_empty() || ae.len() > 16 {
-            return Err(NetworkError::protocol("AE title must be 1..=16 characters"));
-        }
         if ae.starts_with(' ') || ae.ends_with(' ') {
             return Err(NetworkError::protocol(
                 "AE title must not have leading/trailing spaces",
             ));
         }
-        if !ae.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
-            return Err(NetworkError::protocol("AE title must be printable ASCII"));
-        }
-        Ok(())
+        crate::pdu::validate_ae_title(ae)
     }
 }
 

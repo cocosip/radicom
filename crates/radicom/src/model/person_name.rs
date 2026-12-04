@@ -86,12 +86,23 @@ impl PersonName {
 
     /// Case-insensitive comparison of every component in every group
     /// (fo-dicom `PersonName.HaveSameContent`).
+    ///
+    /// Comparison folds case per character (Unicode, matching fo-dicom's
+    /// `ToLower`) without building a lowercase copy of every component.
     pub fn have_same_content(a: &PersonName, b: &PersonName) -> bool {
+        let same = |x: Option<&str>, y: Option<&str>| -> bool {
+            match (x, y) {
+                (Some(x), Some(y)) => x
+                    .chars()
+                    .flat_map(char::to_lowercase)
+                    .eq(y.chars().flat_map(char::to_lowercase)),
+                (None, None) => true,
+                _ => false,
+            }
+        };
         for g in 0..3 {
             for c in 0..5 {
-                let x = a.component(g, c).map(str::to_lowercase);
-                let y = b.component(g, c).map(str::to_lowercase);
-                if x != y {
+                if !same(a.component(g, c), b.component(g, c)) {
                     return false;
                 }
             }

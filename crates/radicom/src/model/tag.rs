@@ -82,6 +82,13 @@ impl Tag {
         self.group & 1 == 1
     }
 
+    /// True for a group length element `(gggg,0000)` (PS3.5 §7.2), which the
+    /// JSON and XML writers strip at every level.
+    #[inline]
+    pub const fn is_group_length(&self) -> bool {
+        self.element == 0x0000
+    }
+
     /// True for a private creator slot: odd group, `0x0010 <= element <= 0x00FF`.
     pub const fn is_private_creator_slot(&self) -> bool {
         self.is_private() && self.element >= 0x0010 && self.element <= 0x00FF

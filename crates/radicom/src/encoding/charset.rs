@@ -68,10 +68,15 @@ static REGISTRY: Lazy<RwLock<HashMap<String, &'static Encoding>>> = Lazy::new(||
 /// Term matching is case/space/punctuation tolerant: `iso-ir 192`,
 /// `ISO_IR192` and `ISO IR 192` all hit (ENC-01 tolerance).
 fn normalize_term(term: &str) -> String {
-    term.chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '_'))
-        .map(|c| c.to_ascii_uppercase())
-        .collect()
+    // The filtered result is never longer than its input, so one allocation of
+    // the upper bound replaces the collect's growth reallocations.
+    let mut out = String::with_capacity(term.len());
+    out.extend(
+        term.chars()
+            .filter(|c| !matches!(c, ' ' | '-' | '_'))
+            .map(|c| c.to_ascii_uppercase()),
+    );
+    out
 }
 
 /// Calls `f` with the normalized term, using a small stack buffer for the
@@ -103,6 +108,12 @@ pub fn register_charset(term: &str, encoding_name: &str) -> Result<(), Error> {
         .write()
         .expect("registry lock")
         .insert(normalize_term(term), enc);
+    tracing::debug!(
+        target: crate::logging::targets::ENCODING,
+        term,
+        encoding_name,
+        "character set registered"
+    );
     Ok(())
 }
 

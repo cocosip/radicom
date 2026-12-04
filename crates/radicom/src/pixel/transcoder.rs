@@ -346,7 +346,10 @@ impl Transcoder {
                 Err(crate::pixel::pixel_err(message))
             }
             Some(message) => {
-                tracing::warn!("{message}; reading anyway (compatible mode)");
+                tracing::warn!(
+                    target: crate::logging::targets::CODEC,
+                    "{message}; reading anyway (compatible mode)"
+                );
                 Ok(())
             }
             None => Ok(()),

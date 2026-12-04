@@ -124,7 +124,7 @@ mod tracing_metrics {
     use super::MetricsCollector;
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    const TARGET: &str = "radicom::network";
+    const TARGET: &str = crate::LOG_TARGET;
 
     #[derive(Debug, Default)]
     pub struct TracingMetrics {

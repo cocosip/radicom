@@ -59,6 +59,11 @@
 //! }
 //! ```
 
+/// The `tracing` target every event of this crate is emitted on, so a
+/// subscriber filters the whole crate with `radicom::network=debug`
+/// ([`radicom::logging::targets::NETWORK`]).
+pub const LOG_TARGET: &str = radicom::logging::targets::NETWORK;
+
 pub mod assembler;
 pub mod association;
 pub mod batch;

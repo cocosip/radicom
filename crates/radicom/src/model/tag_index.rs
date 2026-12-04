@@ -1,8 +1,9 @@
 //! Tag interning index (TAG-04; docs/architecture.md §1).
 //!
-//! Reuses interned instances for known tags so the parser and AT elements
-//! avoid per-element allocations. Unknown tags are constructed fresh and
-//! are not inserted (mirrors fo-dicom's read-only intern table).
+//! `Tag` holds no allocation (`private_creator: None` for a public tag), so a
+//! freshly constructed tag is already as cheap as an interned one: the reader
+//! builds one directly and this table has no production caller. It is kept as
+//! public API only, and its `Lazy` table is never built unless a caller asks.
 
 use crate::model::tag::Tag;
 use once_cell::sync::Lazy;

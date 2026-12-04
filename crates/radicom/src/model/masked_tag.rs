@@ -101,7 +101,7 @@ impl MaskedTag {
             if (gmask >> (i * 4)) & 0xF == 0 {
                 s.push('x');
             } else {
-                s.push_str(&format!("{nib:X}"));
+                s.push(char::from_digit(nib as u32, 16).expect("a nibble is a hex digit"));
             }
         }
         s.push(',');
@@ -110,7 +110,7 @@ impl MaskedTag {
             if (emask >> (i * 4)) & 0xF == 0 {
                 s.push('x');
             } else {
-                s.push_str(&format!("{nib:X}"));
+                s.push(char::from_digit(nib as u32, 16).expect("a nibble is a hex digit"));
             }
         }
         s.push(')');

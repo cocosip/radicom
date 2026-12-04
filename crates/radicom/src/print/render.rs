@@ -10,7 +10,7 @@
 //! so it is the cross-platform replacement for fo-dicom's GDI+ print extensions.
 
 use super::layout::LayoutCell;
-use super::models::{FilmBox, FilmSession};
+use super::models::{FilmBox, FilmSession, ImageBox};
 use super::presentation_lut::{PresentationLut, PresentationLutShape};
 use crate::error::{DataError, Error};
 use crate::pixel::Color32;
@@ -153,7 +153,26 @@ impl FilmBox {
         }
         // Parse/validate once: a malformed shape or truncated LUT fails the render.
         let cells = self.layout(margins);
+        // A CUSTOM format parses but has no closed-form grid, so its cell list is
+        // empty. Returning the blank film would be indistinguishable from a
+        // legitimately empty one (docs §10), so it fails like a missing format.
+        if cells.is_empty() {
+            return Err(Error::Data(DataError::Other {
+                message: "ImageDisplayFormat (2010,0010) has no renderable cells".into(),
+            }));
+        }
         let boxes = self.image_boxes();
+        // Index the boxes once instead of scanning the whole list per cell: the
+        // film has up to `cells × boxes` lookups and neither side is bounded by
+        // a small constant. The first box wins for a duplicated position, as
+        // `iter().find` did.
+        let mut by_position: std::collections::HashMap<u16, &ImageBox> =
+            std::collections::HashMap::new();
+        for image_box in &boxes {
+            if let Some(position) = image_box.position() {
+                by_position.entry(position).or_insert(image_box);
+            }
+        }
         let byte_lut = presentation_lut
             .table()
             .map(|table| std::array::from_fn(|gray| table.map_byte(gray as i32)));
@@ -161,8 +180,8 @@ impl FilmBox {
             // PS3.3 C.11.1: ImageBoxPosition selects the cell (1-based). Fall back
             // to list order when a box omits the attribute.
             let position = (index + 1) as u16;
-            let image_box = match boxes.iter().find(|b| b.position() == Some(position)) {
-                Some(b) => b,
+            let image_box = match by_position.get(&position) {
+                Some(b) => *b,
                 None => match boxes.get(index).filter(|b| b.position().is_none()) {
                     Some(b) => b,
                     None => {
@@ -302,6 +321,7 @@ fn apply_smoothing(image: &mut RawImage, smoothing: Option<&str>) {
             // like the rest of the print path, an unsupported value is a warning
             // rather than a failed film
             tracing::warn!(
+                target: crate::logging::targets::PRINT,
                 smoothing = other,
                 "unknown SmoothingType; printed unfiltered"
             );
@@ -1515,6 +1535,20 @@ mod tests {
             .render_to_image(10.0, RenderScale::default(), PrintDensity::Black)
             .expect_err("unparseable ImageDisplayFormat");
         assert!(error.to_string().contains("ImageDisplayFormat"), "{error}");
+    }
+
+    #[test]
+    fn rendering_a_custom_layout_errors_instead_of_a_blank_film() {
+        // `CUSTOM\1` parses but has no closed-form grid: its cell list is empty,
+        // so returning the blank film would be indistinguishable from a real one
+        // (docs §10), just like a missing format.
+        let mut film = FilmBox::new();
+        film.set_film_size("A4").unwrap();
+        film.set_image_display_format("CUSTOM\\1").unwrap();
+        let error = film
+            .render_to_image(10.0, RenderScale::default(), PrintDensity::Black)
+            .expect_err("CUSTOM has no renderable cells");
+        assert!(error.to_string().contains("no renderable cells"), "{error}");
     }
 
     #[test]

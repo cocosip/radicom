@@ -6,21 +6,15 @@
 //! (fo-dicom `NetworkManager.TryGetNetworkIdentifier`).
 
 /// Well-known print-related SOP class UIDs (PS3.4).
+///
+/// Thin re-exports of the generated constants (docs/architecture.md §2.1), so
+/// the table cannot drift from `radicom-dict`.
 pub mod uids {
-    /// Basic Film Session SOP Class.
-    pub const BASIC_FILM_SESSION: &str = "1.2.840.10008.5.1.1.1";
-    /// Basic Film Box SOP Class.
-    pub const BASIC_FILM_BOX: &str = "1.2.840.10008.5.1.1.2";
-    /// Basic Grayscale Image Box SOP Class.
-    pub const BASIC_GRAYSCALE_IMAGE_BOX: &str = "1.2.840.10008.5.1.1.4";
-    /// Basic Color Image Box SOP Class.
-    pub const BASIC_COLOR_IMAGE_BOX: &str = "1.2.840.10008.5.1.1.4.1";
-    /// Printer SOP Class.
-    pub const PRINTER: &str = "1.2.840.10008.5.1.1.16";
-    /// Basic Grayscale Print Management Meta SOP Class.
-    pub const BASIC_GRAYSCALE_PRINT_MANAGEMENT_META: &str = "1.2.840.10008.5.1.1.9";
-    /// Basic Color Print Management Meta SOP Class.
-    pub const BASIC_COLOR_PRINT_MANAGEMENT_META: &str = "1.2.840.10008.5.1.1.18";
+    pub use radicom::uids::{
+        BASIC_COLOR_IMAGE_BOX, BASIC_COLOR_PRINT_MANAGEMENT_META, BASIC_FILM_BOX,
+        BASIC_FILM_SESSION, BASIC_GRAYSCALE_IMAGE_BOX, BASIC_GRAYSCALE_PRINT_MANAGEMENT_META,
+        PRINTER,
+    };
 }
 
 /// Print Management Meta SOP ↔ sub SOP class mapping (UID-04).

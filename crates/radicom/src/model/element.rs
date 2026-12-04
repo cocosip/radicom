@@ -215,10 +215,13 @@ impl DicomElement {
         }
     }
 
-    /// Serializes the value: bytes pass through; strings encode as
-    /// lossy UTF-8 for now — the charset-aware encoder (ENC-01..03)
-    /// replaces this at the dataset serialization layer — then pad with
-    /// the VR's padding byte to even length.
+    /// Serializes the value as raw bytes: a byte-backed buffer passes through,
+    /// a string is UTF-8 encoded and padded with the VR's padding byte.
+    ///
+    /// **Never call this for a string VR on the write path**: it bypasses the
+    /// Specific Character Set and corrupts non-ASCII text. Dataset serialization
+    /// uses the charset-aware `io::writer::encode_value`; the only production
+    /// caller here is [`FromElement for SharedBuffer`], which rejects string VRs.
     pub fn encoded(&self) -> SharedBuffer {
         match &self.value {
             ElementValue::Bytes(b) => b.clone(),

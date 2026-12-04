@@ -10,12 +10,18 @@ use crate::io::file::DicomFile;
 use crate::model::dataset::Dataset;
 
 /// Categorized log targets. Use these in `tracing` macros via `target:`.
+///
+/// A `tracing` event without an explicit `target:` already carries its module
+/// path (`radicom::media::scanner`), which these prefixes cover, so a filter
+/// like `radicom::media=debug` works either way. Use the constants where a
+/// message crosses module boundaries or must not follow a refactor.
 pub mod targets {
     pub const NETWORK: &str = "radicom::network";
     pub const CODEC: &str = "radicom::codec";
     pub const IO: &str = "radicom::io";
     pub const ENCODING: &str = "radicom::encoding";
     pub const PRINT: &str = "radicom::print";
+    pub const MEDIA: &str = "radicom::media";
 }
 
 /// Log level for [`Dataset::write_to_log`] and [`DicomFile::write_to_log`].
@@ -174,5 +180,6 @@ mod tests {
         assert_eq!(targets::IO, "radicom::io");
         assert_eq!(targets::ENCODING, "radicom::encoding");
         assert_eq!(targets::PRINT, "radicom::print");
+        assert_eq!(targets::MEDIA, "radicom::media");
     }
 }

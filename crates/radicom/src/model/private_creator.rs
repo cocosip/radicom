@@ -26,13 +26,15 @@ impl PrivateCreator {
 
         static INTERNED: LazyLock<Mutex<HashMap<Arc<str>, Arc<PrivateCreator>>>> =
             LazyLock::new(|| Mutex::new(HashMap::new()));
-        let name: Arc<str> = Arc::from(name.as_ref());
+        let name = name.as_ref();
         let mut interned = INTERNED
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(creator) = interned.get(&name) {
+        // `Arc<str>: Borrow<str>`, so a hit needs no allocation
+        if let Some(creator) = interned.get(name) {
             return Arc::clone(creator);
         }
+        let name: Arc<str> = Arc::from(name);
         let creator = Arc::new(PrivateCreator(name.clone()));
         interned.insert(name, Arc::clone(&creator));
         creator

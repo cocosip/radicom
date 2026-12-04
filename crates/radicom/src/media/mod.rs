@@ -1400,7 +1400,7 @@ fn stitch(
         // a directory that *stores* links is worth the warning.
         if has_stored_links(dataset, &items) {
             tracing::warn!(
-                target: "radicom::media",
+                target: crate::logging::targets::MEDIA,
                 "DICOMDIR record offsets do not match the file layout; the directory hierarchy is flattened",
             );
         }

@@ -475,7 +475,7 @@ impl DicomClient {
             match association.release().await {
                 Ok(()) => self.emit(ClientEvent::AssociationReleased),
                 Err(error) => tracing::warn!(
-                    target: "radicom::network",
+                    target: crate::LOG_TARGET,
                     %error,
                     "association release was not confirmed",
                 ),

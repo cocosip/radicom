@@ -276,7 +276,7 @@ impl DicomWriter {
                 // A group whose only element is its group length still gets an
                 // entry (a length of zero), as the previous pass did.
                 let total = sums.entry(item.tag().group()).or_default();
-                if item.tag().element() != 0 {
+                if !item.tag().is_group_length() {
                     *total += measured.total;
                 }
             }
@@ -292,7 +292,7 @@ impl DicomWriter {
         };
         for (item, measured) in ds.items().zip(measured) {
             let g = item.tag().group();
-            let is_group_length = item.tag().element() == 0x0000;
+            let is_group_length = item.tag().is_group_length();
             if group != Some(g) {
                 group = Some(g);
                 // recalculate only a length that is present: a group without
@@ -546,7 +546,7 @@ impl DicomWriter {
                     total += leaf_len(&Tag::new(g, 0x0000), Vr::Ul, 4, syntax);
                 }
             }
-            if item.tag().element() == 0x0000 {
+            if item.tag().is_group_length() {
                 continue;
             }
             total += self.item_len(item, syntax, charset)?;
@@ -594,8 +594,7 @@ impl DicomWriter {
             }
             DicomItem::Sequence(seq) => {
                 let body = self.sequence_body_len(seq, syntax, charset)?;
-                let defined = (self.options.explicit_length_sequences && !seq.tag().is_private())
-                    || (seq.tag().is_private() && syntax.is_explicit_vr());
+                let defined = self.sequence_has_defined_length(seq, syntax);
                 if defined {
                     u32_length(seq.tag(), body)?;
                 }
@@ -718,7 +717,7 @@ pub fn remove_group_lengths(ds: &mut Dataset, first_level_only: bool) {
     }
     let tags: Vec<Tag> = ds
         .items()
-        .filter(|item| item.tag().element() == 0x0000)
+        .filter(|item| item.tag().is_group_length())
         .map(|item| item.tag().clone())
         .collect();
     for tag in tags {

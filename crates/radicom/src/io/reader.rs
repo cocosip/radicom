@@ -273,7 +273,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
     /// carry its private creator: without it a private element has no
     /// dictionary row and stays UN (RD-05).
     fn dictionary_vr(&self, tag: &Tag) -> Vr {
-        if tag.element() == 0x0000 {
+        if tag.is_group_length() {
             return Vr::Ul; // group length is always UL (T9 target)
         }
         let Some(entry) = crate::model::dictionary::dictionary().find_entry(tag) else {
@@ -492,9 +492,12 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         }
     }
 
-    /// Tag resolution: interning plus private creator binding (RD-05).
+    /// Tag resolution: private creator binding (RD-05).
+    ///
+    /// A `Tag` holds no allocation, so building one is cheaper than the intern
+    /// table lookup it used to go through (docs §1).
     fn resolve_tag(&mut self, group: u16, element: u16) -> Tag {
-        let tag = crate::model::tag_index::lookup_or_create(group, element);
+        let tag = Tag::new(group, element);
         if tag.is_private() && tag.private_creator().is_none() && element > 0x00FF {
             let block = (element >> 8) as u8;
             if let Some(creator) = self

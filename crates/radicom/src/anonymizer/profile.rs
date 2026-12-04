@@ -39,7 +39,10 @@ pub enum AnonOption {
 }
 
 impl AnonOption {
-    pub const ALL: [AnonOption; 11] = [
+    /// The number of options; every per-option table is sized with it.
+    pub const COUNT: usize = 11;
+
+    pub const ALL: [AnonOption; Self::COUNT] = [
         AnonOption::BasicProfile,
         AnonOption::RetainSafePrivate,
         AnonOption::RetainUids,
@@ -336,7 +339,7 @@ fn tag_bytes(mut key: u32) -> [u8; 9] {
 pub struct ProfileRow {
     pub pattern: TagPattern,
     /// `None` means the row leaves the tag untouched under that option.
-    pub actions: [Option<Action>; 11],
+    pub actions: [Option<Action>; AnonOption::COUNT],
 }
 
 impl ProfileRow {
@@ -378,7 +381,7 @@ struct ProfileInner {
     /// Per option: the resolved action of every tag the table names literally,
     /// in row order (the first matching row that has a cell for the option
     /// wins, exactly like the linear scan).
-    exact: [HashMap<u32, Action>; 11],
+    exact: [HashMap<u32, Action>; AnonOption::COUNT],
     /// All rows matching a literal tag in source order. Combination lookups
     /// choose the first of these rows with an action under the enabled flags.
     candidates: HashMap<u32, Vec<usize>>,
@@ -411,7 +414,7 @@ impl SecurityProfile {
                 continue;
             }
             let pattern = TagPattern::new(tag_pattern)?;
-            let mut actions = [None; 11];
+            let mut actions = [None; AnonOption::COUNT];
             for (slot, cell) in actions.iter_mut().zip(fields) {
                 *slot = Action::parse(cell);
             }
@@ -447,7 +450,7 @@ impl SecurityProfile {
             .map(|(index, _)| index)
             .collect();
 
-        let mut exact: [HashMap<u32, Action>; 11] = Default::default();
+        let mut exact: [HashMap<u32, Action>; AnonOption::COUNT] = Default::default();
         for (slot, option) in exact.iter_mut().zip(AnonOption::ALL) {
             for row in &rows {
                 let Some(action) = row.action_for(option) else {
@@ -639,7 +642,7 @@ mod tests {
             None
         );
 
-        let mut actions = [None; 11];
+        let mut actions = [None; AnonOption::COUNT];
         actions[AnonOption::BasicProfile as usize] = Some(Action::Remove);
         let extended = profile.with_row(ProfileRow {
             pattern: TagPattern::new("0010,0010").unwrap(),
