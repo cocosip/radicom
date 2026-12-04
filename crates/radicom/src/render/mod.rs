@@ -81,20 +81,14 @@ impl LutTable {
 
     fn from_elements(descriptor: &DicomElement, data: &DicomElement) -> Option<LutTable> {
         let desc = descriptor.value().as_buffer()?.data().ok()?;
-        if desc.len() < 6 {
-            return None;
-        }
         // The buffer is host order in memory (docs §9.1), so `ne` bytes.
         // PS3.3 C.11.2.1.1 Note 1: the first and third Values are always
-        // interpreted as unsigned, whatever the descriptor's VR.
-        let entries = u16::from_ne_bytes([desc[0], desc[1]]);
-        // The second Value's VR is US or SS and follows the input's signedness
-        // (C.11.2.1.1); the descriptor's VR says which one was used.
-        let first_mapped = match descriptor.vr() {
-            Vr::Ss => i16::from_ne_bytes([desc[2], desc[3]]) as i32,
-            _ => u16::from_ne_bytes([desc[2], desc[3]]) as i32,
-        };
-        let bits = u16::from_ne_bytes([desc[4], desc[5]]);
+        // interpreted as unsigned, whatever the descriptor's VR; the second
+        // Value's VR is US or SS and follows the input's signedness.
+        let words = crate::pixel::lut_descriptor::parse_lut_descriptor(&desc)?;
+        let entries = u16::try_from(words.count).unwrap_or(0);
+        let first_mapped = crate::pixel::lut_descriptor::first_mapped_i32(&words, descriptor.vr());
+        let bits = words.bits;
         if !matches!(bits, 8 | 16) {
             return None;
         }
@@ -837,11 +831,11 @@ fn window_from_pixel_value_range(dataset: &Dataset) -> Option<(f64, f64)> {
 
 /// Parses the first value of a numeric (DS/IS) attribute, tolerating the
 /// backslash-separated multi-value form.
-fn first_number(dataset: &Dataset, tag: Tag) -> Option<f64> {
+pub(crate) fn first_number(dataset: &Dataset, tag: Tag) -> Option<f64> {
     first_number_from_element(dataset.get_element(tag).ok()?)
 }
 
-fn first_number_from_element(element: &DicomElement) -> Option<f64> {
+pub(crate) fn first_number_from_element(element: &DicomElement) -> Option<f64> {
     // Numeric VRs (US/SS/UL/SL/FL/FD) are byte-backed; string VRs (IS/DS) hold
     // text. Read numeric first so US attributes like PixelPaddingValue work, then
     // fall back to the textual form.
@@ -1144,18 +1138,18 @@ impl RawImage {
     /// CRC32 the PNG format requires. PNG is grayscale because the render
     /// output is 8-bit luminance.
     pub fn to_png(&self) -> Vec<u8> {
-        // A colour image cannot be represented as grayscale without discarding
-        // the R/G channels; emit true-colour RGB rather than silently keeping
-        // only the blue channel.
-        if !self.pixels_are_gray() {
-            return self.to_png_rgb();
-        }
-        // build an 8-bit grayscale scanline buffer (1 channel)
+        // Build the grayscale scanline buffer optimistically: the "is every pixel
+        // grey" test and the luminance copy are one pass. A colour image cannot
+        // be represented as grayscale without discarding R/G, so it falls back to
+        // true-colour RGB (at most one discarded buffer).
         let mut raw = Vec::with_capacity((self.width * self.height + self.height) as usize);
         for y in 0..self.height {
             raw.push(0); // filter type 0 (None) per scanline
             for x in 0..self.width {
                 let i = ((y * self.width + x) * 4) as usize;
+                if self.bytes[i] != self.bytes[i + 1] || self.bytes[i + 1] != self.bytes[i + 2] {
+                    return self.to_png_rgb();
+                }
                 // BGRA → luminance is already the blue channel (B==G==R for gray)
                 raw.push(self.bytes[i]);
             }
@@ -1243,15 +1237,6 @@ impl RawImage {
         };
         std::fs::write(path, bytes)?;
         Ok(())
-    }
-
-    /// True when every pixel has equal R, G and B (so grayscale PNG is lossless).
-    fn pixels_are_gray(&self) -> bool {
-        self.bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|p| p[0] == p[1] && p[1] == p[2])
     }
 
     /// Wraps filtered scanlines in the PNG container with the given colour type.
@@ -2295,7 +2280,8 @@ fn render_rgb_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
 /// indexed by the normalised stored value, so a pixel costs one normalize and
 /// one indexed read.
 struct PaletteLut {
-    /// `1 << BitsAllocated` BGRA entries, indexed by the normalised value.
+    /// `1 << stored` BGRA entries (or `1 << BitsAllocated` when the depth
+    /// metadata is malformed), indexed by the normalised value.
     table: Vec<[u8; 4]>,
     depth: BitDepth,
 }
@@ -2325,10 +2311,15 @@ impl PaletteLut {
             s => s.min(bits),
         };
         let depth = BitDepth::new(bits, stored, pixel.high_bit(), false);
+        // `normalize` passes a raw value through when the depth metadata is
+        // malformed, so the table only shrinks to `1 << stored` when the
+        // normalised value is guaranteed to fit (docs §9.2).
+        let reachable = depth.normalize(u16::MAX) as usize;
+        let entries = (reachable + 1).max(1).min(1usize << bits);
         // PS3.3 C.7.6.3.1.5: input value v maps to entry (v - first_mapped), and
         // values outside the table clamp to the first/last entry.
         let black = crate::pixel::Color32::new(0, 0, 0);
-        let table = (0..(1usize << bits))
+        let table = (0..entries)
             .map(|value| {
                 let entry = value as i32 - first_mapped;
                 let color = if entry < 0 {
@@ -2399,8 +2390,16 @@ fn render_palette_frame(
             u16::from_ne_bytes([raw[i * 2], raw[i * 2 + 1]])
         };
         // The table spans the full allocated width, so every normalised value
-        // (including out-of-range metadata) has an entry.
-        bytes.extend_from_slice(&lut.table[depth.normalize(sample) as usize]);
+        // (including out-of-range metadata) finds one; a value past the last
+        // entry clamps to it.
+        let index = depth.normalize(sample) as usize;
+        let entry = lut
+            .table
+            .get(index)
+            .or_else(|| lut.table.last())
+            .copied()
+            .unwrap_or([0, 0, 0, 0xFF]);
+        bytes.extend_from_slice(&entry);
     }
     Ok(RawImage::new(width, height, bytes))
 }

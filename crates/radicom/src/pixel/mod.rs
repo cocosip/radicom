@@ -5,6 +5,7 @@
 //! elements other than the pixel-module tags it exposes as properties.
 
 pub mod codec;
+pub(crate) mod lut_descriptor;
 pub mod overlay;
 pub mod photometric;
 pub mod transcoder;
@@ -579,22 +580,11 @@ macro_rules! pixel_read_methods {
                 .as_buffer()
                 .ok_or_else(|| pixel_err("palette LUT descriptor holds no bytes"))?;
             let desc = descriptor.data()?;
-            if desc.len() < 6 {
-                return Err(pixel_err("palette LUT descriptor is shorter than 6 bytes"));
-            }
-            let entries = u16::from_ne_bytes([desc[0], desc[1]]);
-            // a descriptor count of 0 means 65536 entries (PS3.3 C.7.6.3.1.5)
-            let count = if entries == 0 {
-                65536usize
-            } else {
-                entries as usize
-            };
-            let first = [desc[2], desc[3]];
-            let first_mapped = match element.vr() {
-                Vr::Ss => i16::from_ne_bytes(first) as i32,
-                _ => u16::from_ne_bytes(first) as i32,
-            };
-            let bits = u16::from_ne_bytes([desc[4], desc[5]]);
+            let words = crate::pixel::lut_descriptor::parse_lut_descriptor(&desc)
+                .ok_or_else(|| pixel_err("palette LUT descriptor is shorter than 6 bytes"))?;
+            // PS3.3 C.7.6.3.1.5: the second value follows the descriptor's VR.
+            let first_mapped = crate::pixel::lut_descriptor::first_mapped_i32(&words, element.vr());
+            let (count, bits) = (words.count, words.bits);
             if !matches!(bits, 8 | 16) {
                 return Err(pixel_err(format!(
                     "palette LUT bits per entry {bits} is not 8 or 16"

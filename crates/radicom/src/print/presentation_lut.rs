@@ -71,29 +71,21 @@ impl PresentationLutTable {
             .as_buffer()
             .ok_or_else(|| data_error("Presentation LUT Descriptor is not byte-backed"))?
             .data()?;
-        if desc.len() < 6 {
-            return Err(data_error(
-                "Presentation LUT Descriptor is shorter than 3 US values",
-            ));
-        }
+        let words = crate::pixel::lut_descriptor::parse_lut_descriptor(&desc)
+            .ok_or_else(|| data_error("Presentation LUT Descriptor is shorter than 3 US values"))?;
         // PS3.3 C.11.4.1: all three descriptor values are always interpreted as
         // unsigned (the explicit VR used is always US), and a count of 0 means
         // 65536 entries.
-        let entries = u16::from_ne_bytes([desc[0], desc[1]]);
-        let count = if entries == 0 {
-            65536usize
-        } else {
-            entries as usize
-        };
+        let count = words.count;
         // "The second Value is the first input value mapped, and shall always be
         // 0." A nonzero value is a broken presentation LUT, not a usable shift.
-        let first_mapped = u16::from_ne_bytes([desc[2], desc[3]]) as i32;
+        let first_mapped = words.first_mapped as i32;
         if first_mapped != 0 {
             return Err(data_error(format!(
                 "Presentation LUT Descriptor first mapped value {first_mapped} is not 0"
             )));
         }
-        let bits = u16::from_ne_bytes([desc[4], desc[5]]);
+        let bits = words.bits;
         // "It shall be between 10 and 16 inclusive."
         if !(10..=16).contains(&bits) {
             return Err(data_error(format!(
