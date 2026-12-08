@@ -14,7 +14,7 @@ use super::models::{FilmBox, FilmSession, ImageBox};
 use super::presentation_lut::{PresentationLut, PresentationLutShape};
 use crate::error::{DataError, Error};
 use crate::pixel::Color32;
-use crate::render::{bilinear_bgra32, render_frame, RawImage};
+use crate::render::{bilinear_bgra32, nearest_bgra32, render_frame, RawImage};
 
 /// How dense to rasterise the film: pixels per millimetre on the printed page.
 #[derive(Debug, Clone, Copy)]
@@ -609,26 +609,6 @@ impl Canvas {
     fn into_raw_image(self) -> RawImage {
         RawImage::new(self.width, self.height, self.bytes)
     }
-}
-
-/// Nearest-neighbour BGRA resampling used by the DICOM `REPLICATE` mode.
-///
-/// Delegates to the render pipeline's kernel so `REPLICATE` and the image path
-/// cannot round a source coordinate differently.
-fn nearest_bgra32(
-    input: &[u8],
-    input_width: usize,
-    input_height: usize,
-    output_width: usize,
-    output_height: usize,
-) -> Vec<u8> {
-    crate::render::nearest_bgra32(
-        input,
-        input_width,
-        input_height,
-        output_width,
-        output_height,
-    )
 }
 
 #[cfg(test)]
