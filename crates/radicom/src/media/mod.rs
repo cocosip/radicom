@@ -1661,27 +1661,16 @@ fn skip_item(bytes: &[u8], header: usize, little_endian: bool) -> Option<usize> 
         if group == 0xFFFE {
             return None; // an item header where an element header belongs
         }
+        // One element-header parse for the whole module: `element_span` owns the
+        // long/short length field and the undefined-length sequence form, so this
+        // fallback scan cannot drift from the writer's `encoded_offsets` walk.
+        // A DICOMDIR is Explicit VR (PS3.10) regardless of the source byte order.
         let vr = [*bytes.get(cursor + 4)?, *bytes.get(cursor + 5)?];
-        let (length, body) = if has_long_length_field(&vr) {
-            (read_u32(bytes, cursor + 8, little_endian)?, cursor + 12)
-        } else {
-            let raw: [u8; 2] = bytes.get(cursor + 6..cursor + 8)?.try_into().ok()?;
-            let length = if little_endian {
-                u16::from_le_bytes(raw)
-            } else {
-                u16::from_be_bytes(raw)
-            };
-            (u32::from(length), cursor + 8)
-        };
-        cursor = if length == u32::MAX {
-            if &vr != b"SQ" {
-                return None; // only sequences may use the undefined length here
-            }
-            skip_sequence(bytes, body, little_endian)?
-        } else {
-            body.checked_add(length as usize)
-                .filter(|end| *end <= bytes.len())?
-        };
+        let (length, _body, end) = element_span(bytes, cursor, little_endian, true)?;
+        if length == u32::MAX && &vr != b"SQ" {
+            return None; // only sequences may use the undefined length here
+        }
+        cursor = end;
     }
     None
 }
