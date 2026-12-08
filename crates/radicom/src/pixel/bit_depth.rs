@@ -1,5 +1,10 @@
 //! `BitDepth`: allocated/stored/high-bit/signedness description (REND-06).
 //! Mirrors fo-dicom `Imaging.BitDepth`.
+//!
+//! Lives in `pixel` rather than `render` because the normalisation rule is
+//! mandatory for *every* raw-pixel reader (docs/architecture.md §10), including
+//! the icon path in `media`, which is compiled without the `render` feature.
+//! `render` re-exports it, so `render::BitDepth` keeps working.
 
 /// Describes how a pixel value is bit-packed (REND-06 `BitDepth`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,11 +62,6 @@ impl BitDepth {
         } else {
             (1i64 << self.stored) - 1
         }
-    }
-
-    /// The next power of two ≥ the allocated storage width (buffer size bucket).
-    pub fn next_power_of_two(&self) -> u32 {
-        (self.allocated.max(1) as u32).next_power_of_two()
     }
 
     /// Normalises a raw stored value to the low `stored` bits: left-align on the
@@ -126,13 +126,6 @@ mod tests {
         let d = BitDepth::new(8, 4, 3, false);
         assert_eq!(d.normalize(0xF0), 0);
         assert_eq!(d.normalize(0x0F), 0x0F);
-    }
-
-    #[test]
-    fn next_power_of_two_buckets_the_allocation() {
-        assert_eq!(BitDepth::new(8, 8, 7, false).next_power_of_two(), 8);
-        assert_eq!(BitDepth::new(12, 12, 11, false).next_power_of_two(), 16);
-        assert_eq!(BitDepth::new(16, 16, 15, false).next_power_of_two(), 16);
     }
 
     #[test]

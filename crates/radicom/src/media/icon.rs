@@ -84,34 +84,20 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
     let raw: &[u8] = raw_data.as_ref();
 
     // normalise high-bit padding so a 12-bit-in-16 source is not read at 16x
-    // magnitude (same rule as the render path; a small local copy because `render`
-    // is an optional feature and `media` is always compiled)
-    let high_bit = pixel.high_bit();
+    // magnitude. This is the render path's BitDepth::normalize, not a copy:
+    // docs/architecture.md §10 makes the rule mandatory for every raw-pixel
+    // reader, and BitDepth lives in `pixel` so `media` can reach it without the
+    // `render` feature.
+    let signed = pixel.pixel_representation() != 0;
     let stored = match pixel.bits_stored() {
         0 => bits,
         s => s.min(bits),
     };
-    let normalise = |v: u16| -> u16 {
-        if stored == 0 || stored > bits || high_bit >= bits {
-            return v;
-        }
-        // Drop any junk above the high bit first, or the left shift below moves
-        // it into the value (render::bit_depth::BitDepth::normalize, review #6).
-        let v = if high_bit + 1 >= 16 {
-            v
-        } else {
-            v & ((1u16 << (high_bit + 1)) - 1)
-        };
-        let up = bits - high_bit - 1;
-        let down = bits - stored;
-        v.checked_shl(up as u32)
-            .unwrap_or(0)
-            .wrapping_shr(down as u32)
-    };
+    let depth = crate::pixel::bit_depth::BitDepth::new(bits, stored, pixel.high_bit(), signed);
+    let normalise = |v: u16| depth.normalize(v);
     // decode samples to i32 values in the low `stored` bits, sign-extending when
     // the image is signed: (0028,0103) PixelRepresentation 1 means each stored
     // sample is two's complement, not a large unsigned number
-    let signed = pixel.pixel_representation() != 0;
     let expected = (width as usize) * (height as usize);
     // Only the frame's own samples matter; an element carrying padding or a
     // longer buffer must not stretch the icon's min/max. The range is collected

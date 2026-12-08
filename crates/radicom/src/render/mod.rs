@@ -24,13 +24,15 @@ use crate::model::vr::Vr;
 use crate::pixel::overlay::OverlayData;
 use crate::pixel::PixelDataRef;
 
-pub mod bit_depth;
+/// `BitDepth` lives in `pixel` (the normalisation rule is shared with `media`);
+/// `render::BitDepth` and `render::bit_depth` keep working through this
+/// re-export.
+pub use crate::pixel::bit_depth;
 pub mod color_table;
 pub mod geometry;
 pub mod icon;
 pub mod interpolation;
 pub mod math;
-pub mod pixel_converter;
 pub mod reconstruction;
 pub mod spatial;
 
@@ -42,12 +44,13 @@ pub use geometry::{
     FrameGeometryType, FrameOrientation,
 };
 pub use icon::IconImage;
-pub use interpolation::{bilinear_bgra32, bilinear_color24, bilinear_grayscale, nearest_grayscale};
+pub use interpolation::{
+    bilinear_bgra32, bilinear_color24, bilinear_grayscale, nearest_bgra32, nearest_grayscale,
+};
 pub use math::{
     BitList, Histogram, Interval, Line3, Matrix, MovingAverage, Orientation3, Plane3, Point2,
     Point3, Rect, Segment3, Slice3, Vector3,
 };
-pub use pixel_converter::reverse_bits;
 pub use reconstruction::{DicomGenerator, ImageData, Slice, Stack, StackType, VolumeData};
 pub use spatial::SpatialTransform;
 

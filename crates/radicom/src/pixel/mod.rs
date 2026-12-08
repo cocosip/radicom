@@ -4,6 +4,7 @@
 //! transcoder and the render module all go through it. It never mutates
 //! elements other than the pixel-module tags it exposes as properties.
 
+pub mod bit_depth;
 pub mod codec;
 pub(crate) mod lut_descriptor;
 pub mod overlay;
@@ -488,7 +489,11 @@ macro_rules! pixel_read_methods {
 
         /// Frames currently present: an absent element holds none, otherwise
         /// `(0028,0008)` (which reads as 1 when the tag is absent) is trusted.
-        #[allow(dead_code)] // used by PixelData::add_frame; unused in the read-only view
+        ///
+        /// This macro expands into both impls; only the writable `PixelData`
+        /// calls it (`add_frame`/`add_frame_buffer`), so the read-only
+        /// `PixelDataRef` expansion would trip the dead-code lint.
+        #[allow(dead_code)]
         fn stored_frame_count(&self) -> u32 {
             match self.dataset.item(&PIXEL_DATA) {
                 // A present-but-empty element (e.g. after `clear`) holds no
