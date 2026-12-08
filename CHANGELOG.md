@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- **BREAKING**: the `anonymize` Cargo feature is gone. It has been an empty no-op
+  (`anonymize = []`) since regex rules moved to their own `regex-rules` feature, so it never
+  gated anything: `radicom::anonymizer` is compiled unconditionally and needs no feature. A
+  dependency that still lists it must drop it — `radicom = { features = ["render", "anonymize"] }`
+  becomes `radicom = { features = ["render"] }`. No API was removed; only the feature name.
+
 ## [0.4.1] - 2026-12-08
 
 ### Added

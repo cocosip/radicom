@@ -3,15 +3,12 @@
 //! Criterion is not vendored in this workspace's offline cache, so this is a
 //! dependency-free `harness = false` binary timing the non-serialization hot
 //! paths: character-set encode/decode, deflate, transcoding, validation,
-//! DICOMDIR building/saving, directory scanning and on-demand large-value
-//! opening. Run with:
+//! DICOMDIR building/saving, directory scanning, on-demand large-value
+//! opening and anonymization. Run with:
 //!
 //! ```text
 //! cargo bench -p radicom --all-features
 //! ```
-//!
-//! `anonymize` only runs with the `anonymize` feature (included in
-//! `--all-features`).
 
 use std::hint::black_box;
 use std::sync::Arc;
@@ -104,7 +101,6 @@ fn main() {
     dicomdir();
     scan();
     on_demand_open();
-    #[cfg(feature = "anonymize")]
     anonymize();
 }
 
@@ -325,7 +321,6 @@ fn on_demand_open() {
     let _ = std::fs::remove_file(&path);
 }
 
-#[cfg(feature = "anonymize")]
 fn anonymize() {
     use radicom::anonymizer::Anonymizer;
 

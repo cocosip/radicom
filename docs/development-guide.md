@@ -153,9 +153,8 @@ binaries using `std::time::Instant`:
 | `crates/radicom-json/benches/json.rs` | dataset_to_json, json_to_dataset, json_roundtrip | `cargo bench -p radicom-json` |
 | `crates/radicom-network/benches/throughput.rs` | loopback C-STORE MiB/s (memory and spool sinks) | `cargo bench -p radicom-network` |
 
-`workflows.rs` is feature-gated: the anonymize row only runs with `--all-features`. `core.rs` benchmarks
-`from_bytes`; the file `open()` path is measured separately because on-demand windows make it a
-different code path.
+`core.rs` benchmarks `from_bytes`; the file `open()` path is measured separately because on-demand
+windows make it a different code path.
 
 ### 3.9 Coverage
 

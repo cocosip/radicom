@@ -104,18 +104,18 @@ Optional features of `radicom`:
 | Feature | Enables |
 |---|---|
 | `render` | The image rendering pipeline (`radicom::render`) |
-| `anonymize` | Compatibility feature; `radicom::anonymizer` is available without it |
 
 ```toml
-radicom = { version = "0.4.1", features = ["render", "anonymize"] }
+radicom = { version = "0.4.1", features = ["render"] }
 ```
+
+Anonymization (`radicom::anonymizer`) is always compiled in and needs no feature.
 
 Other workspace features:
 
 | Crate | Feature | Enables |
 |---|---|---|
 | `radicom` | `render` | Rendering pipeline, image output helpers |
-| `radicom` | `anonymize` | Compatibility feature; anonymization is always available |
 | `radicom` | `regex-rules` | Regex variants of match/transform rules (brings `regex`) |
 | `radicom-network` | `tls` | rustls TLS transport (PEM certificates/keys) |
 | `radicom-network` | `otel` | OpenTelemetry-style `tracing` metric convention helpers |
@@ -692,8 +692,6 @@ The workspace ships four dependency-free benchmark binaries (`harness = false`, 
 | `crates/radicom/benches/workflows.rs` | charset encode/decode (UTF-8 + ISO 2022), deflate, uncompressed transcoding, validation, DICOMDIR build/save, directory scan, on-demand open, anonymize | `cargo bench -p radicom --all-features` |
 | `crates/radicom-json/benches/json.rs` | `dataset_to_json`, `json_to_dataset`, JSON round-trip | `cargo bench -p radicom-json` |
 | `crates/radicom-network/benches/throughput.rs` | loopback C-STORE throughput (`Memory` and `SpoolToTemp` sinks) | `cargo bench -p radicom-network` |
-
-The `workflows.rs` anonymize row only runs with `--all-features`.
 
 Compile-check all targets without running them:
 

@@ -35,7 +35,6 @@ render = []
 # the anonymizer's profile matcher is the hand-rolled subset in
 # anonymizer/profile.rs (review §3.6).
 regex-rules = ["dep:regex"]
-anonymize = []
 
 [dev-dependencies]
 tracing-core = { version = "0.1", default-features = false }
