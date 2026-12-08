@@ -1,4 +1,4 @@
-//! C-FIND (SRV-04; docs/architecture.md §11).
+//! C-FIND (SRV-04).
 //!
 //! A C-FIND carries an Identifier dataset (the query keys) and is answered by
 //! zero or more Pending responses, each with its own Identifier, followed by
@@ -16,15 +16,20 @@ use radicom::model::vr::Vr;
 /// Query/Retrieve level (0008,0052).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryRetrieveLevel {
+    /// Patient-level query.
     Patient,
+    /// Study-level query; the usual level for a Q/R client.
     Study,
+    /// Series-level query.
     Series,
+    /// Image-level (instance) query.
     Image,
     /// Modality worklist (not a Q/R level, but the same mechanism).
     Worklist,
 }
 
 impl QueryRetrieveLevel {
+    /// The uppercase `(0008,0052)` value for this level.
     pub fn as_str(self) -> &'static str {
         match self {
             QueryRetrieveLevel::Patient => "PATIENT",
@@ -35,6 +40,7 @@ impl QueryRetrieveLevel {
         }
     }
 
+    /// Parses a `(0008,0052)` value, ignoring case and surrounding spaces.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_uppercase().as_str() {
             "PATIENT" => Some(QueryRetrieveLevel::Patient),
@@ -46,7 +52,7 @@ impl QueryRetrieveLevel {
         }
     }
 
-    /// The SOP class this level queries under (§11.4).
+    /// The SOP class this level queries under.
     pub fn sop_class(self, root: QueryRoot) -> &'static str {
         use crate::association::sop_class as sc;
         match (root, self) {
@@ -56,7 +62,7 @@ impl QueryRetrieveLevel {
         }
     }
 
-    /// The retrieve SOP class for this level (§11.4).
+    /// The retrieve SOP class for this level.
     ///
     /// A worklist is query-only, so it has no retrieve model.
     pub fn retrieve_sop_class(
@@ -77,26 +83,28 @@ impl QueryRetrieveLevel {
         Some(pair)
     }
 
-    /// The C-MOVE SOP class for this level (§11.4).
+    /// The C-MOVE SOP class for this level.
     pub fn move_sop_class(self, root: QueryRoot) -> Option<&'static str> {
         self.retrieve_sop_class(root, RetrieveService::Move)
     }
 
-    /// The C-GET SOP class for this level (§11.4).
+    /// The C-GET SOP class for this level.
     pub fn get_sop_class(self, root: QueryRoot) -> Option<&'static str> {
         self.retrieve_sop_class(root, RetrieveService::Get)
     }
 }
 
-/// Which Q/R information model the query uses (§11.4).
+/// Which Q/R information model the query uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QueryRoot {
+    /// The Patient Root query/retrieve information model.
     Patient,
+    /// The Study Root query/retrieve information model, the default.
     #[default]
     Study,
 }
 
-/// The retrieve service a request belongs to (§11.4).
+/// The retrieve service a request belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetrieveService {
     /// C-GET: instances come back on the *same* association.
@@ -155,13 +163,14 @@ const WORKLIST_KEYS: &[(u16, u16, Vr)] = &[
     (0x0040, 0x1001, Vr::Sh), // Requested Procedure ID
 ];
 
-/// A C-FIND request (§11.4).
+/// A C-FIND request.
 #[derive(Debug, Clone)]
 pub struct CFindRequest {
     /// Message ID; zero asks high-level send APIs to allocate one.
     pub message_id: u16,
     /// The abstract syntax the query runs under, derived from level + root.
     pub sop_class_uid: String,
+    /// The requested `(0000,0700) Priority`; constructors use Medium.
     pub priority: crate::dimse::Priority,
     /// The Identifier: matching keys with values, return keys empty.
     pub identifier: Dataset,
@@ -226,7 +235,7 @@ impl CFindRequest {
     /// Sets a matching key to `value` (creates the element if absent).
     ///
     /// Prefer [`Self::with_tag`]: a raw `(group, element)` pair bypasses the
-    /// dictionary and is the pattern docs/architecture.md §2.1 forbids.
+    /// dictionary lookup.
     pub fn with_key(mut self, group: u16, element: u16, vr: Vr, value: impl Into<String>) -> Self {
         self.identifier
             .insert_str(Tag::new(group, element), vr, value);
@@ -277,22 +286,28 @@ fn level_keys(level: QueryRetrieveLevel) -> &'static [(u16, u16, Vr)] {
     }
 }
 
-/// A C-FIND response (§11.4).
+/// A C-FIND response.
 #[derive(Debug, Clone)]
 pub struct CFindResponse {
+    /// `(0000,0120) Message ID Being Responded To` copied from the request.
     pub message_id_being_responded_to: u16,
     /// The abstract syntax echoed in optional `(0000,0002)`; empty means absent
     /// (PS3.7 Table 9.3-4).
     pub affected_sop_class_uid: String,
+    /// The status code: Pending for a match, then Success or a failure code.
     pub status: u16,
     /// Present on Pending responses: one matching item.
     pub identifier: Option<Dataset>,
     /// Local bookkeeping only: a C-FIND-RSP carries no sub-operation counters
     /// (PS3.7 Table 9.3-4 lists none), so these are never written to the wire.
     pub remaining: u16,
+    /// Local count of matches, reported by the terminal success response.
     pub completed: u16,
+    /// Local count of failed matches; never written to the wire.
     pub failed: u16,
+    /// Local count of matches reported as warnings; never written to the wire.
     pub warning: u16,
+    /// `(0000,0902) Error Comment`, only set for failures and capped at LO.
     pub error_comment: Option<String>,
 }
 
@@ -347,6 +362,7 @@ impl CFindResponse {
         self.state() == StatusState::Pending
     }
 
+    /// Classifies the status code into success, pending, cancel or failure.
     pub fn state(&self) -> StatusState {
         crate::dimse::classify(self.status)
     }
@@ -367,6 +383,7 @@ impl CFindResponse {
         command
     }
 
+    /// Parses a response, requiring Status and an Identifier exactly on Pending.
     pub fn from_command(command: &Command, identifier: Option<Dataset>) -> Result<Self> {
         if command.field != CommandField::CFindRsp {
             return Err(NetworkError::protocol("not a C-FIND response"));
@@ -759,7 +776,7 @@ mod tests {
     }
 
     /// The provider stream contract: items come as Pending, then exactly one
-    /// terminal response (§11.4). The engine loop driving it lives in `server`.
+    /// terminal response. The engine loop driving it lives in `server`.
     #[tokio::test]
     async fn provider_stream_yields_items_then_one_terminal_response() {
         let provider = FixedProvider {

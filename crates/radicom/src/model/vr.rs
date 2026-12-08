@@ -1,4 +1,4 @@
-//! Value Representation (VR-01, VR-02; docs/architecture.md §2).
+//! Value Representation (VR-01, VR-02).
 
 use crate::error::{DataError, Error};
 
@@ -11,43 +11,81 @@ use crate::error::{DataError, Error};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Vr {
+    /// AE: Application Entity, a short name of an entity.
     Ae,
+    /// AS: Age String, `nnnD`, `nnnW`, `nnnM` or `nnnY`.
     As,
+    /// AT: Attribute Tag, one 32-bit tag.
     At,
+    /// CS: Code String, an enumerated code.
     Cs,
+    /// DA: Date, `YYYYMMDD`.
     Da,
+    /// DS: Decimal String.
     Ds,
+    /// DT: Date Time.
     Dt,
+    /// FD: Floating Point Double, 64-bit.
     Fd,
+    /// FL: Floating Point Single, 32-bit.
     Fl,
+    /// IS: Integer String.
     Is,
+    /// LO: Long String, up to 64 characters.
     Lo,
+    /// LT: Long Text, up to 10 240 characters.
     Lt,
+    /// OB: Other Byte, byte-oriented binary data.
     Ob,
+    /// OD: Other Double, 64-bit floats.
     Od,
+    /// OF: Other Float, 32-bit floats.
     Of,
+    /// OL: Other Long, 32-bit words.
     Ol,
+    /// OV: Other Very Long, 64-bit words.
     Ov,
+    /// OW: Other Word, 16-bit words.
     Ow,
+    /// PN: Person Name.
     Pn,
+    /// SH: Short String, up to 16 characters.
     Sh,
+    /// SL: Signed Long, a 32-bit integer.
     Sl,
+    /// SQ: Sequence of items.
     Sq,
+    /// SS: Signed Short, a 16-bit integer.
     Ss,
+    /// ST: Short Text, up to 1024 characters.
     St,
+    /// SV: Signed Very Long, a 64-bit integer.
     Sv,
+    /// TM: Time of day.
     Tm,
+    /// UC: Unlimited Characters.
     Uc,
+    /// UI: Unique Identifier.
     Ui,
+    /// UL: Unsigned Long, a 32-bit integer.
     Ul,
+    /// UN: Unknown, raw bytes.
     Un,
+    /// UR: Universal Resource Identifier.
     Ur,
+    /// US: Unsigned Short, a 16-bit integer.
     Us,
+    /// UT: Unlimited Text.
     Ut,
+    /// UV: Unsigned Very Long, a 64-bit integer.
     Uv,
+    /// Item marker opening a sequence item; internal, never serialized.
     Item,
+    /// Item Delimitation Item marker; internal, never serialized.
     ItemDelim,
+    /// Sequence Delimitation Item marker; internal, never serialized.
     SeqDelim,
+    /// Placeholder for an element whose VR is unknown in implicit-VR context.
     Implicit,
 }
 
@@ -94,6 +132,7 @@ impl Vr {
         }
     }
 
+    /// True for the text VRs, whose value is stored as a string.
     #[inline]
     pub const fn is_string(self) -> bool {
         matches!(
@@ -167,7 +206,7 @@ impl Vr {
         )
     }
 
-    /// Value padding byte (spec §2 "pad").
+    /// Value padding byte (spec "pad").
     #[inline]
     pub const fn padding(self) -> u8 {
         if matches!(self, Vr::Ui) {
@@ -185,7 +224,7 @@ impl Vr {
         matches!(self, Vr::Ss | Vr::Sl | Vr::Sv)
     }
 
-    /// Byte size of one value unit (spec §2 "unit"); 0 for SQ and the
+    /// Byte size of one value unit (spec "unit"); 0 for SQ and the
     /// internal VRs.
     #[inline]
     pub const fn unit_size(self) -> usize {
@@ -202,7 +241,7 @@ impl Vr {
         }
     }
 
-    /// Unit size used for endianness conversion (spec §2 "swap"): AT
+    /// Unit size used for endianness conversion (spec "swap"): AT
     /// swaps its two 2-byte components; everything else matches
     /// [`Vr::unit_size`].
     #[inline]
@@ -350,7 +389,7 @@ pub(crate) fn format_ds(value: f64) -> String {
 mod tests {
     use super::*;
 
-    /// The authoritative attribute table from docs/architecture.md §2, asserted as one
+    /// The authoritative attribute table, asserted as one
     /// golden matrix over every standard VR: (code, string, charset, len16,
     /// pad, unit, swap).
     #[test]

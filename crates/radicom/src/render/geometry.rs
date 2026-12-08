@@ -1,5 +1,4 @@
-//! Frame geometry: image↔patient transforms and orientation (REND-08;
-//! docs/architecture.md §10).
+//! Frame geometry: image↔patient transforms and orientation (REND-08).
 //!
 //! Mirrors fo-dicom `Imaging/FrameGeometry`: derives row/column unit vectors and
 //! the normal (row × column), the four image corners, an image↔patient
@@ -17,17 +16,24 @@ use crate::model::tag::Tag;
 /// The dominant plane of a frame (fo-dicom `FrameOrientation`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameOrientation {
+    /// No dominant plane: orientation data is missing or the normal is zero.
     None,
+    /// Normal nearest the patient Z axis.
     Axial,
+    /// Normal nearest the patient X axis.
     Sagittal,
+    /// Normal nearest the patient Y axis.
     Coronal,
 }
 
 /// How much geometry a frame carries (fo-dicom `FrameGeometryType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameGeometryType {
+    /// No usable geometry: spacing or orientation is missing.
     None,
+    /// 2D geometry: spacing known, axes left at their defaults.
     Plane,
+    /// 3D geometry: position and orientation are both present.
     Volume,
 }
 
@@ -76,7 +82,7 @@ impl FrameGeometry {
         let functional = FunctionalGroupValues::new(dataset, frame);
         let functional_string = |tag| functional.element(tag)?.get::<String>(None).ok();
 
-        // spacing: top-level ImagerPixelSpacing, PixelSpacing, Nominal... , then
+        // spacing: top-level ImagerPixelSpacing, PixelSpacing, Nominal..., then
         // the flattened functional-group values (row, column order in each pair).
         let (spacing_between_rows, spacing_between_columns) =
             read_pair(dataset.try_get_str(Tag::IMAGER_PIXEL_SPACING))
@@ -186,10 +192,12 @@ impl FrameGeometry {
         FrameGeometryType::Volume
     }
 
+    /// How much geometry this frame carries.
     pub fn geometry_type(&self) -> FrameGeometryType {
         self.geometry_type
     }
 
+    /// True unless the geometry type is [`FrameGeometryType::None`].
     pub fn has_geometry_data(&self) -> bool {
         self.geometry_type != FrameGeometryType::None
     }
@@ -204,38 +212,47 @@ impl FrameGeometry {
         self.height
     }
 
+    /// The dominant plane of the frame normal.
     pub fn orientation(&self) -> FrameOrientation {
         self.orientation
     }
 
+    /// (0020,0052) Frame of Reference UID, empty when absent.
     pub fn frame_of_reference_uid(&self) -> &str {
         &self.frame_of_reference_uid
     }
 
+    /// Row direction cosine in patient space, the first (0020,0037) triplet.
     pub fn direction_row(&self) -> Vector3 {
         self.direction_row
     }
 
+    /// Column direction cosine in patient space, the second (0020,0037) triplet.
     pub fn direction_column(&self) -> Vector3 {
         self.direction_column
     }
 
+    /// Normal, the cross product of row and column directions; zero without orientation.
     pub fn direction_normal(&self) -> Vector3 {
         self.direction_normal
     }
 
+    /// Patient-space (0020,0032) position of the top-left pixel corner, in mm.
     pub fn point_top_left(&self) -> Point3 {
         self.point_top_left
     }
 
+    /// Patient-space position of the top-right corner, in mm.
     pub fn point_top_right(&self) -> Point3 {
         self.point_top_right
     }
 
+    /// Patient-space position of the bottom-left corner, in mm.
     pub fn point_bottom_left(&self) -> Point3 {
         self.point_bottom_left
     }
 
+    /// Patient-space position of the bottom-right corner, in mm.
     pub fn point_bottom_right(&self) -> Point3 {
         self.point_bottom_right
     }

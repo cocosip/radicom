@@ -1,4 +1,4 @@
-//! Geometry and statistics primitives (REND-11; docs/architecture.md §10).
+//! Geometry and statistics primitives (REND-11).
 //!
 //! Mirrors fo-dicom `Imaging/Mathematics`: `Point2`/`Point3`/`Vector3`, an
 //! integer `Matrix`, `Rect`, `Interval`, `Histogram`, `BitList` and
@@ -8,13 +8,17 @@
 /// A 2D point / vector with `f64` coordinates (fo-dicom `Point2<T>`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point2 {
+    /// X coordinate.
     pub x: f64,
+    /// Y coordinate.
     pub y: f64,
 }
 
 impl Point2 {
+    /// The origin, `(0, 0)`.
     pub const ORIGIN: Point2 = Point2 { x: 0.0, y: 0.0 };
 
+    /// Builds the point from its components.
     pub fn new(x: f64, y: f64) -> Self {
         Point2 { x, y }
     }
@@ -28,18 +32,23 @@ impl Point2 {
 /// A 3D point with `f64` coordinates (fo-dicom `Point3<T>`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point3 {
+    /// X coordinate.
     pub x: f64,
+    /// Y coordinate.
     pub y: f64,
+    /// Z coordinate.
     pub z: f64,
 }
 
 impl Point3 {
+    /// The origin, `(0, 0, 0)`.
     pub const ORIGIN: Point3 = Point3 {
         x: 0.0,
         y: 0.0,
         z: 0.0,
     };
 
+    /// Builds the point from its components.
     pub fn new(x: f64, y: f64, z: f64) -> Self {
         Point3 { x, y, z }
     }
@@ -69,33 +78,41 @@ impl Point3 {
 /// (fo-dicom `Vector3<T>`: length, normalize, dot, cross).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Vector3 {
+    /// X component.
     pub x: f64,
+    /// Y component.
     pub y: f64,
+    /// Z component.
     pub z: f64,
 }
 
 impl Vector3 {
+    /// The zero vector.
     pub const ZERO: Vector3 = Vector3 {
         x: 0.0,
         y: 0.0,
         z: 0.0,
     };
+    /// Unit vector along +X.
     pub const AXIS_X: Vector3 = Vector3 {
         x: 1.0,
         y: 0.0,
         z: 0.0,
     };
+    /// Unit vector along +Y.
     pub const AXIS_Y: Vector3 = Vector3 {
         x: 0.0,
         y: 1.0,
         z: 0.0,
     };
+    /// Unit vector along +Z.
     pub const AXIS_Z: Vector3 = Vector3 {
         x: 0.0,
         y: 0.0,
         z: 1.0,
     };
 
+    /// Builds the vector from its components.
     pub fn new(x: f64, y: f64, z: f64) -> Self {
         Vector3 { x, y, z }
     }
@@ -201,11 +218,14 @@ impl Vector3 {
 /// An infinite line: a point and a direction vector (fo-dicom `Line3`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Line3 {
+    /// A point on the line.
     pub point: Point3,
+    /// The line's direction; not required to be unit length.
     pub vector: Vector3,
 }
 
 impl Line3 {
+    /// Builds the line from a point and a direction vector.
     pub fn new(point: Point3, vector: Vector3) -> Self {
         Line3 { point, vector }
     }
@@ -241,11 +261,14 @@ impl Line3 {
 /// A line segment between two points (fo-dicom `Segment3`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Segment3 {
+    /// The start point.
     pub a: Point3,
+    /// The end point.
     pub b: Point3,
 }
 
 impl Segment3 {
+    /// Builds the segment from its two end points.
     pub fn new(a: Point3, b: Point3) -> Self {
         Segment3 { a, b }
     }
@@ -282,7 +305,9 @@ impl Segment3 {
 /// A plane: a unit normal and one point on it (fo-dicom `Plane3`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Plane3 {
+    /// Unit normal of the plane.
     pub normal: Vector3,
+    /// A point on the plane.
     pub point: Point3,
 }
 
@@ -334,15 +359,22 @@ impl Plane3 {
 /// column across rows, and their cross product is the slice normal.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Slice3 {
+    /// Patient-space position of sample (0,0).
     pub top_left: Point3,
+    /// Unit direction of increasing column index.
     pub row_direction: Vector3,
+    /// Unit direction of increasing row index.
     pub column_direction: Vector3,
+    /// Number of rows.
     pub rows: u32,
+    /// Number of columns.
     pub columns: u32,
+    /// In-plane sample spacing, in mm.
     pub spacing: f64,
 }
 
 impl Slice3 {
+    /// Builds the sample grid from its origin, directions and shape.
     pub fn new(
         top_left: Point3,
         row_direction: Vector3,
@@ -392,12 +424,16 @@ impl Slice3 {
 /// (increasing row index), `normal` is their cross product.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Orientation3 {
+    /// Unit direction along a row, i.e. increasing column index.
     pub row: Vector3,
+    /// Unit direction down a column, i.e. increasing row index.
     pub column: Vector3,
+    /// Unit normal, the cross product of `row` and `column`.
     pub normal: Vector3,
 }
 
 impl Orientation3 {
+    /// Builds an orientation from row and column directions, deriving the normal.
     pub fn new(row: Vector3, column: Vector3) -> Self {
         let row = row.normalize();
         let column = column.normalize();
@@ -453,9 +489,13 @@ impl Orientation3 {
 /// (fo-dicom `Rect<T>`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
+    /// X coordinate of the start corner.
     pub x: f64,
+    /// Y coordinate of the start corner.
     pub y: f64,
+    /// Width; never negative.
     pub width: f64,
+    /// Height; never negative.
     pub height: f64,
 }
 
@@ -486,11 +526,14 @@ impl Rect {
 /// A closed interval `[min, max]` (fo-dicom `Interval<T>`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Interval {
+    /// Lower bound, inclusive.
     pub min: f64,
+    /// Upper bound, inclusive.
     pub max: f64,
 }
 
 impl Interval {
+    /// Builds the closed interval from its bounds.
     pub fn new(min: f64, max: f64) -> Self {
         Interval { min, max }
     }
@@ -500,10 +543,12 @@ impl Interval {
         self.min <= value && value <= self.max
     }
 
+    /// The interval's midpoint.
     pub fn center(&self) -> f64 {
         (self.min + self.max) / 2.0
     }
 
+    /// The interval's length, `max - min`.
     pub fn width(&self) -> f64 {
         self.max - self.min
     }
@@ -532,6 +577,8 @@ impl Histogram {
     /// gigabytes; values outside the clamped bins are ignored.
     pub const MAX_BINS: usize = 65_536;
 
+    /// Builds a zeroed histogram over the values `min` to `max`, keeping at most
+    /// [`Histogram::MAX_BINS`] bins.
     pub fn new(min: i32, max: i32) -> Self {
         // `max - min + 1` overflows i32 for the full range, so widen before the
         // arithmetic and clamp the allocation to a sane maximum.
@@ -691,6 +738,7 @@ pub struct BitList {
 }
 
 impl BitList {
+    /// An empty bit list.
     pub fn new() -> Self {
         BitList { bytes: Vec::new() }
     }
@@ -729,6 +777,7 @@ impl BitList {
         }
     }
 
+    /// The backing bytes, LSB-first within each byte.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -745,6 +794,7 @@ pub struct MovingAverage {
 }
 
 impl MovingAverage {
+    /// Builds an average over the last `window` samples; zero is treated as one.
     pub fn new(window: usize) -> Self {
         let window = window.max(1);
         MovingAverage {
@@ -754,6 +804,7 @@ impl MovingAverage {
         }
     }
 
+    /// Samples fed so far.
     pub fn count(&self) -> usize {
         self.count
     }
@@ -805,18 +856,22 @@ impl Matrix {
         }
     }
 
+    /// Number of rows.
     pub fn rows(&self) -> usize {
         self.rows
     }
 
+    /// Number of columns.
     pub fn cols(&self) -> usize {
         self.cols
     }
 
+    /// The entry at `(row, col)`; panics when the indices are out of bounds.
     pub fn get(&self, row: usize, col: usize) -> i64 {
         self.data[row * self.cols + col]
     }
 
+    /// True when this is a square identity matrix.
     pub fn is_identity(&self) -> bool {
         self.rows == self.cols && *self == Matrix::identity(self.rows)
     }

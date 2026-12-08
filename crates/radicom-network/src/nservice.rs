@@ -1,4 +1,4 @@
-//! N-service message types (SRV-07; docs/architecture.md §11).
+//! N-service message types (SRV-07).
 //!
 //! The six DIMSE-N services — N-EVENT-REPORT, N-GET, N-SET, N-ACTION, N-CREATE,
 //! N-DELETE — share one command shape: affected/requested SOP class and instance
@@ -44,17 +44,22 @@ pub fn uses_requested_uids(field: CommandField) -> bool {
 /// An N-service request (all six services).
 #[derive(Debug, Clone)]
 pub struct NServiceRequest {
+    /// The request command field, one of the six N-service requests.
     pub field: CommandField,
     /// Message ID; zero asks high-level send APIs to allocate one.
     pub message_id: u16,
     /// The SOP class/instance the request addresses. `to_command` places it in
     /// the Requested or Affected tags that `field` calls for (PS3.7 §10.1).
     pub sop_class_uid: Option<String>,
+    /// The instance UID the request addresses, in Requested or Affected tags.
     pub sop_instance_uid: Option<String>,
     /// Requested attributes for N-GET; an empty list means the element is absent.
     pub attribute_identifier_list: Vec<radicom::model::tag::Tag>,
+    /// `(0000,1002) Event Type ID`, set for N-EVENT-REPORT only.
     pub event_type_id: Option<u16>,
+    /// `(0000,1008) Action Type ID`, set for N-ACTION only.
     pub action_type_id: Option<u16>,
+    /// The request dataset (e.g. N-CREATE/N-SET attributes), when one is sent.
     pub dataset: Option<Dataset>,
 }
 
@@ -124,13 +129,21 @@ impl NServiceRequest {
 /// An N-service response.
 #[derive(Debug, Clone)]
 pub struct NServiceResponse {
+    /// The response command field, one of the six N-service responses.
     pub field: CommandField,
+    /// `(0000,0120) Message ID Being Responded To` copied from the request.
     pub message_id_being_responded_to: u16,
+    /// Affected SOP Class UID; responses always name the instance as Affected.
     pub affected_sop_class_uid: Option<String>,
+    /// Affected SOP Instance UID, or the UID an N-CREATE SCP assigned.
     pub affected_sop_instance_uid: Option<String>,
+    /// `(0000,1002) Event Type ID`, carried by an N-EVENT-REPORT response.
     pub event_type_id: Option<u16>,
+    /// `(0000,1008) Action Type ID`, carried by an N-ACTION response.
     pub action_type_id: Option<u16>,
+    /// The outcome status, typically `0x0000` for success.
     pub status: u16,
+    /// The response dataset, when the service returns attributes.
     pub dataset: Option<Dataset>,
 }
 

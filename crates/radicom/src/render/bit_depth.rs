@@ -1,5 +1,5 @@
-//! `BitDepth`: allocated/stored/high-bit/signedness description (REND-06,
-//! docs/architecture.md §10). Mirrors fo-dicom `Imaging.BitDepth`.
+//! `BitDepth`: allocated/stored/high-bit/signedness description (REND-06).
+//! Mirrors fo-dicom `Imaging.BitDepth`.
 
 /// Describes how a pixel value is bit-packed (REND-06 `BitDepth`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,7 @@ pub struct BitDepth {
 }
 
 impl BitDepth {
+    /// Builds the packing description from its four DICOM fields.
     pub const fn new(allocated: u16, stored: u16, high_bit: u16, signed: bool) -> Self {
         BitDepth {
             allocated,
@@ -67,7 +68,7 @@ impl BitDepth {
     /// high bit, then drop the sub-bit padding. The common low-aligned case
     /// (`high_bit + 1 == stored`) leaves the value unchanged; malformed depth
     /// metadata (stored 0, stored > allocated, high_bit ≥ allocated) passes
-    /// through unchanged (docs §5).
+    /// through unchanged (docs).
     pub fn normalize(&self, value: u16) -> u16 {
         if self.stored == 0 || self.stored > self.allocated || self.high_bit >= self.allocated {
             return value;

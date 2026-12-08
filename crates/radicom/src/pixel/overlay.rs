@@ -1,4 +1,4 @@
-//! Overlay data access (PIX-05; docs/architecture.md §9).
+//! Overlay data access (PIX-05).
 
 use crate::error::{Error, ImagingError};
 use crate::model::buffer::{MemoryBuffer, SharedBuffer};
@@ -33,7 +33,7 @@ pub struct OverlayData {
 }
 
 impl OverlayData {
-    /// Every qualifying overlay group in the dataset (§9.1).
+    /// Every qualifying overlay group in the dataset.
     pub fn from_dataset(ds: &Dataset) -> Vec<OverlayData> {
         let mut out = Vec::new();
         let mut group = *OVERLAY_GROUPS.start();
@@ -103,48 +103,58 @@ impl OverlayData {
         })
     }
 
+    /// Overlay Rows (`(60xx,0010)`).
     pub fn rows(&self) -> u16 {
         self.rows
     }
 
+    /// Overlay Columns (`(60xx,0011)`).
     pub fn columns(&self) -> u16 {
         self.columns
     }
 
+    /// Overlay Origin (`(60xx,0050)`) re-ordered to `(x, y)`; `(1, 1)` when absent.
     pub fn origin(&self) -> (i16, i16) {
         self.origin
     }
 
+    /// Image Frame Origin (`(60xx,0051)`), the 1-based frame where the overlay starts.
     pub fn frame_origin(&self) -> u16 {
         self.frame_origin
     }
 
+    /// Number of Frames in Overlay (`(60xx,0015)`), at least 1.
     pub fn number_of_frames(&self) -> u32 {
         self.number_of_frames
     }
 
+    /// Overlay Bits Allocated (`(60xx,0100)`).
     pub fn bits_allocated(&self) -> u16 {
         self.bits_allocated
     }
 
+    /// Overlay Bit Position (`(60xx,0102)`) inside the image sample.
     pub fn bit_position(&self) -> u16 {
         self.bit_position
     }
 
+    /// Overlay Type (`(60xx,0040)`), e.g. `"G"` for graphics.
     pub fn overlay_type(&self) -> &str {
         &self.overlay_type
     }
 
+    /// Overlay Label (`(60xx,1500)`), trimmed; `None` when absent.
     pub fn label(&self) -> Option<&str> {
         self.label.as_deref()
     }
 
+    /// Overlay Description (`(60xx,0022)`), trimmed; `None` when absent.
     pub fn description(&self) -> Option<&str> {
         self.description.as_deref()
     }
 
     /// Resolves the overlay bytes, extracting an embedded bit plane when
-    /// `(60xx,3000)` is absent (§9.1 rules 1 and 2). Embedded planes are taken
+    /// `(60xx,3000)` is absent (rules 1 and 2). Embedded planes are taken
     /// from frame 0; use [`OverlayData::load_frame`] for multi-frame images.
     pub fn load(&self, ds: &Dataset) -> Result<SharedBuffer, Error> {
         self.load_frame(ds, 0)
@@ -277,7 +287,7 @@ impl OverlayData {
         let unit = (bits / 8) as usize;
         // Embedded overlays index the image frame; for multi-sample (colour)
         // data each pixel spans `samples_per_pixel` samples, so both the frame
-        // stride and the pixel offset must include it (§9.1).
+        // stride and the pixel offset must include it.
         let samples = ds.get_or(Tag::new(0x0028, 0x0002), 1u16).max(1) as usize;
         let frame_size = image_columns * image_rows * unit * samples;
         let start = frame as usize * frame_size;
@@ -299,7 +309,7 @@ impl OverlayData {
                 let value = if unit == 1 {
                     frame_bytes[idx] as u16
                 } else {
-                    // in-memory pixel buffers are host byte order (§9.1)
+                    // in-memory pixel buffers are host byte order
                     u16::from_ne_bytes([frame_bytes[idx], frame_bytes[idx + 1]])
                 };
                 if (value >> bit_position) & 1 == 1 {
@@ -312,7 +322,7 @@ impl OverlayData {
     }
 
     /// Writes the overlay back as a standalone `(60xx,3000)` element and
-    /// normalizes bits allocated / bit position (§9.1).
+    /// normalizes bits allocated / bit position.
     pub fn store(&self, ds: &mut Dataset, data: SharedBuffer) -> Result<(), Error> {
         let group = self.group;
         // PS3.5 §8.1.2: under Implicit VR the VR comes from the dictionary, which
@@ -342,7 +352,7 @@ impl OverlayData {
 }
 
 /// Extracts every embedded overlay into a standalone `(60xx,3000)`
-/// element (§9.1). Datasets without overlays are left untouched.
+/// element. Datasets without overlays are left untouched.
 pub fn extract_overlays(ds: &mut Dataset) -> Result<usize, Error> {
     let overlays: Vec<_> = OverlayData::from_dataset(ds)
         .into_iter()

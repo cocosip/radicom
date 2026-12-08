@@ -1,4 +1,4 @@
-//! Value Multiplicity (VM-01; docs/architecture.md §2).
+//! Value Multiplicity (VM-01).
 
 use crate::error::{DataError, Error};
 
@@ -8,13 +8,16 @@ use crate::error::{DataError, Error};
 /// `"3"` — `min[-(max|n)[mult]]` where a trailing `n` marks multiplicity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Vm {
+    /// Smallest accepted number of values.
     pub min: u32,
     /// `None` = unbounded (`n`).
     pub max: Option<u32>,
+    /// Step the value count must be a multiple of (1 = no constraint).
     pub multiplicity: u32,
 }
 
 impl Vm {
+    /// VM `1`: exactly one value, no multiplicity step.
     pub const ONE: Vm = Vm {
         min: 1,
         max: Some(1),
@@ -71,8 +74,8 @@ impl Vm {
 
     /// Whether `count` values satisfy the min/max bounds and the multiplicity
     /// step. PS3.5 §6.4: an even VM such as `2-2n` requires the number of values
-    /// to be a multiple of the step (`2-2n` accepts 2, 4, 6, ...; `3-3n` accepts
-    /// 3, 6, 9, ...). A step of 1 imposes no additional restriction.
+    /// to be a multiple of the step (`2-2n` accepts 2, 4, 6,...; `3-3n` accepts
+    /// 3, 6, 9,...). A step of 1 imposes no additional restriction.
     pub fn matches(&self, count: usize) -> bool {
         let count = count as u32;
         count >= self.min

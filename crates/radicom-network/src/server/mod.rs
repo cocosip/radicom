@@ -1,5 +1,5 @@
 //! End-to-end association and C-ECHO over a real TCP socket
-//! (SRV-01/02; docs/architecture.md §11).
+//! (SRV-01/02).
 //!
 //! Split into submodules: `options` (option structs), `wire` (command-set
 //! codecs), `scp` (server engine), `scu` (client association).
@@ -29,10 +29,10 @@ pub(crate) use std::sync::Arc;
 pub(crate) use std::time::Duration;
 pub(crate) use tokio::net::{TcpListener, TcpStream};
 
-/// Implementation Class UID written into user information (§11.2).
+/// Implementation Class UID written into user information.
 pub const IMPLEMENTATION_CLASS_UID: &str = "1.2.826.0.1.3680043.10.1330.2";
 
-/// Implementation Version Name written into user information (§11.2). It is the
+/// Implementation Version Name written into user information. It is the
 /// core crate's constant, which embeds the workspace version, so the file meta
 /// and network identities always agree.
 pub use radicom::io::file::IMPLEMENTATION_VERSION_NAME;

@@ -1,8 +1,8 @@
-//! Structured Report document (SR-01/02; docs/architecture.md §12).
+//! Structured Report document (SR-01/02).
 //!
 //! A `StructuredReport` wraps a `DicomFile` whose dataset holds the SR content
 //! tree. `open` reads a file, `save` writes it with explicit-length sequences,
-//! matching fo-dicom's behaviour (§12.3).
+//! matching fo-dicom's behaviour.
 
 use crate::error::Error;
 use crate::io::file::DicomFile;
@@ -22,7 +22,7 @@ use std::path::Path;
 /// Basic Text SR Storage, the SOP class a `StructuredReport` document is.
 pub const BASIC_TEXT_SR_STORAGE: &str = crate::uids::BASIC_TEXT_SR_STORAGE;
 
-/// A structured report document (§12.3).
+/// A structured report document.
 #[derive(Debug, Clone)]
 pub struct StructuredReport {
     file: DicomFile,
@@ -34,7 +34,7 @@ impl StructuredReport {
         StructuredReport { file }
     }
 
-    /// Wraps a dataset in a minimal SR file (§12.3).
+    /// Wraps a dataset in a minimal SR file.
     ///
     /// The document's own identity is filled in when the dataset does not carry
     /// it: a Basic Text SR instance must name its SOP class, the file meta
@@ -59,7 +59,7 @@ impl StructuredReport {
         }
     }
 
-    /// Opens an SR from a file (§12.3).
+    /// Opens an SR from a file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(StructuredReport {
             file: DicomFile::open(path)?,
@@ -91,7 +91,7 @@ impl StructuredReport {
     }
 
     /// The content items of the root container: the top-level (0040,A730)
-    /// ContentSequence (§12.3).
+    /// ContentSequence.
     ///
     /// The document dataset itself *is* the root content item (PS3.3 C.17.2:
     /// ValueType, ConceptNameCodeSequence and ContinuityOfContent live at the
@@ -183,7 +183,7 @@ impl StructuredReport {
         self.set_content_items(children)
     }
 
-    /// The document's own value type, which is CONTAINER for an SR (§12.3).
+    /// The document's own value type, which is CONTAINER for an SR.
     pub fn root_value_type(&self) -> Option<ValueType> {
         self.file
             .dataset
@@ -191,7 +191,7 @@ impl StructuredReport {
             .and_then(|text| ValueType::parse(&text))
     }
 
-    /// The root container's concept name (§12.3).
+    /// The root container's concept name.
     pub fn root_concept_name(&self) -> Option<CodeItem> {
         let sequence = self.file.dataset.try_get_sequence(tags::CONCEPT_NAME)?;
         sequence
@@ -200,7 +200,7 @@ impl StructuredReport {
             .and_then(|item| CodeItem::read_from(item).ok())
     }
 
-    /// Validates the document against the SR IOD (§12.3; PS3.3 C.17.2, C.18.1).
+    /// Validates the document against the SR IOD (; PS3.3 C.17.2, C.18.1).
     ///
     /// The document dataset is the root content item, so it must carry the Type 1
     /// attributes of the SR Document Content module — ValueType CONTAINER, a
@@ -365,7 +365,7 @@ impl StructuredReport {
         Ok(())
     }
 
-    /// Sets `(0040,A491)` CompletionFlag: `PARTIAL` or `COMPLETE` (§12.3).
+    /// Sets `(0040,A491)` CompletionFlag: `PARTIAL` or `COMPLETE`.
     pub fn set_completion_flag(&mut self, value: impl Into<String>) -> &mut Self {
         self.file
             .dataset
@@ -378,7 +378,7 @@ impl StructuredReport {
         self.file.dataset.try_get_str(tags::COMPLETION_FLAG)
     }
 
-    /// Sets `(0040,A493)` VerificationFlag: `VERIFIED` or `UNVERIFIED` (§12.3).
+    /// Sets `(0040,A493)` VerificationFlag: `VERIFIED` or `UNVERIFIED`.
     pub fn set_verification_flag(&mut self, value: impl Into<String>) -> &mut Self {
         self.file
             .dataset
@@ -391,7 +391,7 @@ impl StructuredReport {
         self.file.dataset.try_get_str(tags::VERIFICATION_FLAG)
     }
 
-    /// The write options matching fo-dicom's SR behaviour (§12.3).
+    /// The write options matching fo-dicom's SR behaviour.
     fn write_options() -> WriteOptions {
         WriteOptions {
             explicit_length_sequences: true,
@@ -401,7 +401,7 @@ impl StructuredReport {
         }
     }
 
-    /// Saves with explicit-length sequences/items (§12.3, fo-dicom behaviour).
+    /// Saves with explicit-length sequences/items (fo-dicom behaviour).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         let bytes = self.file.to_bytes(&Self::write_options())?;
         std::fs::write(path, bytes)
@@ -482,7 +482,7 @@ fn concept_name_required(value_type: ValueType) -> bool {
     )
 }
 
-/// Validates one content item and its children (§12.3; PS3.3 C.17.3, C.18.1).
+/// Validates one content item and its children (; PS3.3 C.17.3, C.18.1).
 ///
 /// Every content item is a child of the document root (or of another item), so
 /// each one needs a RelationshipType, the concept name the standard makes
@@ -715,7 +715,7 @@ mod tests {
             .dataset
             .insert_str(Tag::SERIES_NUMBER, Vr::Is, "");
         report.validate().unwrap();
-        // ...but absent is still an error.
+        //...but absent is still an error.
         report.file.dataset.remove(&Tag::SERIES_NUMBER);
         assert!(
             report.validate().is_err(),

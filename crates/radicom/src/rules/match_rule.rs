@@ -13,7 +13,9 @@ use crate::rules::transform::RegexPattern;
 /// How a [`MatchRuleSet`] combines its rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchOperator {
+    /// Every rule must match.
     And,
+    /// At least one rule must match.
     Or,
 }
 
@@ -26,8 +28,11 @@ pub enum MatchRule {
     IsEmpty(Tag),
     /// `(tag)` equals the string (missing counts as empty).
     Equals(Tag, String),
+    /// `(tag)` starts with the string.
     StartsWith(Tag, String),
+    /// `(tag)` ends with the string.
     EndsWith(Tag, String),
+    /// `(tag)` contains the string.
     Contains(Tag, String),
     /// DICOM wildcard (`*` = any run, `?` = one char).
     Wildcard(Tag, String),
@@ -47,7 +52,9 @@ pub enum MatchRule {
 /// A set of rules combined with [`MatchOperator`] (fo-dicom `DicomMatchRuleSet`).
 #[derive(Debug, Clone)]
 pub struct MatchRuleSet {
+    /// How the rules combine.
     pub operator: MatchOperator,
+    /// The rules of the set, evaluated in order.
     pub rules: Vec<MatchRule>,
 }
 
@@ -61,6 +68,7 @@ impl Default for MatchRuleSet {
 }
 
 impl MatchRuleSet {
+    /// Builds an empty rule set using `operator`.
     pub fn new(operator: MatchOperator) -> Self {
         MatchRuleSet {
             operator,
@@ -68,6 +76,7 @@ impl MatchRuleSet {
         }
     }
 
+    /// Appends one rule to the set.
     pub fn with(mut self, rule: MatchRule) -> Self {
         self.rules.push(rule);
         self

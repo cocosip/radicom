@@ -1,4 +1,4 @@
-//! Transfer syntax registry (TS-01, TS-02, TS-03; docs/architecture.md §2).
+//! Transfer syntax registry (TS-01, TS-02, TS-03).
 
 use crate::error::{DataError, Error};
 use crate::model::endian::Endian;
@@ -79,22 +79,27 @@ impl TransferSyntax {
 
     // -- accessors ---------------------------------------------------------
 
+    /// The transfer syntax UID string.
     pub fn uid(&self) -> &str {
         &self.uid
     }
 
+    /// Human-readable transfer syntax name.
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// The UID type, which is always `UidType::TransferSyntax` here.
     pub fn uid_type(&self) -> UidType {
         self.uid_type
     }
 
+    /// Whether the syntax is retired from the standard.
     pub fn is_retired(&self) -> bool {
         self.is_retired
     }
 
+    /// Whether elements carry an explicit VR.
     pub fn is_explicit_vr(&self) -> bool {
         self.is_explicit_vr
     }
@@ -104,18 +109,22 @@ impl TransferSyntax {
         self.is_encapsulated
     }
 
+    /// Whether the syntax loses information (lossy compression).
     pub fn is_lossy(&self) -> bool {
         self.is_lossy
     }
 
+    /// The compression method behind a lossy syntax, e.g. `ISO_10918_1`.
     pub fn lossy_compression_method(&self) -> Option<&'static str> {
         self.lossy_method
     }
 
+    /// Whether the dataset is deflated after encoding.
     pub fn is_deflate(&self) -> bool {
         self.is_deflate
     }
 
+    /// Byte order of the encoded dataset.
     pub fn endian(&self) -> Endian {
         self.endian
     }
@@ -503,6 +512,7 @@ pub mod syntaxes {
 
     macro_rules! ts_const {
         ($name:ident, $uid:expr) => {
+            /// The lazily resolved built-in entry for this syntax UID.
             pub static $name: Lazy<Arc<TransferSyntax>> =
                 Lazy::new(|| ENTRIES.get($uid).cloned().expect("built-in entry"));
         };
@@ -661,7 +671,7 @@ mod tests {
     #[test]
     fn virtual_syntaxes() {
         let implicit_be = IMPLICIT_VR_BIG_ENDIAN.clone();
-        // A synthetic syntax is not a NEMA UID: PS3.5 §9 reserves the
+        // A synthetic syntax is not a NEMA UID: PS3.5 reserves the
         // 1.2.840.10008 root, so the pseudo UID lives under this
         // implementation's registered root.
         assert_eq!(

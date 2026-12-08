@@ -1,5 +1,4 @@
-//! Grayscale rendering and a zero-dependency PNG writer (REND-01/03/04/07;
-//! docs/architecture.md §10).
+//! Grayscale rendering and a zero-dependency PNG writer (REND-01/03/04/07).
 //!
 //! This round delivers the smallest vertical slice that satisfies the milestone
 //! acceptance test — "render a 16-bit CT frame to PNG correctly":
@@ -52,12 +51,12 @@ pub use pixel_converter::reverse_bits;
 pub use reconstruction::{DicomGenerator, ImageData, Slice, Stack, StackType, VolumeData};
 pub use spatial::SpatialTransform;
 
-/// Default overlay colour: magenta `0xFF_FF00FF` (docs §1.2).
+/// Default overlay colour: magenta `0xFF_FF00FF` (docs).
 pub const DEFAULT_OVERLAY_COLOR: crate::pixel::Color32 =
     crate::pixel::Color32::new(0xFF, 0x00, 0xFF);
 
 /// A parsed LUT table shared by the VOI (`(0028,3010)`) and modality
-/// (`(0028,3000)`) LUT sequences (PS3.3 C.11.2.1.1 / C.11.2.1.1): a descriptor
+/// (`(0028,3000)`) LUT sequences (PS3.3 C.11.2.1.1 / C.11.2.1.2): a descriptor
 /// `(0028,3002)` plus data `(0028,3006)`, mapping an input value to the entry at
 /// `value - first_mapped`, clamped to the table's ends.
 #[derive(Debug, Clone)]
@@ -81,7 +80,7 @@ impl LutTable {
 
     fn from_elements(descriptor: &DicomElement, data: &DicomElement) -> Option<LutTable> {
         let desc = descriptor.value().as_buffer()?.data().ok()?;
-        // The buffer is host order in memory (docs §9.1), so `ne` bytes.
+        // The buffer is host order in memory (docs), so `ne` bytes.
         // PS3.3 C.11.2.1.1 Note 1: the first and third Values are always
         // interpreted as unsigned, whatever the descriptor's VR; the second
         // Value's VR is US or SS and follows the input's signedness.
@@ -210,6 +209,7 @@ pub struct VoiLut {
 }
 
 impl VoiLut {
+    /// Parses one (0028,3010) VOI LUT sequence item, if it is usable.
     pub fn from_item(item: &Dataset) -> Option<VoiLut> {
         LutTable::from_item(item).map(|table| VoiLut { table })
     }
@@ -229,6 +229,7 @@ pub struct ModalityLut {
 }
 
 impl ModalityLut {
+    /// Parses one (0028,3000) modality LUT sequence item, if it is usable.
     pub fn from_item(item: &Dataset) -> Option<ModalityLut> {
         LutTable::from_item(item).map(|table| ModalityLut { table })
     }
@@ -247,7 +248,7 @@ impl ModalityLut {
     }
 }
 
-/// VOI LUT function selector (docs §3, §10).
+/// VOI LUT function selector (docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoiFunction {
     /// DICOM C.11.2.1.3.1 — `((v - (c - 0.5)) / (w - 1) + 0.5) * 255`.
@@ -258,34 +259,40 @@ pub enum VoiFunction {
     Sigmoid,
 }
 
-/// Grayscale render settings for one frame (REND-04, docs §4).
+/// Grayscale render settings for one frame (REND-04, docs).
 #[derive(Debug, Clone)]
 pub struct GrayscaleRenderOptions {
+    /// (0028,1053) Rescale Slope, applied at the modality stage.
     pub rescale_slope: f64,
+    /// (0028,1052) Rescale Intercept, applied at the modality stage.
     pub rescale_intercept: f64,
+    /// (0028,1056) VOILUTFunction selecting the window formula.
     pub voi_lut_function: VoiFunction,
+    /// (0028,1050) Window Center, in modality-transformed units.
     pub window_center: f64,
+    /// (0028,1051) Window Width; a width below 1 renders through LINEAR_EXACT.
     pub window_width: f64,
+    /// Invert the output, as MONOCHROME1 photometric interpretation does.
     pub invert: bool,
     /// Gates the VOI LUT stage (fo-dicom `UseVOILUT`): clearing it renders
     /// through the window function without discarding the parsed table.
     pub use_voi_lut: bool,
     /// Parsed first VOI LUT item, applied in place of the window function when
     /// `use_voi_lut` is set (PS3.3 C.11.2.1.1). Shared behind `Arc` so a
-    /// `DicomImage` parses it once and reuses it across frames (§10).
+    /// `DicomImage` parses it once and reuses it across frames.
     pub voi_lut: Option<Arc<VoiLut>>,
     /// Parsed first modality LUT item `(0028,3000)`; when present it replaces the
-    /// rescale slope/intercept at the modality stage (docs §4).
+    /// rescale slope/intercept at the modality stage (docs).
     pub modality_lut: Option<Arc<ModalityLut>>,
 }
 
 impl GrayscaleRenderOptions {
-    /// Resolves options from a dataset (docs §4 factory chain) for frame 0.
+    /// Resolves options from a dataset (docs factory chain) for frame 0.
     pub fn from_dataset(dataset: &Dataset) -> Result<Self, Error> {
         Self::from_dataset_frame(dataset, 0)
     }
 
-    /// Resolves options from a dataset for a specific frame (docs §4 chain).
+    /// Resolves options from a dataset for a specific frame (docs chain).
     ///
     /// Priority: a `(0028,3010)` VOI LUT Sequence (else WindowCenter/Width, else
     /// a per-frame functional-group window `(0028,9132)`, else
@@ -307,7 +314,7 @@ impl GrayscaleRenderOptions {
 
     /// Builds options for `frame` from already-parsed LUT tables. `DicomImage`
     /// parses `voi_lut`/`modality_lut` once at construction and passes them here
-    /// per frame, so a multi-frame render never re-parses the LUT (§10). The
+    /// per frame, so a multi-frame render never re-parses the LUT. The
     /// window is still resolved per frame. The flag requests a window from the
     /// stored sample range when the metadata supplies none.
     fn from_dataset_frame_parts(
@@ -331,7 +338,7 @@ impl GrayscaleRenderOptions {
             .or_else(|| first_number_from_element(functional.element(Tag::RESCALE_SLOPE)?))
             .unwrap_or(1.0);
 
-        // A VOI LUT Sequence takes precedence over WindowCenter/Width (docs §4):
+        // A VOI LUT Sequence takes precedence over WindowCenter/Width (docs):
         // when its first item is usable, no window is required.
         let window = if voi_lut.is_some() {
             Some((0.0, 0.0))
@@ -360,7 +367,7 @@ impl GrayscaleRenderOptions {
             .unwrap_or(false);
 
         // A modality LUT Sequence (0028,3000) replaces the rescale slope/intercept
-        // at the modality stage (docs §4: the sequence LUT takes over). XA/XRF
+        // at the modality stage (docs: the sequence LUT takes over). XA/XRF
         // display follows Clunie guidance: the modality LUT is *not* applied.
         let (rescale_slope, rescale_intercept) = if modality_lut.is_some() {
             (1.0, 0.0)
@@ -383,12 +390,12 @@ impl GrayscaleRenderOptions {
     }
 
     /// Options whose window covers the central `percent` of the frame's stored
-    /// value histogram (REND-04 `from_histogram`, docs §4). Decodes native 8/16-bit
+    /// value histogram (REND-04 `from_histogram`, docs). Decodes native 8/16-bit
     /// frame samples to build the histogram; the modality rescale and PI inversion
     /// follow the same rules as `from_dataset`.
     pub fn from_histogram(dataset: &Dataset, frame: u32, percent: i32) -> Result<Self, Error> {
         // Two streaming passes over the sample buffer: one for the bin range, one
-        // to fill the histogram. Never materialises the frame as a `Vec` (§10).
+        // to fill the histogram. Never materialises the frame as a `Vec`.
         // Padding is excluded from the bin range (and cleared below) so a large
         // 0x0000/0xFFFF spike cannot stretch or dominate the derived window.
         let pad = padding_range(dataset);
@@ -453,7 +460,7 @@ impl GrayscaleRenderOptions {
     }
 
     /// Options whose window is the frame's min/max of non-padding pixels
-    /// (REND-04 `from_min_max`, docs §4 priority 4). Pixels in the
+    /// (REND-04 `from_min_max`, docs priority 4). Pixels in the
     /// `PixelPaddingValue`/`PixelPaddingRangeLimit` range are filtered; values
     /// are mapped through the modality LUT first.
     pub fn from_min_max(dataset: &Dataset, frame: u32) -> Result<Self, Error> {
@@ -491,7 +498,7 @@ impl GrayscaleRenderOptions {
     }
 
     /// Options from the Smallest/LargestImagePixelValue tags `(0028,0106)`/
-    /// `(0028,0107)` (REND-04 `from_image_pixel_value_tags`, docs §4 priority 3).
+    /// `(0028,0107)` (REND-04 `from_image_pixel_value_tags`, docs priority 3).
     /// Errors when either tag is absent.
     pub fn from_image_pixel_value_tags(dataset: &Dataset) -> Result<Self, Error> {
         let (smallest, largest) = match (
@@ -525,7 +532,7 @@ impl GrayscaleRenderOptions {
     }
 
     /// Options covering the full stored bit range (REND-04 `from_bit_range`,
-    /// docs §4): a window over the bit range converted to physical values, i.e.
+    /// docs): a window over the bit range converted to physical values, i.e.
     /// through a modality LUT's output range when present, else through the
     /// rescale slope/intercept (fo-dicom `FromBitRange`,
     /// `GrayscaleRenderOptions.cs:446-472`).
@@ -560,7 +567,7 @@ impl GrayscaleRenderOptions {
         Ok(base)
     }
 
-    /// A per-frame functional-group window (REND-04 priority 2, docs §4):
+    /// A per-frame functional-group window (REND-04 priority 2, docs):
     /// flattens enhanced-multiframe functional groups for `frame` (DS-06) and
     /// reads WindowCenter/Width from them, so the `(0028,9132)` FrameVOILUTSequence
     /// item and a direct functional-group window are both found. Errors when absent.
@@ -573,9 +580,9 @@ impl GrayscaleRenderOptions {
     }
 
     /// Applies the rescale/modality-LUT and inversion rules shared by the
-    /// dataset-driven factories (docs §4).
+    /// dataset-driven factories (docs).
     fn apply_dataset_modality_and_invert(&mut self, dataset: &Dataset) {
-        // Numeric-first like the rest of the factory chain (docs §10): a rescale
+        // Numeric-first like the rest of the factory chain (docs): a rescale
         // stored in a binary attribute must not be read as lossy text.
         self.rescale_slope = first_number(dataset, Tag::RESCALE_SLOPE).unwrap_or(1.0);
         self.rescale_intercept = first_number(dataset, Tag::RESCALE_INTERCEPT).unwrap_or(0.0);
@@ -622,7 +629,7 @@ impl GrayscaleRenderOptions {
     /// The final byte truncates, matching fo-dicom's `PrecalculatedLUT`, which
     /// stores `(int)_lut[i]` rather than rounding.
     pub fn map_rescaled(&self, value: f64) -> u8 {
-        // A present VOI LUT Sequence overrides the window function (docs §4);
+        // A present VOI LUT Sequence overrides the window function (docs);
         // `use_voi_lut` is the switch that turns that stage off, like fo-dicom's
         // `UseVOILUT` property.
         if let Some(lut) = self.voi_lut.as_ref().filter(|_| self.use_voi_lut) {
@@ -633,7 +640,7 @@ impl GrayscaleRenderOptions {
             return out.clamp(0.0, 255.0) as u8;
         }
         let mut out = match self.voi_lut_function {
-            // width < 1 is treated as <= 1 to avoid a divide-by-zero (docs §3)
+            // width < 1 is treated as <= 1 to avoid a divide-by-zero (docs)
             VoiFunction::Linear => {
                 let w = self.window_width;
                 if w == 1.0 {
@@ -710,7 +717,7 @@ fn parse_voi_lut(dataset: &Dataset) -> Option<Arc<VoiLut>> {
 }
 
 /// Parses the first `(0028,3000)` modality LUT item, honouring the XA/XRF
-/// rule that display omits it (Clunie guidance, docs §4).
+/// rule that display omits it (Clunie guidance, docs).
 fn parse_modality_lut(dataset: &Dataset) -> Option<Arc<ModalityLut>> {
     if is_xa_xrf(dataset) {
         return None;
@@ -759,7 +766,7 @@ fn is_multi_frame_single_bit(dataset: &Dataset) -> bool {
 
 /// True for X-Ray Angiographic / X-Ray Radiofluoroscopic Image Storage SOP
 /// classes (including the retired biplane class), whose display omits the
-/// modality LUT (Clunie guidance, docs §4; GrayscaleRenderOptions.cs:167-174).
+/// modality LUT (Clunie guidance, docs; GrayscaleRenderOptions.cs:167-174).
 fn is_xa_xrf(dataset: &Dataset) -> bool {
     // generated constants, not literals: the CI UID guard in lib.rs enforces it
     let xa = crate::uids::X_RAY_ANGIOGRAPHIC_IMAGE_STORAGE;
@@ -783,7 +790,7 @@ fn clamp_min_max_to_depth(min: f64, max: f64, depth: &BitDepth) -> (f64, f64) {
     )
 }
 
-/// Resolves the top-level WindowCenter/WindowWidth pair (docs §4 priority 1).
+/// Resolves the top-level WindowCenter/WindowWidth pair (docs priority 1).
 ///
 /// The per-frame functional-group window is resolved separately in
 /// [`GrayscaleRenderOptions::from_dataset_frame_parts`]: fo-dicom tries it
@@ -800,7 +807,7 @@ fn window_from_window_level(dataset: &Dataset) -> Option<(f64, f64)> {
     Some((center, width))
 }
 
-/// Resolves Smallest/LargestImagePixelValue into a min/max window (docs §4
+/// Resolves Smallest/LargestImagePixelValue into a min/max window (docs
 /// priority 3).
 fn window_from_pixel_value_range(dataset: &Dataset) -> Option<(f64, f64)> {
     let smallest = first_number(dataset, Tag::SMALLEST_IMAGE_PIXEL_VALUE)?;
@@ -918,7 +925,7 @@ fn frame_sample_buffer(
 }
 
 /// Calls `f` once per stored sample of a native 1/8/16/32-bit frame, without
-/// ever materialising the frame as a `Vec` (§10). Values are normalised and
+/// ever materialising the frame as a `Vec`. Values are normalised and
 /// sign-extended from the stored depth, matching the previous whole-frame
 /// `Vec<f64>` result exactly.
 fn visit_frame_stored_values(
@@ -969,7 +976,7 @@ fn stored_value(normalized: u16, depth: BitDepth) -> f64 {
 
 /// Unpacks `width`×`height` one-bit samples packed continuously, least
 /// significant bit first; row boundaries do not force byte alignment (PS3.5
-/// §8.1.1). `PixelData::get_frame` already split the frame into its own
+///). `PixelData::get_frame` already split the frame into its own
 /// LSB-first byte buffer (review #5).
 fn single_bit_samples(raw: &[u8], count: usize, msb_first: bool) -> impl Iterator<Item = u16> + '_ {
     let first_bit = if msb_first { 7 } else { 0 };
@@ -996,7 +1003,7 @@ fn signed_from_stored(normalized: u16, stored: u16) -> f64 {
 }
 
 /// A rendered frame: 8-bit grayscale expanded to a BGRA32 buffer (REND-07
-/// `RawImage` default backend, docs §7).
+/// `RawImage` default backend, docs).
 #[derive(Debug, Clone)]
 pub struct RawImage {
     width: u32,
@@ -1064,10 +1071,12 @@ impl RawImage {
         })
     }
 
+    /// The image width in pixels.
     pub fn width(&self) -> u32 {
         self.width
     }
 
+    /// The image height in pixels.
     pub fn height(&self) -> u32 {
         self.height
     }
@@ -1121,7 +1130,7 @@ impl RawImage {
             return self.clone();
         }
         // resample the render buffer directly: BGRA in, BGRA out, no round trip
-        // through an RGB copy (docs §3.6)
+        // through an RGB copy (docs)
         let out = interpolation::bilinear_bgra32(
             &self.bytes,
             self.width as usize,
@@ -1221,7 +1230,7 @@ impl RawImage {
 
     /// Writes the image to `path`, choosing the encoding from the extension:
     /// `.bmp` → BMP; otherwise PNG (single-channel grayscale when every pixel is
-    /// grey, else true-colour RGB). Dependency-free `save(path)` (docs §7).
+    /// grey, else true-colour RGB). Dependency-free `save(path)` (docs).
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
         let path = path.as_ref();
         let is_bmp = path
@@ -1254,11 +1263,11 @@ impl RawImage {
         png
     }
 
-    /// OR-composites one overlay onto this image (docs §1.3 step 4).
+    /// OR-composites one overlay onto this image (docs step 4).
     ///
     /// Sets overlay bits to `color`, placed at the overlay's Origin (1-based,
     /// so the top-left pixel lands at `origin - 1`). Pixels outside the image
-    /// are clipped, never panicking (docs §10 checklist).
+    /// are clipped, never panicking (docs checklist).
     pub fn composite_overlay(
         &mut self,
         overlay: &OverlayData,
@@ -1285,7 +1294,7 @@ impl RawImage {
         if ov_rows == 0 || ov_cols == 0 {
             return Ok(());
         }
-        // a buffer too small to hold the overlay's bit plane is skipped (docs §1.3)
+        // a buffer too small to hold the overlay's bit plane is skipped (docs)
         if bits.len() < (ov_cols * ov_rows).div_ceil(8) {
             return Ok(());
         }
@@ -1383,7 +1392,7 @@ impl Crc32 {
 }
 
 /// Renders one frame of `dataset` to an 8-bit `RawImage` using the dataset's
-/// window settings (REND-01 `render_image`, docs §1.3 grayscale path).
+/// window settings (REND-01 `render_image`, docs grayscale path).
 ///
 /// Encapsulated frames are decoded through the registered codec first;
 /// other inputs return an error rather than a wrong image.
@@ -1410,7 +1419,7 @@ pub fn render_grayscale_frame(dataset: &Dataset, frame: u32) -> Result<RawImage,
 }
 
 /// Pixels below this count render on one thread; spawning bands for a small
-/// frame costs more than the loop itself (§10). A 512×512 frame (0.26 MP) is
+/// frame costs more than the loop itself. A 512×512 frame (0.26 MP) is
 /// just above the threshold and measurably faster on bands; smaller frames stay
 /// serial.
 const PARALLEL_MIN_PIXELS: usize = 1 << 17;
@@ -1442,7 +1451,7 @@ fn render_grayscale_with_threshold(
     parallel_min_pixels: usize,
     adjust_options: impl FnOnce(&mut GrayscaleRenderOptions),
 ) -> Result<RawImage, Error> {
-    // Render reads through PixelDataRef, so the dataset is only borrowed (02 §10).
+    // Render reads through PixelDataRef, so the dataset is only borrowed (02).
     let pixel = PixelDataRef::from_dataset(dataset)?;
     if pixel.samples_per_pixel() != 1 {
         return Err(unsupported("only single-sample grayscale can be rendered"));
@@ -1529,13 +1538,13 @@ fn render_grayscale_with_threshold(
     // The table spans only the range that actually occurs, so a 12-bit frame
     // builds 4096 entries, not 65536. Two streaming passes over the sample
     // bytes find min/max and emit output, instead of holding the whole frame in
-    // a `Vec<u16>` (§10). Both passes walk slices/chunks, so they carry one
+    // a `Vec<u16>`. Both passes walk slices/chunks, so they carry one
     // bounds check per row/pixel pair rather than one `Option` per sample
     // (FEAT-22).
     let unit = if bits == 8 { 1 } else { 2 };
     // A frame shorter than its shape is a typed error, not a panic: the min/max
     // pass below and `emit_rows` both slice by `rows * columns * unit` (docs
-    // §10/§13). `get_frame` catches a short native element, but a fragment
+    // /). `get_frame` catches a short native element, but a fragment
     // buffer under a native syntax reaches this pass directly.
     if raw.len() < count * unit {
         return Err(unsupported(
@@ -1651,7 +1660,7 @@ fn emit_rows(
 }
 
 /// Renders the pixel rows into a BGRA buffer, splitting the image into per-core
-/// row bands with `std::thread::scope` when it is large enough (§10). Each band
+/// row bands with `std::thread::scope` when it is large enough. Each band
 /// writes a disjoint slice, so the result is byte-identical to the serial path.
 fn render_pixel_rows(
     raw: &[u8],
@@ -1737,7 +1746,7 @@ fn render_transcoder(dataset: &Dataset) -> crate::pixel::transcoder::Transcoder 
 }
 
 /// Renders one frame, choosing the pipeline by photometric interpretation
-/// (REND-02, docs §2): MONOCHROME → grayscale window; RGB → colour assembly;
+/// (REND-02, docs): MONOCHROME → grayscale window; RGB → colour assembly;
 /// PALETTE COLOR → palette index lookup; YBR_FULL / YBR_FULL_422 /
 /// YBR_PARTIAL_422 → YCbCr→RGB conversion; YBR_PARTIAL_420 → planar 4:2:0 with
 /// 2×2 chroma groups. Other PIs error.
@@ -1750,7 +1759,7 @@ pub fn render_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     use crate::pixel::photometric::PhotometricInterpretation as Pi;
     let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
         Some(s) => Pi::parse(s),
-        // ACR-NEMA files may omit PI; infer from samples + palette (docs §1.1).
+        // ACR-NEMA files may omit PI; infer from samples + palette (docs).
         None => Pi::infer_from_dataset(dataset),
     };
     match pi {
@@ -1767,7 +1776,7 @@ pub fn render_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     }
 }
 
-/// Renders one frame and composites its overlays in `color` (docs §1.3 step 4).
+/// Renders one frame and composites its overlays in `color` (docs step 4).
 ///
 /// Only overlays whose frame range covers `frame` are drawn (frame 0 by
 /// default; multi-frame overlays offset by FrameOrigin). Overlays failing to
@@ -1794,7 +1803,7 @@ pub fn render_frame_with_overlays(
 }
 
 /// OR-composites every overlay covering `frame` onto `image` in `color`
-/// (docs §1.3 step 4). Only Graphics overlays are drawn; ROI overlays are
+/// (docs step 4). Only Graphics overlays are drawn; ROI overlays are
 /// annotations, not display graphics (fo-dicom `DicomImage.cs:409-412`). A
 /// malformed overlay is skipped, never fatal.
 fn composite_overlays(
@@ -1813,7 +1822,7 @@ fn composite_overlays(
 }
 
 /// OR-composites each overlay covering `frame` onto `image` in `color`
-/// (docs §1.3 step 4). Only Graphics overlays are drawn; ROI overlays are
+/// (docs step 4). Only Graphics overlays are drawn; ROI overlays are
 /// annotations, not display graphics (fo-dicom `DicomImage.cs:409-412`). A
 /// malformed overlay is skipped, never fatal.
 fn composite_overlay_list(
@@ -1831,7 +1840,7 @@ fn composite_overlay_list(
             continue;
         }
         if let Err(error) = image.composite_overlay_at_frame(overlay, dataset, frame, color) {
-            // a malformed overlay must not break the render (docs §10), but it
+            // a malformed overlay must not break the render (docs), but it
             // must not vanish silently either: a blank image is not a diagnosis
             tracing::warn!(
                 group = format_args!("{:#06X}", overlay.group),
@@ -1843,7 +1852,7 @@ fn composite_overlay_list(
     }
 }
 
-/// High-level rendering entry point (REND-01, docs §1): wraps a dataset and
+/// High-level rendering entry point (REND-01, docs): wraps a dataset and
 /// holds per-render overrides — the current frame, an explicit window that
 /// overrides the dataset's own setting, an output `scale`, and a
 /// [`SpatialTransform`]. `render` applies all of them and composites overlays.
@@ -1859,18 +1868,18 @@ pub struct DicomImage {
     overlay_color: crate::pixel::Color32,
     scale: f64,
     transform: SpatialTransform,
-    /// Geometry cached at construction so the accessors never re-clone (§10).
+    /// Geometry cached at construction so the accessors never re-clone.
     width: u32,
     height: u32,
     number_of_frames: u32,
     samples_per_pixel: u16,
-    /// LUT tables parsed once at construction and reused for every frame (§10).
+    /// LUT tables parsed once at construction and reused for every frame.
     voi_lut: Option<Arc<VoiLut>>,
     modality_lut: Option<Arc<ModalityLut>>,
     /// Palette lookup resolved at construction (only for PALETTE COLOR).
     palette_lut: Option<Arc<PaletteLut>>,
     /// Overlay planes resolved at construction, so a render does not re-probe
-    /// the 128 overlay groups every frame (§10).
+    /// the 128 overlay groups every frame.
     overlays: Vec<OverlayData>,
     /// Encapsulated pixel data decoded on first use and kept for the frame it
     /// belongs to. Pure cache: the decoded dataset is a function of the frame,
@@ -1890,7 +1899,7 @@ struct FrameCache {
 }
 
 impl DicomImage {
-    /// Wraps a dataset at frame 0 (docs §1.1).
+    /// Wraps a dataset at frame 0 (docs).
     pub fn from_dataset(dataset: &Dataset) -> Result<Self, Error> {
         Self::from_dataset_frame(dataset, 0)
     }
@@ -1900,15 +1909,14 @@ impl DicomImage {
     /// Geometry, LUTs and overlays are resolved here. Encapsulated pixel data
     /// is decoded on the first render of a frame and cached, so construction
     /// reports the structural problems (geometry, a transfer syntax without a
-    /// registered codec) while a decode error surfaces from `render_frame`
-    /// (§10).
+    /// registered codec) while a decode error surfaces from `render_frame`.
     pub fn from_dataset_frame(dataset: &Dataset, frame: u32) -> Result<Self, Error> {
         // One clone: validate and read the geometry from it, then keep it as the
-        // owned dataset (the previous code cloned twice, §10).
+        // owned dataset (the previous code cloned twice).
         let owned = dataset.clone();
         if owned.transfer_syntax().is_encapsulated() {
             // Fail early on the structural problem only: the pixel decode is
-            // what must not happen at construction (§B1).
+            // what must not happen at construction (B1).
             crate::pixel::codec::codec_registry().get_codec(&owned.transfer_syntax())?;
         }
         let (width, height, number_of_frames, samples_per_pixel) = {
@@ -1921,7 +1929,7 @@ impl DicomImage {
             )
         };
         // The palette LUT and overlay planes are resolved once per image, like
-        // the geometry and VOI/modality LUTs (§10). A palette that fails to
+        // the geometry and VOI/modality LUTs. A palette that fails to
         // resolve is left uncached so the render surfaces its own typed error.
         let palette_lut = {
             let pixel = PixelDataRef::from_dataset(&owned)?;
@@ -1987,7 +1995,7 @@ impl DicomImage {
         self
     }
 
-    /// Overrides the dataset's own window for grayscale rendering (docs §1.2).
+    /// Overrides the dataset's own window for grayscale rendering (docs).
     pub fn set_window(&mut self, center: f64, width: f64) -> &mut Self {
         self.window_override = Some((center, width));
         self
@@ -2013,7 +2021,7 @@ impl DicomImage {
         self
     }
 
-    /// Render-time scaling factor (docs §1.2 `scale`); 1.0 is unscaled.
+    /// Render-time scaling factor (docs `scale`); 1.0 is unscaled.
     pub fn set_scale(&mut self, scale: f64) -> &mut Self {
         self.scale = scale;
         self
@@ -2027,13 +2035,13 @@ impl DicomImage {
         self
     }
 
-    /// Turns overlay compositing on/off (docs §1.2 `show_overlays`; default on).
+    /// Turns overlay compositing on/off (docs `show_overlays`; default on).
     pub fn set_show_overlays(&mut self, show: bool) -> &mut Self {
         self.show_overlays = show;
         self
     }
 
-    /// Sets the overlay compositing colour (docs §1.2 `overlay_color`; default
+    /// Sets the overlay compositing colour (docs `overlay_color`; default
     /// magenta `0xFF_FF00FF`).
     pub fn set_overlay_color(&mut self, color: crate::pixel::Color32) -> &mut Self {
         self.overlay_color = color;
@@ -2109,7 +2117,7 @@ impl DicomImage {
         let grayscale = matches!(pi, Pi::Monochrome1 | Pi::Monochrome2);
 
         let mut image = if grayscale {
-            // Reuse the LUT tables parsed once at construction (§10); only the
+            // Reuse the LUT tables parsed once at construction; only the
             // window is resolved per frame.
             let (options, automatic_window) = GrayscaleRenderOptions::from_dataset_frame_parts(
                 dataset,
@@ -2183,7 +2191,7 @@ fn is_graphics_overlay(overlay: &OverlayData) -> bool {
         .starts_with('G')
 }
 
-/// True when `overlay` applies to `frame` (docs §1.3 frame-range filtering).
+/// True when `overlay` applies to `frame` (docs frame-range filtering).
 fn overlay_covers_frame(overlay: &OverlayData, frame: u32) -> bool {
     let frame_origin = overlay.frame_origin();
     let first = frame_origin.max(1) as u32 - 1;
@@ -2215,7 +2223,7 @@ fn frame_buffer(
     Ok((pixel.get_frame(frame)?, width, height, bits))
 }
 
-/// RgbColorPipeline (docs §2): 3 samples per pixel → BGRA directly.
+/// RgbColorPipeline (docs): 3 samples per pixel → BGRA directly.
 fn render_rgb_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     let pixel = PixelDataRef::from_dataset(dataset)?;
     if pixel.samples_per_pixel() != 3 {
@@ -2276,7 +2284,7 @@ fn render_rgb_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
 /// A palette lookup resolved once, at [`DicomImage`] construction.
 ///
 /// Rebuilding it per frame re-parsed the three descriptors and the channel data
-/// and re-allocated the entry table on every render (§10). The flat table is
+/// and re-allocated the entry table on every render. The flat table is
 /// indexed by the normalised stored value, so a pixel costs one normalize and
 /// one indexed read.
 struct PaletteLut {
@@ -2313,7 +2321,7 @@ impl PaletteLut {
         let depth = BitDepth::new(bits, stored, pixel.high_bit(), false);
         // `normalize` passes a raw value through when the depth metadata is
         // malformed, so the table only shrinks to `1 << stored` when the
-        // normalised value is guaranteed to fit (docs §9.2).
+        // normalised value is guaranteed to fit (docs).
         let reachable = depth.normalize(u16::MAX) as usize;
         let entries = (reachable + 1).max(1).min(1usize << bits);
         // PS3.3 C.7.6.3.1.5: input value v maps to entry (v - first_mapped), and
@@ -2352,7 +2360,7 @@ fn palette_lut_builds() -> usize {
     PALETTE_LUT_BUILDS.with(std::cell::Cell::get)
 }
 
-/// PaletteColorPipeline (docs §2): palette index → `BitsAllocated`-wide BGRA LUT.
+/// PaletteColorPipeline (docs): palette index → `BitsAllocated`-wide BGRA LUT.
 ///
 /// `lut` is the table cached by [`DicomImage`]; the free [`render_frame`] entry
 /// point passes `None` and builds one for that call.
@@ -2688,7 +2696,7 @@ fn emit_ybr_420<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     }
 }
 
-/// YCbCr → RGB pipelines (docs §2, PS3.3 C.7.6.3.1.2): YBR_FULL (4:4:4 full
+/// YCbCr → RGB pipelines (docs, PS3.3 C.7.6.3.1.2): YBR_FULL (4:4:4 full
 /// range), YBR_FULL_422 (4:2:2, full range), YBR_PARTIAL_422 (4:2:2,
 /// studio/limited range) and YBR_PARTIAL_420 (4:2:0, studio range). Compressed
 /// YBR_ICT/RCT reach here only via the codec layer, so this handles native
@@ -2703,7 +2711,7 @@ fn render_ybr_frame(
     // PS3.3 C.7.6.3.1.2/3: every YBR interpretation is three-sample. A dataset
     // claiming otherwise is inconsistent, and reading it as YCbCr would
     // reinterpret an alpha sample or padding as chroma and return a plausible
-    // but wrong image instead of failing (docs §10).
+    // but wrong image instead of failing (docs).
     if pixel.samples_per_pixel() != 3 {
         return Err(unsupported(&format!(
             "{:?} requires samples per pixel 3, got {}",
@@ -2960,7 +2968,7 @@ mod tests {
 
     #[test]
     fn monochrome1_renders_inverted_relative_to_monochrome2() {
-        // Same pixels + window, differing PI: MONOCHROME1 must invert (docs/architecture.md §10).
+        // Same pixels + window, differing PI: MONOCHROME1 must invert.
         let m2 = gray_image(1, 2, 8, &[0, 255], Some(127.5), Some(255.0));
         let mut m1 = m2.clone();
         m1.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME1");
@@ -3058,7 +3066,7 @@ mod tests {
     }
 
     /// Inserts a LUT sequence at `seq_tag` whose one item maps stored values
-    /// `[first .. first+entries)` through `data` (8-bit entries). A negative
+    /// `[first.. first+entries)` through `data` (8-bit entries). A negative
     /// first-mapped value is written with an `SS` descriptor, as the standard
     /// requires for a signed input (PS3.3 C.11.2.1.1).
     fn put_lut_seq(ds: &mut Dataset, seq_tag: Tag, first: i16, data: &[u8]) {
@@ -3094,7 +3102,7 @@ mod tests {
         put_lut_seq(ds, Tag::MODALITY_LUT_SEQUENCE, first, data);
     }
 
-    /// Inserts a 16-bit-entry VOI LUT Sequence mapping `[first ..)` through `data`.
+    /// Inserts a 16-bit-entry VOI LUT Sequence mapping `[first..)` through `data`.
     fn put_voi_lut_16(ds: &mut Dataset, first: i16, data: &[u16]) {
         let seq = ds.insert_sequence(Tag::VOILUT_SEQUENCE);
         let mut item = Dataset::new();
@@ -3839,7 +3847,7 @@ mod tests {
 
     #[test]
     fn from_min_max_streams_a_known_sixteen_bit_frame_window() {
-        // §10: the min/max window is derived without materialising a Vec<f64>.
+        //: the min/max window is derived without materialising a Vec<f64>.
         // Known samples 7..65535 → centre (7+65535)/2 = 32771, width 65528.
         let samples = [7u16, 100, 4096, 40000, 65535];
         let ds = gray_image(5, 1, 16, &samples, None, None);
@@ -3948,7 +3956,7 @@ mod tests {
     #[test]
     fn per_frame_functional_window_renders_each_frame_differently() {
         // Two frames with the SAME stored value (100) but each carrying its own
-        // window: only a per-frame end-to-end render can honour that (§10).
+        // window: only a per-frame end-to-end render can honour that.
         let mut ds = gray_image(1, 1, 8, &[100, 100], None, None);
         ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, "2"); // NumberOfFrames
         put_per_frame_windows(&mut ds, &[(100.0, 2.0), (0.0, 400.0)]);
@@ -4359,7 +4367,7 @@ mod tests {
 
     #[test]
     fn an_encapsulated_image_decodes_lazily_and_caches_the_frame() {
-        // §B1: construction resolves structure only; the pixel decode happens on
+        // B1: construction resolves structure only; the pixel decode happens on
         // the first render and the frame is then cached.
         use crate::model::transfer_syntax::syntaxes;
         use crate::pixel::codec::{Codec, CodecRegistry};
@@ -4513,7 +4521,7 @@ mod tests {
     fn ybr_with_four_samples_is_rejected() {
         // PS3.3 C.7.6.3.1.2: YBR is three-sample. With four samples the frame
         // length check still passes and the chroma reads reinterpret the extra
-        // sample, returning a plausible but wrong image (docs §10).
+        // sample, returning a plausible but wrong image (docs).
         let samples = vec![128u8; 4 * 4 * 4];
         let mut ds = ybr_full_image(4, 4, 0, &samples);
         ds.insert_value(Tag::SAMPLES_PER_PIXEL, 4u16);
@@ -4900,7 +4908,7 @@ mod tests {
 
     #[test]
     fn a_planar_ybr_full_422_frame_is_rejected() {
-        // PS3.3 / docs §5: YBR_FULL_422 is planar-configuration 0; planar 1 is an
+        // PS3.3 / docs: YBR_FULL_422 is planar-configuration 0; planar 1 is an
         // error, not a different byte layout to guess at.
         let mut ds = ybr422_image("YBR_FULL_422", 2, &[76, 76, 85, 255]);
         ds.insert_value(Tag::PLANAR_CONFIGURATION, 1u16); // PlanarConfiguration = 1
@@ -5266,7 +5274,7 @@ mod tests {
 
     #[test]
     fn dicom_image_geometry_matches_the_dataset_attributes() {
-        // §10: the cached accessors must agree with the dataset's own tags.
+        //: the cached accessors must agree with the dataset's own tags.
         let ds = gray_image(
             3,
             2,
@@ -5287,7 +5295,7 @@ mod tests {
 
     #[test]
     fn rendering_the_same_dataset_twice_yields_identical_bytes() {
-        // §10: with the dataset borrowed (cloned per render for now) a second
+        //: with the dataset borrowed (cloned per render for now) a second
         // render of the same frame must be byte-identical — no state leaks.
         let ds = gray_image(
             4,
@@ -5312,7 +5320,7 @@ mod tests {
 
     #[test]
     fn dicom_image_renders_multiple_frames_with_a_voi_lut() {
-        // §10: the VOI LUT is parsed once per DicomImage; every frame must still
+        //: the VOI LUT is parsed once per DicomImage; every frame must still
         // render exactly like the free renderer, which re-parses each call.
         let mut ds = gray_image(2, 1, 8, &[10, 11, 20, 21], None, None);
         ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, "2");
@@ -5993,7 +6001,7 @@ mod tests {
 
     #[test]
     fn the_precalculated_window_matches_per_pixel_mapping() {
-        // §10: the renderer evaluates the window once per distinct stored value.
+        //: the renderer evaluates the window once per distinct stored value.
         // It must agree exactly with applying the mapping to every pixel, for
         // unsigned and signed data and for an inverted window.
         for (bits, signed, samples) in [
@@ -6322,7 +6330,7 @@ mod tests {
         // 8x8 16-bit needs 128 bytes. A single 64-byte fragment under a native
         // syntax passes the encapsulation gate and reaches the pixel pass with a
         // buffer shorter than rows*columns*unit; the min/max slice used to panic
-        // with "range end index out of range" (docs §10/§13: no panic, no blank).
+        // with "range end index out of range" (no panic, no blank).
         let mut ds = gray_image(8, 8, 16, &[], Some(128.0), Some(256.0));
         ds.remove(&Tag::PIXEL_DATA);
         let fragments = ds.insert_fragments(Tag::PIXEL_DATA, Vr::Ob);

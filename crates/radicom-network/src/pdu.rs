@@ -1,8 +1,8 @@
-//! PDU codec (NET-02; docs/architecture.md §11).
+//! PDU codec (NET-02).
 //!
 //! Every PDU is `type(1) reserved(1) length(4, big endian)` followed by
 //! `length` bytes of body. Decoding is total: any malformed input becomes a
-//! typed error, never a panic (docs/architecture.md §11 fuzz requirement).
+//! typed error, never a panic (fuzz requirement).
 
 use crate::error::{AbortSource, NetworkError, RejectResult, RejectSource, Result};
 use bytes::Bytes;
@@ -33,23 +33,31 @@ pub fn clamp_max_pdu_length(configured: u32) -> u32 {
 /// The Application Context Name every DICOM association uses.
 ///
 /// Bound to the generated constant so a dictionary regeneration keeps the
-/// negotiation identity in step (docs/architecture.md §2.1).
+/// negotiation identity in step.
 pub const APPLICATION_CONTEXT: &str = radicom::uids::DICOM_APPLICATION_CONTEXT;
 
-/// PDU type codes (§11.2).
+/// PDU type codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PduType {
+    /// A-ASSOCIATE-RQ (`0x01`): the association request.
     AssociateRq = 0x01,
+    /// A-ASSOCIATE-AC (`0x02`): the association acceptance.
     AssociateAc = 0x02,
+    /// A-ASSOCIATE-RJ (`0x03`): the association rejection.
     AssociateRj = 0x03,
+    /// P-DATA-TF (`0x04`): command and dataset PDVs.
     PDataTf = 0x04,
+    /// A-RELEASE-RQ (`0x05`): the release request.
     ReleaseRq = 0x05,
+    /// A-RELEASE-RP (`0x06`): the release response.
     ReleaseRp = 0x06,
+    /// A-ABORT (`0x07`): an association abort.
     Abort = 0x07,
 }
 
 impl PduType {
+    /// Parses the one-byte PDU type; `None` for a code this crate does not know.
     pub fn from_code(code: u8) -> Option<Self> {
         Some(match code {
             0x01 => PduType::AssociateRq,
@@ -67,16 +75,24 @@ impl PduType {
 /// A decoded PDU.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pdu {
+    /// A-ASSOCIATE-RQ body.
     AssociateRq(Associate),
+    /// A-ASSOCIATE-AC body.
     AssociateAc(Associate),
+    /// A-ASSOCIATE-RJ body.
     AssociateRj(AssociateRj),
+    /// P-DATA-TF body.
     PData(PData),
+    /// A-RELEASE-RQ, which has no body.
     ReleaseRq,
+    /// A-RELEASE-RP, which has no body.
     ReleaseRp,
+    /// A-ABORT body.
     Abort(Abort),
 }
 
 impl Pdu {
+    /// The wire type code of this PDU.
     pub fn pdu_type(&self) -> PduType {
         match self {
             Pdu::AssociateRq(_) => PduType::AssociateRq,
@@ -90,7 +106,7 @@ impl Pdu {
     }
 }
 
-/// Item type codes used inside A-ASSOCIATE and user information (§11.2).
+/// Item type codes used inside A-ASSOCIATE and user information.
 mod item {
     pub const APPLICATION_CONTEXT: u8 = 0x10;
     pub const PRESENTATION_CONTEXT_RQ: u8 = 0x20;
@@ -112,15 +128,18 @@ mod item {
 /// One proposed or accepted presentation context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PresentationContext {
-    /// Odd, 1..=255 (§11.2).
+    /// Odd, 1..=255.
     pub id: u8,
+    /// The proposed abstract syntax UID.
     pub abstract_syntax: String,
+    /// Proposed transfer syntax UIDs; an accepted context names the chosen one.
     pub transfer_syntaxes: Vec<String>,
     /// AC only: 0 = acceptance, otherwise the reject reason.
     pub result: u8,
 }
 
 impl PresentationContext {
+    /// A proposed context with the acceptance result `0`.
     pub fn new(id: u8, abstract_syntax: impl Into<String>, transfer_syntaxes: Vec<String>) -> Self {
         PresentationContext {
             id,
@@ -130,22 +149,27 @@ impl PresentationContext {
         }
     }
 
+    /// True when `result` is `0`, the acceptance code.
     pub fn is_accepted(&self) -> bool {
         self.result == 0
     }
 }
 
-/// Role selection pair for one abstract syntax (§11.2).
+/// Role selection pair for one abstract syntax.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleSelection {
+    /// The abstract syntax this role pair applies to.
     pub sop_class: String,
+    /// True when the SCU role is proposed (RQ) or accepted (AC).
     pub scu_role: bool,
+    /// True when the SCP role is proposed (RQ) or accepted (AC).
     pub scp_role: bool,
 }
 
-/// Extended negotiation for one SOP class (§11.2).
+/// Extended negotiation for one SOP class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtendedNegotiation {
+    /// The SOP class this extended negotiation applies to.
     pub sop_class: String,
     /// Service Class Application Information, raw across the wire: the byte at
     /// index `n - 1` is field `n`, one byte per field, no length prefixes
@@ -155,10 +179,12 @@ pub struct ExtendedNegotiation {
     pub accepted: Vec<u8>,
 }
 
-/// Asynchronous operations window (§11.2, item 0x53).
+/// Asynchronous operations window (item 0x53).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsyncOperations {
+    /// Concurrency the requestor may invoke on the acceptor.
     pub invoked: u16,
+    /// Concurrency the acceptor may perform for the requestor.
     pub performed: u16,
 }
 
@@ -206,14 +232,16 @@ impl AsyncOperations {
     }
 }
 
-/// User identity negotiation (§11.2).
+/// User identity negotiation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserIdentity {
     /// 1 = username, 2 = username+passcode, 3 = Kerberos, 4 = SAML, 5 = JWT.
     pub identity_type: u8,
+    /// The primary identity field, length-prefixed on the wire (§D.3.3.7).
     pub primary: Vec<u8>,
     /// Only meaningful for type 2.
     pub secondary: Vec<u8>,
+    /// True when the requestor asks for a positive response item (§D.3.3.7).
     pub positive_response_requested: bool,
 }
 
@@ -232,23 +260,30 @@ impl UserIdentity {
     }
 }
 
-/// User information sub-items (§11.2).
+/// User information sub-items.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UserInformation {
+    /// Maximum PDU length this side receives; `0` means unlimited on the wire.
     pub max_pdu_length: u32,
+    /// Implementation Class UID sub-item (`0x52`), omitted when `None`.
     pub implementation_class_uid: Option<String>,
+    /// Implementation Version Name sub-item (`0x55`), omitted when `None`.
     pub implementation_version_name: Option<String>,
+    /// Asynchronous operations window (`0x53`), omitted at the `(1,1)` default.
     pub async_operations: Option<AsyncOperations>,
+    /// Role selection sub-items (`0x54`), one per abstract syntax.
     pub role_selections: Vec<RoleSelection>,
+    /// SOP class extended negotiation sub-items (`0x56`), one per SOP class.
     pub extended_negotiations: Vec<ExtendedNegotiation>,
     /// Common extended negotiation items, one per SOP class (RQ only).
     pub common_extended: Vec<CommonExtended>,
+    /// User identity request sub-item (`0x58`), RQ only.
     pub user_identity: Option<UserIdentity>,
     /// AC only: the server's answer to a user identity request.
     pub user_identity_response: Option<Vec<u8>>,
 }
 
-/// SOP class common extended negotiation (§11.2).
+/// SOP class common extended negotiation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommonExtended {
     /// SOP class whose service class and generalizations are identified.
@@ -269,14 +304,20 @@ impl UserInformation {
     }
 }
 
-/// A-ASSOCIATE-RQ or A-ASSOCIATE-AC body (§11.2).
+/// A-ASSOCIATE-RQ or A-ASSOCIATE-AC body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Associate {
+    /// Protocol version, `1` in the current standard.
     pub protocol_version: u16,
+    /// The called AE title, the SCP the association addresses.
     pub called_ae: String,
+    /// The calling AE title, the SCU opening the association.
     pub calling_ae: String,
+    /// The application context UID; always [`APPLICATION_CONTEXT`].
     pub application_context: String,
+    /// The proposed (RQ) or accepted (AC) presentation contexts.
     pub presentation_contexts: Vec<PresentationContext>,
+    /// The user information item.
     pub user_information: UserInformation,
 }
 
@@ -294,17 +335,21 @@ impl Associate {
     }
 }
 
-/// A-ASSOCIATE-RJ body (§11.2).
+/// A-ASSOCIATE-RJ body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssociateRj {
+    /// Permanent or transient rejection.
     pub result: RejectResult,
+    /// Who rejected: the called AE, the ACSE provider or the presentation provider.
     pub source: RejectSource,
+    /// Reason code, whose wording depends on `source`.
     pub reason: u8,
 }
 
-/// One PDV inside a P-DATA-TF (§11.2).
+/// One PDV inside a P-DATA-TF.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pdv {
+    /// The presentation context ID this PDV belongs to.
     pub context_id: u8,
     /// True for a command PDV, false for a dataset PDV.
     pub is_command: bool,
@@ -315,16 +360,19 @@ pub struct Pdv {
     pub data: Bytes,
 }
 
-/// P-DATA-TF body (§11.2).
+/// P-DATA-TF body.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PData {
+    /// The PDVs in wire order, each tagged as command or dataset.
     pub pdvs: Vec<Pdv>,
 }
 
-/// A-ABORT body (§11.2).
+/// A-ABORT body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Abort {
+    /// Who aborted: the service user (`0`) or the service provider (`2`).
     pub source: AbortSource,
+    /// Abort reason code, carried through unchanged.
     pub reason: u8,
 }
 
@@ -390,7 +438,7 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// AE titles are 16 bytes, space padded (§11.2).
+/// AE titles are 16 bytes, space padded.
 fn decode_ae(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes)
         .trim_end_matches([' ', '\0'])
@@ -470,7 +518,7 @@ fn decode_associate(body: &[u8], is_rq: bool) -> Result<Associate> {
             item::USER_INFORMATION => {
                 user_information = decode_user_information(value, is_rq)?;
             }
-            // unknown top-level items are skipped by length (§11.2)
+            // unknown top-level items are skipped by length
             _ => {}
         }
         offset = end;
@@ -525,7 +573,7 @@ fn decode_presentation_context(value: &[u8], is_ac: bool) -> Result<Presentation
 /// Decodes the user-information sub-items.
 ///
 /// Item 0x56 means "requested" in an RQ and "accepted" in an AC: the wire
-/// cannot say which, so the association direction decides (§11.2).
+/// cannot say which, so the association direction decides.
 fn decode_user_information(value: &[u8], is_rq: bool) -> Result<UserInformation> {
     let mut out = UserInformation::default();
     let mut offset = 0usize;
@@ -916,7 +964,7 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
                 radicom::uids::IMPLICIT_VR_LITTLE_ENDIAN
             };
             // an A-ASSOCIATE-AC carries exactly one accepted transfer syntax and
-            // never repeats the abstract syntax (§9.3.3)
+            // never repeats the abstract syntax
             push_item(&mut body, item::TRANSFER_SYNTAX, syntax.as_bytes())?;
         }
         push_item(
@@ -1043,7 +1091,7 @@ fn encode_pdata_into(p: &PData, out: &mut Vec<u8>) {
     let start = out.len();
     out.extend_from_slice(&[0x04, 0, 0, 0, 0, 0]);
     for pdv in &p.pdvs {
-        // value is padded to an even length on the wire (§11.2)
+        // value is padded to an even length on the wire
         let pad = pdv.data.len() % 2;
         let value_len = pdv.data.len() + pad;
         out.extend_from_slice(&((value_len + 2) as u32).to_be_bytes());
@@ -1578,7 +1626,7 @@ mod tests {
     fn ae_titles_are_padded_and_trimmed() {
         let assoc = Associate::new("SHORT", "A-VERY-LONG-AE-TITLE");
         let bytes = encode(&Pdu::AssociateRq(assoc));
-        // called AE occupies bytes 6+4 .. 6+20 and must be space padded
+        // called AE occupies bytes 6+4.. 6+20 and must be space padded
         assert_eq!(&bytes[10..26], b"SHORT           ");
         // calling AE is truncated to 16 *bytes*
         assert_eq!(&bytes[26..42], b"A-VERY-LONG-AE-T");
@@ -1688,7 +1736,7 @@ mod tests {
         pc.result = 0;
         ac.presentation_contexts.push(pc);
         let bytes = encode(&Pdu::AssociateAc(ac));
-        // §9.3.3: an AC context answers with the result and exactly one accepted
+        //: an AC context answers with the result and exactly one accepted
         // transfer syntax; it never repeats the abstract syntax.
         match decode(&bytes).unwrap() {
             Pdu::AssociateAc(back) => {
@@ -1774,7 +1822,7 @@ mod tests {
     #[test]
     fn extended_negotiation_lands_on_the_side_matching_the_pdu() {
         // item 0x56 carries "requested" in an RQ and "accepted" in an AC; the
-        // wire cannot say which, so the PDU type must decide (§11.2)
+        // wire cannot say which, so the PDU type must decide
         let mut assoc = Associate::new("SCP", "SCU");
         assoc
             .user_information

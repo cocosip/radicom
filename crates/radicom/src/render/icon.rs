@@ -1,5 +1,4 @@
-//! DICOM icon image from an Icon Image Sequence item (REND-10;
-//! docs/architecture.md §10).
+//! DICOM icon image from an Icon Image Sequence item (REND-10).
 //!
 //! `(0088,0200)` IconImageSequence items carry a small preview whose pixel data
 //! is stored native even when the parent image is compressed. This module parses
@@ -31,7 +30,7 @@ impl IconImage {
     /// Builds an icon from one Icon Image Sequence item (`(0088,0200)`).
     ///
     /// Rejects a photometric interpretation other than MONOCHROME1/2 or PALETTE
-    /// COLOR (docs §1.4), and forces NumberOfFrames to 1 so only the first frame
+    /// COLOR (docs), and forces NumberOfFrames to 1 so only the first frame
     /// is rendered.
     pub fn try_from_sequence_item(item: &Dataset) -> Result<IconImage, Error> {
         let pi_text = item
@@ -52,7 +51,7 @@ impl IconImage {
         // An icon's pixel data must be a native byte value. A fragmented item can
         // only be decoded by a codec, which may not be registered, and forcing a
         // native syntax on it made the renderer read fragments as native samples
-        // and panic (docs §10). Reject it instead of pretending it is native.
+        // and panic (docs). Reject it instead of pretending it is native.
         if matches!(
             item.item(&crate::pixel::PIXEL_DATA),
             Some(crate::model::item::DicomItem::Fragments(_))
@@ -63,7 +62,7 @@ impl IconImage {
         }
 
         // clone so we can normalise without touching the source item, and force
-        // a single frame (docs §1.4)
+        // a single frame (docs)
         let mut owned = item.clone();
         owned.insert_str(NUMBER_OF_FRAMES, crate::model::vr::Vr::Is, "1");
         // an icon's pixel data is stored native; make its syntax explicit so the

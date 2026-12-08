@@ -1,5 +1,5 @@
 //! Association model and presentation-context negotiation
-//! (NET-03/04; docs/architecture.md §11).
+//! (NET-03/04).
 //!
 //! This module is pure logic: it decides which presentation contexts an SCP
 //! accepts and which one a message should travel on. No IO happens here, so
@@ -8,43 +8,58 @@
 use crate::error::{NetworkError, Result};
 use crate::pdu::{PresentationContext, RoleSelection, UserInformation};
 
-/// Well-known SOP class UIDs used by the negotiation rules (§11.2).
+/// Well-known SOP class UIDs used by the negotiation rules.
 ///
 /// Bound to the generated `radicom::uids` table so there is a single definition
-/// of each value (docs/architecture.md §2.1); the short local names are the
+/// of each value; the short local names are the
 /// ergonomic aliases the negotiation code reads best with.
 pub mod sop_class {
+    /// Verification SOP Class, the abstract syntax of C-ECHO.
     pub const VERIFICATION: &str = radicom::uids::VERIFICATION;
+    /// Storage Commitment Push Model SOP Class.
     pub const STORAGE_COMMITMENT_PUSH: &str = radicom::uids::STORAGE_COMMITMENT_PUSH_MODEL;
+    /// Patient Root Query/Retrieve Information Model - FIND.
     pub const PATIENT_ROOT_QR_FIND: &str =
         radicom::uids::PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND;
+    /// Patient Root Query/Retrieve Information Model - MOVE.
     pub const PATIENT_ROOT_QR_MOVE: &str =
         radicom::uids::PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE;
+    /// Patient Root Query/Retrieve Information Model - GET.
     pub const PATIENT_ROOT_QR_GET: &str =
         radicom::uids::PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET;
+    /// Study Root Query/Retrieve Information Model - FIND.
     pub const STUDY_ROOT_QR_FIND: &str =
         radicom::uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND;
+    /// Study Root Query/Retrieve Information Model - MOVE.
     pub const STUDY_ROOT_QR_MOVE: &str =
         radicom::uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE;
+    /// Study Root Query/Retrieve Information Model - GET.
     pub const STUDY_ROOT_QR_GET: &str =
         radicom::uids::STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET;
+    /// Modality Worklist Information Model - FIND.
     pub const MODALITY_WORKLIST_FIND: &str =
         radicom::uids::MODALITY_WORKLIST_INFORMATION_MODEL_FIND;
 }
 
 /// Well-known transfer syntax UIDs used by the negotiation rules.
 pub mod transfer_syntax {
+    /// Implicit VR Little Endian.
     pub const IMPLICIT_VR_LITTLE_ENDIAN: &str = radicom::uids::IMPLICIT_VR_LITTLE_ENDIAN;
+    /// Explicit VR Little Endian.
     pub const EXPLICIT_VR_LITTLE_ENDIAN: &str = radicom::uids::EXPLICIT_VR_LITTLE_ENDIAN;
+    /// Deflated Explicit VR Little Endian.
     pub const DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN: &str =
         radicom::uids::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN;
+    /// Explicit VR Big Endian, retired from the standard.
     pub const EXPLICIT_VR_BIG_ENDIAN: &str = radicom::uids::EXPLICIT_VR_BIG_ENDIAN_RETIRED;
 }
 
-/// Presentation-context states (§11.2).
+/// Presentation-context states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextState {
+    /// A proposed context awaiting the SCP's answer (RQ only).
     Proposed,
+    /// 0 — accepted.
     Accept,
     /// 1 — rejected, user-reason not specified.
     RejectUser,
@@ -72,6 +87,7 @@ impl ContextState {
         })
     }
 
+    /// Decodes the AC result code; anything outside 0..=4 is a syntax rejection.
     pub fn from_result_code(code: u8) -> Self {
         match code {
             0 => ContextState::Accept,
@@ -82,12 +98,13 @@ impl ContextState {
         }
     }
 
+    /// True when the SCP accepted this context.
     pub fn is_accept(self) -> bool {
         self == ContextState::Accept
     }
 }
 
-/// Assigns presentation-context IDs: odd, 1, 3, 5, ... (§11.2).
+/// Assigns presentation-context IDs: odd, 1, 3, 5,....
 #[derive(Debug, Clone)]
 pub struct ContextIdAllocator {
     /// The next candidate ID; 0 marks exhaustion (IDs are odd, so 0 is free).
@@ -120,16 +137,21 @@ impl ContextIdAllocator {
     }
 }
 
-/// A proposed presentation context before negotiation (§11.2).
+/// A proposed presentation context before negotiation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProposedContext {
+    /// The presentation context ID, odd and 1..=255.
     pub id: u8,
+    /// The proposed abstract syntax UID.
     pub abstract_syntax: String,
+    /// The proposed transfer syntaxes, in offer order.
     pub transfer_syntaxes: Vec<String>,
+    /// Role selections the requestor asks for on this context.
     pub roles: Vec<RoleSelection>,
 }
 
 impl ProposedContext {
+    /// A proposed context with no role selections.
     pub fn new(id: u8, abstract_syntax: impl Into<String>, transfer_syntaxes: Vec<String>) -> Self {
         ProposedContext {
             id,
@@ -140,7 +162,7 @@ impl ProposedContext {
     }
 
     /// True when this context has the same abstract syntax, transfer syntax
-    /// set and roles as `other` (§11.2 dedup rule).
+    /// set and roles as `other` (dedup rule).
     pub fn is_duplicate_of(&self, other: &ProposedContext) -> bool {
         if self.abstract_syntax != other.abstract_syntax || self.roles.len() != other.roles.len() {
             return false;
@@ -161,7 +183,7 @@ impl ProposedContext {
     }
 }
 
-/// Builds the proposed context set, deduplicating identical entries (§11.2).
+/// Builds the proposed context set, deduplicating identical entries.
 #[derive(Debug, Clone, Default)]
 pub struct ContextSetBuilder {
     contexts: Vec<ProposedContext>,
@@ -169,6 +191,7 @@ pub struct ContextSetBuilder {
 }
 
 impl ContextSetBuilder {
+    /// An empty context set with the first odd ID available.
     pub fn new() -> Self {
         Self::default()
     }
@@ -221,6 +244,7 @@ impl ContextSetBuilder {
         Ok(id)
     }
 
+    /// The proposed contexts in the order they were added.
     pub fn contexts(&self) -> &[ProposedContext] {
         &self.contexts
     }
@@ -248,16 +272,20 @@ impl ContextSetBuilder {
 /// The SCP-side answer for one proposed context.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NegotiatedContext {
+    /// The presentation context ID the SCP answered.
     pub id: u8,
+    /// The abstract syntax this context carries.
     pub abstract_syntax: String,
     /// Exactly one syntax when accepted.
     pub transfer_syntax: String,
+    /// Acceptance or the rejection reason.
     pub state: ContextState,
     /// Role selections this side agreed to.
     pub roles: Vec<RoleSelection>,
 }
 
 impl NegotiatedContext {
+    /// True when the SCP accepted this context.
     pub fn is_accepted(&self) -> bool {
         self.state.is_accept()
     }
@@ -276,7 +304,7 @@ impl NegotiatedContext {
     }
 }
 
-/// How the SCP chooses among offered transfer syntaxes (§11.2).
+/// How the SCP chooses among offered transfer syntaxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyntaxPriority {
     /// Offer order wins: the first offered syntax the SCP supports.
@@ -286,7 +314,7 @@ pub enum SyntaxPriority {
     Preferred,
 }
 
-/// SCP-side negotiation: decides acceptance per proposed context (§11.2).
+/// SCP-side negotiation: decides acceptance per proposed context.
 #[derive(Debug, Clone)]
 pub struct NegotiationPolicy {
     /// Abstract syntaxes this SCP supports.
@@ -295,6 +323,7 @@ pub struct NegotiationPolicy {
     pub supported_syntaxes: Vec<String>,
     /// `true` to grant role selection requests.
     pub accept_roles: bool,
+    /// How to choose among the offered transfer syntaxes.
     pub priority: SyntaxPriority,
 }
 
@@ -321,7 +350,7 @@ impl NegotiationPolicy {
         }
     }
 
-    /// Negotiates every proposed context, in order (§11.2).
+    /// Negotiates every proposed context, in order.
     pub fn negotiate(&self, proposed: &[PresentationContext]) -> Vec<NegotiatedContext> {
         proposed.iter().map(|pc| self.negotiate_one(pc)).collect()
     }
@@ -387,7 +416,7 @@ impl NegotiationPolicy {
     }
 }
 
-/// The association's view of accepted contexts, used to route messages (§11.2).
+/// The association's view of accepted contexts, used to route messages.
 #[derive(Debug, Clone, Default)]
 pub struct AcceptedContexts {
     contexts: Vec<NegotiatedContext>,
@@ -396,6 +425,7 @@ pub struct AcceptedContexts {
 }
 
 impl AcceptedContexts {
+    /// Keeps only the accepted contexts, leaving the peer identity empty.
     pub fn from_negotiated(contexts: Vec<NegotiatedContext>) -> Self {
         AcceptedContexts {
             contexts: contexts.into_iter().filter(|c| c.is_accepted()).collect(),
@@ -413,10 +443,12 @@ impl AcceptedContexts {
         &self.peer
     }
 
+    /// Every accepted context, in negotiation order.
     pub fn all(&self) -> &[NegotiatedContext] {
         &self.contexts
     }
 
+    /// True when the SCP accepted no context at all.
     pub fn is_empty(&self) -> bool {
         self.contexts.is_empty()
     }
@@ -544,7 +576,7 @@ impl AcceptedContexts {
             .find(|c| c.abstract_syntax == abstract_syntax)
     }
 
-    /// Picks the context a message should travel on (§11.2):
+    /// Picks the context a message should travel on:
     /// an exact syntax match first, then the first context of the abstract
     /// syntax, otherwise `SopClassNotSupported`.
     pub fn pick(
@@ -572,7 +604,7 @@ impl AcceptedContexts {
     }
 
     /// True when the peer holds the SCP role for the abstract syntax, so this
-    /// side may send it requests of that class (§11.2).
+    /// side may send it requests of that class.
     ///
     /// This is the acceptor's view: role selection pairs are stored as they
     /// were granted to the association's requestor.
@@ -593,7 +625,7 @@ impl AcceptedContexts {
     }
 }
 
-/// Builds the user-information item for an association request (§11.2).
+/// Builds the user-information item for an association request.
 pub fn build_user_information(
     max_pdu_length: u32,
     implementation_class_uid: &str,

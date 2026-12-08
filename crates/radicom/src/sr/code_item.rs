@@ -1,4 +1,4 @@
-//! SR support types (SR-02; docs/architecture.md §12).
+//! SR support types (SR-02).
 //!
 //! `CodeItem` is the coded-entry triple that SR (and many other IODs) reuse.
 //! PS3.3 §8.8 gives it a single tag set: `CodingSchemeDesignator (0008,0102)`,
@@ -12,7 +12,7 @@ use crate::model::dataset::Dataset;
 use crate::model::tag::Tag;
 use crate::model::vr::Vr;
 
-/// A coded entry: value + coding scheme (+ optional meaning/version) (§12.3).
+/// A coded entry: value + coding scheme (+ optional meaning/version).
 ///
 /// Equality is derived, so it compares all four fields **including the meaning
 /// text**; fo-dicom's `DicomCodeItem.Equals` compares only value, scheme and
@@ -21,13 +21,18 @@ use crate::model::vr::Vr;
 /// display text of a tree node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeItem {
+    /// The code value (CodeValue, LongCodeValue or URNCodeValue).
     pub value: String,
+    /// CodingSchemeDesignator; empty for a URN code value.
     pub scheme: String,
+    /// CodeMeaning, the human-readable text; `None` when absent.
     pub meaning: Option<String>,
+    /// CodingSchemeVersion; `None` when absent.
     pub scheme_version: Option<String>,
 }
 
 impl CodeItem {
+    /// Builds a code item from its value and coding scheme designator.
     pub fn new(value: impl Into<String>, scheme: impl Into<String>) -> Self {
         CodeItem {
             value: value.into(),
@@ -47,18 +52,20 @@ impl CodeItem {
         }
     }
 
+    /// Sets CodeMeaning and returns the item.
     pub fn with_meaning(mut self, meaning: impl Into<String>) -> Self {
         self.meaning = Some(meaning.into());
         self
     }
 
+    /// Sets CodingSchemeVersion and returns the item.
     pub fn with_version(mut self, version: impl Into<String>) -> Self {
         self.scheme_version = Some(version.into());
         self
     }
 
     /// Writes this code into `dataset`, choosing the value slot by the code
-    /// value's length and form (§12.3).
+    /// value's length and form.
     pub fn write_into(&self, dataset: &mut Dataset) {
         for tag in [
             Tag::CODE_VALUE,
@@ -87,7 +94,7 @@ impl CodeItem {
         }
     }
 
-    /// Reads a code from the item's value slot (§12.3).
+    /// Reads a code from the item's value slot.
     pub fn read_from(dataset: &Dataset) -> Result<Self, Error> {
         let value = [Tag::CODE_VALUE, Tag::LONG_CODE_VALUE, Tag::URN_CODE_VALUE]
             .into_iter()
@@ -182,7 +189,7 @@ impl CodeItem {
     }
 }
 
-/// The value slot for `value` (§12.3, PS3.3 §8.8).
+/// The value slot for `value` (PS3.3).
 ///
 /// A URN goes in `URNCodeValue` (UR); any other value longer than SH's 16
 /// bytes cannot live in `CodeValue` (SH) and uses `LongCodeValue` (UC).
@@ -207,7 +214,7 @@ fn is_urn(value: &str) -> bool {
 mod tests {
     use super::*;
 
-    // PS3.3 §8.8 tag numbers, spelled out so the assertions do not reuse the
+    // PS3.3 tag numbers, spelled out so the assertions do not reuse the
     // implementation's own constants.
     const CODE_VALUE: Tag = Tag::new(0x0008, 0x0100);
     const CODING_SCHEME_DESIGNATOR: Tag = Tag::new(0x0008, 0x0102);

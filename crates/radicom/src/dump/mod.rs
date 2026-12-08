@@ -264,15 +264,22 @@ fn with_uid_name(element: &DicomElement, options: &DumpOptions, out: &mut String
 /// A one-line summary of pixel data, for the CLI (INF-07).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PixelSummary {
+    /// (0028,0010) Rows.
     pub rows: u16,
+    /// (0028,0011) Columns.
     pub columns: u16,
+    /// (0028,0008) Number of Frames; 1 when absent.
     pub frames: u32,
+    /// (0028,0100) Bits Allocated; 0 when absent.
     pub bits_allocated: u16,
+    /// (0028,0002) Samples per Pixel; 1 when absent.
     pub samples_per_pixel: u16,
+    /// (0028,0004) Photometric Interpretation, trimmed; `?` when absent.
     pub photometric_interpretation: String,
 }
 
 impl PixelSummary {
+    /// The summary as one display line.
     pub fn one_line(&self) -> String {
         format!(
             "{}x{} × {} frame(s), {} bits, {} sample(s)/pixel, {}",

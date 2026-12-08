@@ -1,5 +1,4 @@
-//! DIMSE message encoding: command + dataset as one message (NET-05/06;
-//! docs/architecture.md §11).
+//! DIMSE message encoding: command + dataset as one message (NET-05/06).
 //!
 //! A message is a command set followed by an optional dataset. The command
 //! set is always Implicit VR Little Endian; the dataset uses the presentation
@@ -13,7 +12,7 @@ use radicom::io::writer::{DicomWriter, WriteOptions};
 use radicom::model::dataset::Dataset;
 use radicom::model::transfer_syntax::{syntaxes, TransferSyntax};
 
-/// Encodes a command set directly from the typed [`Command`] (§11.1).
+/// Encodes a command set directly from the typed [`Command`].
 ///
 /// This is the send-path encoder: [`Command::encode_into`] writes the fields
 /// straight into the output vector, so no command `Dataset` and no per-field
@@ -30,7 +29,7 @@ pub fn encode_command_set(command: &Command) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Encodes a command set, keeping its recomputed group length (§11.1).
+/// Encodes a command set, keeping its recomputed group length.
 ///
 /// Compatibility path for a caller that already holds the command `Dataset`;
 /// the send path uses [`encode_command_set`] instead.
@@ -51,7 +50,7 @@ pub fn encode_command(dataset: &Dataset) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Decodes a command set (§11.2).
+/// Decodes a command set.
 pub fn decode_command(bytes: &[u8]) -> Result<Dataset> {
     parse_dataset_bytes(bytes, &syntaxes::IMPLICIT_VR_LITTLE_ENDIAN).map_err(|e| {
         NetworkError::Io(std::io::Error::new(
@@ -61,7 +60,7 @@ pub fn decode_command(bytes: &[u8]) -> Result<Dataset> {
     })
 }
 
-/// Encodes a dataset under the negotiated syntax, dropping group lengths (§11.1).
+/// Encodes a dataset under the negotiated syntax, dropping group lengths.
 pub fn encode_dataset(dataset: &Dataset, syntax: &TransferSyntax) -> Result<Vec<u8>> {
     let options = WriteOptions {
         keep_group_lengths: false,
@@ -98,7 +97,7 @@ fn write_dataset<W: std::io::Write>(
     }
 }
 
-/// Decodes a dataset under the negotiated syntax (§11.2: validation off).
+/// Decodes a dataset under the negotiated syntax (: validation off).
 pub fn decode_dataset(bytes: &[u8], syntax: &TransferSyntax) -> Result<Dataset> {
     parse_dataset_bytes(bytes, syntax).map_err(|e| {
         NetworkError::Io(std::io::Error::new(
@@ -159,7 +158,7 @@ fn decode_error(error: radicom::Error) -> NetworkError {
     ))
 }
 
-/// Splits a command (and optional dataset) into P-DATA-TF PDUs (§11.1).
+/// Splits a command (and optional dataset) into P-DATA-TF PDUs.
 ///
 /// The command stream always occupies its own P-DATA-TF, before the dataset.
 pub fn split_message(
@@ -173,7 +172,7 @@ pub fn split_message(
     splitter.split_message(context_id, command, dataset)
 }
 
-/// True when a PDV sequence carries a command first, as required by §5.3.
+/// True when a PDV sequence carries a command first, as required by.
 pub fn starts_with_command(pdus: &[PData]) -> bool {
     pdus.first()
         .and_then(|p| p.pdvs.first())
@@ -186,7 +185,7 @@ pub fn starts_with_command(pdus: &[PData]) -> bool {
 /// Each PDU carries one PDV, so the sink holds at most one PDU's payload plus the
 /// chunk being appended: a multi-GB dataset streams in O(PDU) memory instead of
 /// being encoded into one `Vec<u8>`. The tail is held back and emitted by
-/// [`Self::finish`] so the final PDV can carry the "last" bit (§11.1).
+/// [`Self::finish`] so the final PDV can carry the "last" bit.
 ///
 /// ponytail: one PDV per PDU (the buffered splitter packs several) — slightly
 /// more PDUs on the wire for the same bytes; pack harder only if a peer objects.
@@ -263,7 +262,7 @@ impl<F: FnMut(bytes::Bytes) -> std::io::Result<()>> PduFramer<F> {
         Ok(())
     }
 
-    /// Emits the held tail as the last PDU of the message (§11.1). Idempotent.
+    /// Emits the held tail as the last PDU of the message. Idempotent.
     pub fn finish(&mut self) -> std::io::Result<()> {
         if self.finished {
             return Ok(());
@@ -297,7 +296,7 @@ impl<F: FnMut(bytes::Bytes) -> std::io::Result<()>> std::io::Write for PduFramer
 /// cheap because its buffers are shared (`Arc`).
 ///
 /// On any failure once the command PDUs are on the wire the peer holds a partial
-/// message, so this sends A-ABORT (§9.3.4) and returns a fatal error: the
+/// message, so this sends A-ABORT and returns a fatal error: the
 /// association must be dropped, not reused.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_message_streamed<W>(
@@ -405,7 +404,7 @@ where
 }
 
 /// Sends A-ABORT (source: service-user, i.e. this application) so a peer that
-/// saw a partial message discards it instead of waiting for the rest (§9.3.4).
+/// saw a partial message discards it instead of waiting for the rest.
 async fn abort<W>(stream: &mut W) -> std::io::Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -939,7 +938,7 @@ mod tests {
         let back = decode_dataset(&bytes, &syntaxes::EXPLICIT_VR_LITTLE_ENDIAN).unwrap();
         assert!(
             !back.contains(&Tag::new(0x0010, 0x0000)),
-            "group lengths removed on send (§11.1)"
+            "group lengths removed on send)"
         );
     }
 

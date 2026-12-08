@@ -163,7 +163,7 @@ async fn association_c_echo_refuses_a_non_verification_sop_class() {
 
 #[tokio::test]
 async fn a_deferred_response_is_not_a_window_violation() {
-    // A peer may answer this side's request after the fact (PS3.7 §9.3.1
+    // A peer may answer this side's request after the fact (PS3.7
     // asynchronous operations). `defer` used to treat any command whose field has
     // no response counterpart — including a *response* — as an overrun of the
     // negotiated window, so a legitimate late answer aborted the association.
@@ -1124,7 +1124,7 @@ struct RecordingProvider {
     stored: std::sync::Mutex<Vec<String>>,
     /// PatientName as the provider saw it, proving the dataset parsed.
     names: std::sync::Mutex<Vec<String>>,
-    /// `(originator AE, originator message ID)` per C-STORE (§11.4, D5).
+    /// `(originator AE, originator message ID)` per C-STORE (D5).
     origins: std::sync::Mutex<Vec<(Option<String>, Option<u16>)>>,
 }
 
@@ -2052,7 +2052,7 @@ async fn loopback_c_store_failure_keeps_the_connection() {
         crate::dimse::StatusState::Failure,
         "C-STORE rejected"
     );
-    // the connection survives a rejected instance (§11.2)
+    // the connection survives a rejected instance
     let echo = association
         .send_c_echo(sop_class::VERIFICATION)
         .await
@@ -2127,7 +2127,7 @@ async fn loopback_c_store_failure_with_a_non_ascii_comment_keeps_the_association
         .expect("the failure keeps its comment");
     assert!(comment.is_ascii(), "the wire comment is ASCII: {comment:?}");
 
-    // the connection survives a rejected instance (§11.2)
+    // the connection survives a rejected instance
     let echo = association
         .send_c_echo(sop_class::VERIFICATION)
         .await
@@ -3047,7 +3047,7 @@ struct GetProvider {
 impl ServiceProvider for GetProvider {
     fn supported_sop_classes(&self) -> Vec<String> {
         // the retrieve model plus the storage class the sub-operations
-        // travel on (§11.4)
+        // travel on)
         vec![
             sop_class::VERIFICATION.to_string(),
             sop_class::STUDY_ROOT_QR_GET.to_string(),
@@ -3874,7 +3874,7 @@ async fn c_get_without_a_reverse_store_handler_fails_fast() {
     .unwrap();
 
     // no handler registered: the caller learns immediately, before any
-    // sub-operation is attempted (§11.4)
+    // sub-operation is attempted
     match association
         .send_c_get(&crate::cget::CGetRequest::study("1.2.3.4", 1))
         .await
@@ -4172,7 +4172,7 @@ async fn an_invalid_identity_is_refused_before_connecting() {
         user_identity: Some(crate::pdu::UserIdentity {
             identity_type: 1,
             primary: b"user".to_vec(),
-            // a passcode without type 2 is invalid (§11.2)
+            // a passcode without type 2 is invalid
             secondary: b"pass".to_vec(),
             positive_response_requested: false,
         }),
@@ -4795,7 +4795,7 @@ async fn n_service_preserves_a_present_empty_dataset() {
 
 #[tokio::test]
 async fn concurrent_stores_complete_through_the_blocking_spool() {
-    // §11.2/the default sink spools through spawn_blocking, so several
+    ///the default sink spools through spawn_blocking, so several
     // concurrent C-STOREs must still all succeed and leave the client with
     // an ordinary response.
     struct StoreOk;
@@ -5428,7 +5428,7 @@ fn instance_with_uid(uid: &str) -> radicom::io::file::DicomFile {
 
 #[tokio::test]
 async fn c_get_reports_the_remaining_sub_operations() {
-    // PS3.7 §9.1.3: (0000,1020) counts the sub-operations still to be
+    // PS3.7: (0000,1020) counts the sub-operations still to be
     // performed including the current one, so three instances report
     // 3, 2, 1 and only the terminal response reports 0.
     let provider = Arc::new(GetProvider {
@@ -5994,7 +5994,7 @@ async fn a_command_on_an_unaccepted_context_aborts_the_association() {
         Some(Pdu::AssociateAc(_))
     ));
 
-    // context 5 was never proposed: PS3.8 §9.3.3 forbids sending on it
+    // context 5 was never proposed: PS3.8 forbids sending on it
     let command = Command::request(CommandField::CEchoRq, 1);
     let pdata = crate::pdu::PData {
         pdvs: vec![crate::pdu::Pdv {
@@ -6405,7 +6405,7 @@ async fn raw_associated_stream() -> (
 
 #[tokio::test]
 async fn a_zero_context_association_request_is_aborted() {
-    // PS3.8 §9.3.2 requires at least one Presentation Context item; that is a
+    // PS3.8 requires at least one Presentation Context item; that is a
     // protocol violation, so the SCP aborts instead of rejecting.
     let server = DicomServer::bind(
         "127.0.0.1:0",

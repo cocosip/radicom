@@ -1,14 +1,13 @@
-//! Recursive-descent DICOM parser (RD-01..05; docs/architecture.md §7).
+//! Recursive-descent DICOM parser (RD-01..05).
 //!
 //! The parser emits observer events; building, DICOMDIR stitching, dumps
-//! and JSON all reuse it. Tolerance rows T1–T10 map to the behaviors in
-//! docs/architecture.md §7.
+//! and JSON all reuse it. The tolerance rows T1–T10 are applied here.
 //!
 //! Recursion happens only in `Parser::parse_level`, whose stack frame
 //! holds nothing but a `Step` value; the per-element work lives in
 //! `Parser::step`, which returns before any nested level starts. That
 //! keeps the `max_depth = 256` guard meaningful on the default 2 MiB thread
-//! stack (docs/architecture.md §7).
+//! stack.
 
 use crate::error::{Error, ReaderError};
 use crate::io::byte_source::ByteSourceReader;
@@ -34,6 +33,8 @@ pub trait ParseObserver {
         false
     }
 
+    /// Reports one parsed leaf element with its `tag`, resolved `vr` and value
+    /// `buffer`. Returning an error aborts the parse.
     fn on_element(
         &mut self,
         ctx: &ParseContext,
@@ -41,19 +42,27 @@ pub trait ParseObserver {
         vr: Vr,
         buffer: SharedBuffer,
     ) -> Result<(), Error>;
+    /// Reports an SQ header; `defined_length` is the declared body length in
+    /// bytes, `None` for undefined-length content.
     fn on_begin_sequence(
         &mut self,
         ctx: &ParseContext,
         tag: &Tag,
         defined_length: Option<u32>,
     ) -> Result<(), Error>;
+    /// Reports an item header inside a sequence; `defined_length` is the
+    /// declared item length in bytes, `None` when it is undefined.
     fn on_begin_sequence_item(
         &mut self,
         ctx: &ParseContext,
         defined_length: Option<u32>,
     ) -> Result<(), Error>;
+    /// Reports the end of a sequence item body.
     fn on_end_sequence_item(&mut self, ctx: &ParseContext) -> Result<(), Error>;
+    /// Reports the end of a sequence, after its last item and terminator.
     fn on_end_sequence(&mut self, ctx: &ParseContext) -> Result<(), Error>;
+    /// Reports an encapsulated fragment sequence header; `offset_table` holds
+    /// the basic offset table entries decoded in the source byte order.
     fn on_begin_fragment(
         &mut self,
         ctx: &ParseContext,
@@ -61,6 +70,8 @@ pub trait ParseObserver {
         vr: Vr,
         offset_table: Vec<u32>,
     ) -> Result<(), Error>;
+    /// Reports one fragment payload, wrapped so an odd declared length still
+    /// yields an even-length buffer.
     fn on_fragment(&mut self, ctx: &ParseContext, buffer: SharedBuffer) -> Result<(), Error>;
     /// A fragment was dropped by [`LargeValuePolicy::Skip`] (M1). fo-dicom hands
     /// the observer no buffer and withholds the *whole* fragment sequence, so a
@@ -69,26 +80,34 @@ pub trait ParseObserver {
     fn on_fragment_skipped(&mut self, _ctx: &ParseContext) -> Result<(), Error> {
         Ok(())
     }
+    /// Reports the end of a fragment sequence, after its terminator or at EOF.
     fn on_end_fragment(&mut self, ctx: &ParseContext) -> Result<(), Error>;
 }
 
+/// Position and nesting depth of a parse event (RD-02).
 #[derive(Debug, Clone, Copy)]
 pub struct ParseContext {
+    /// Byte offset of the event trigger in the source.
     pub position: u64,
+    /// Current SQ nesting depth; 0 is the dataset level.
     pub depth: u32,
 }
 
 /// Stop-predicate input (FILE-01): the tag about to be parsed.
 #[derive(Debug, Clone, Copy)]
 pub struct ParseState {
+    /// Tag of the previously reported leaf element, if there was one.
     pub previous_tag: Option<(u16, u16)>,
+    /// Tag of the element about to be parsed.
     pub tag: (u16, u16),
+    /// Current SQ nesting depth; 0 is the dataset level.
     pub sequence_depth: u32,
 }
 
 /// Outcome of a parse pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadOutcome {
+    /// The source was parsed to its end with no stop predicate hit.
     Success,
     /// A stop predicate ended the pass (FILE-01).
     Stopped,
@@ -113,8 +132,11 @@ pub enum LargeValuePolicy {
 /// Parser options (RD-01).
 #[derive(Debug, Clone)]
 pub struct DicomReader {
+    /// Values at or above this size in bytes are subject to `large_policy`.
     pub large_object_size: u64,
+    /// Maximum sequence nesting depth before `ReaderError::TooDeep` is returned.
     pub max_depth: u32,
+    /// What happens to values at or above `large_object_size`.
     pub large_policy: LargeValuePolicy,
     /// Treat a source that ends inside a declared value as a partial success
     /// (`ReadOutcome::Suspended`) instead of an error. Whole-file parsing
@@ -224,7 +246,7 @@ struct Parser<'a, R: Read + Seek> {
     suspended: bool,
     private_creators: &'a mut PrivateCreators,
     /// Slots overwritten while parsing the current Item, with the value they
-    /// held before. PS3.5 §7.8.1 scopes a private creator reservation to one
+    /// held before. PS3.5 scopes a private creator reservation to one
     /// Item, so they are restored when the item ends.
     creator_journal: Vec<(
         u16,
@@ -238,7 +260,7 @@ struct Parser<'a, R: Read + Seek> {
     /// ambiguity of an implicitly encoded Pixel Data element.
     bits_allocated: Option<u16>,
     /// Pixel data of the parsed syntax is encapsulated (never native), so its
-    /// VR is OB regardless of Bits Allocated (PS3.5 §8.2).
+    /// VR is OB regardless of Bits Allocated (PS3.5).
     encapsulated: bool,
 }
 
@@ -495,7 +517,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
     /// Tag resolution: private creator binding (RD-05).
     ///
     /// A `Tag` holds no allocation, so building one is cheaper than the intern
-    /// table lookup it used to go through (docs §1).
+    /// table lookup it used to go through (docs).
     fn resolve_tag(&mut self, group: u16, element: u16) -> Tag {
         let tag = Tag::new(group, element);
         if tag.is_private() && tag.private_creator().is_none() && element > 0x00FF {
@@ -511,7 +533,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         tag
     }
 
-    /// VR determination (§7) with T1/T2 fallbacks; returns the VR and
+    /// VR determination with T1/T2 fallbacks; returns the VR and
     /// whether the element turned out explicit.
     fn parse_vr(&mut self, tag: &Tag, at: u64) -> Result<(Vr, bool), Error> {
         if self.explicit_vr {
@@ -536,7 +558,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         Ok((self.dictionary_vr(tag), false))
     }
 
-    /// Length field per VR/syntax (§7).
+    /// Length field per VR/syntax.
     fn parse_length(&mut self, vr: Vr, explicit: bool, at: u64) -> Result<u32, Error> {
         if explicit && vr.is_16bit_length() {
             let v = self.source.read_u16().map_err(|e| io_err_need(e, at, 2))?;
@@ -916,7 +938,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         Ok(EmptyBuffer::shared())
     }
 
-    /// Fragment sequences (§7): fragment 0 is the basic offset table in
+    /// Fragment sequences: fragment 0 is the basic offset table in
     /// 4-byte units; the terminator is `FFFE,E0DD`; EOF is tolerated (T6).
     fn parse_fragment_sequence(
         &mut self,

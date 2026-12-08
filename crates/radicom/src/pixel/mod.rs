@@ -1,4 +1,4 @@
-//! Pixel data facade (PIX-01..03; docs/architecture.md §9).
+//! Pixel data facade (PIX-01..03).
 //!
 //! `PixelData` is the single read/write gate for `(7FE0,0010)`: codecs, the
 //! transcoder and the render module all go through it. It never mutates
@@ -42,12 +42,17 @@ pub const BITS_STORED: Tag = Tag::BITS_STORED;
 pub const HIGH_BIT: Tag = Tag::HIGH_BIT;
 /// `(0028,0103)` Pixel Representation.
 pub const PIXEL_REPRESENTATION: Tag = Tag::PIXEL_REPRESENTATION;
-/// `(0028,1101..1103)` / `(0028,1201..1203)` / `(0028,1301..1303)` palette LUTs.
+/// Descriptors `(0028,1101..1103)` and data `(0028,1201..1203)` of the palette LUTs.
 pub const RED_DESCRIPTOR: Tag = Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR;
+/// `(0028,1102)` Green Palette Color Lookup Table Descriptor.
 pub const GREEN_DESCRIPTOR: Tag = Tag::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR;
+/// `(0028,1103)` Blue Palette Color Lookup Table Descriptor.
 pub const BLUE_DESCRIPTOR: Tag = Tag::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR;
+/// `(0028,1201)` Red Palette Color Lookup Table Data.
 pub const RED_DATA: Tag = Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DATA;
+/// `(0028,1202)` Green Palette Color Lookup Table Data.
 pub const GREEN_DATA: Tag = Tag::GREEN_PALETTE_COLOR_LOOKUP_TABLE_DATA;
+/// `(0028,1203)` Blue Palette Color Lookup Table Data.
 pub const BLUE_DATA: Tag = Tag::BLUE_PALETTE_COLOR_LOOKUP_TABLE_DATA;
 
 /// VR policy for an encapsulated (fragment-sequence) Pixel Data element.
@@ -89,13 +94,18 @@ pub enum PixelDataKind {
 /// An 8-bit-per-channel colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Color32 {
+    /// Red channel.
     pub r: u8,
+    /// Green channel.
     pub g: u8,
+    /// Blue channel.
     pub b: u8,
+    /// Alpha channel; `255` for a colour built by `new`.
     pub a: u8,
 }
 
 impl Color32 {
+    /// Builds a fully opaque colour from red, green and blue channels.
     pub const fn new(r: u8, g: u8, b: u8) -> Self {
         Color32 { r, g, b, a: 255 }
     }
@@ -113,20 +123,24 @@ pub struct PixelData<'a> {
 
 macro_rules! pixel_read_methods {
     () => {
+        /// Storage kind of this dataset's pixel data element.
         pub fn kind(&self) -> PixelDataKind {
             self.kind
         }
 
+        /// Read-only view of the backing dataset.
         pub fn dataset(&self) -> &Dataset {
             &*self.dataset
         }
 
-        // -- properties backed by tags (§9.1) -----------------------------------
+        // -- properties backed by tags -----------------------------------
 
+        /// Image Columns (`(0028,0011)`); `0` when absent.
         pub fn width(&self) -> u32 {
             self.dataset.get_or(COLUMNS, 0u32)
         }
 
+        /// Image Rows (`(0028,0010)`); `0` when absent.
         pub fn height(&self) -> u32 {
             self.dataset.get_or(ROWS, 0u32)
         }
@@ -145,11 +159,12 @@ macro_rules! pixel_read_methods {
             let bits = self.dataset.get_or(BITS_ALLOCATED, 8u16);
             if matches!(bits, 1 | 8 | 16 | 32 | 64) {
                 Ok(bits)
-            } else {
+                } else {
                 Err(pixel_err(format!("unsupported bits allocated {bits}")))
             }
         }
 
+        /// Bits Stored (`(0028,0101)`); `0` when absent.
         pub fn bits_stored(&self) -> u16 {
             self.dataset.get_or(BITS_STORED, 0u16)
         }
@@ -166,10 +181,11 @@ macro_rules! pixel_read_methods {
             let stored = match self.bits_stored() {
                 0 => self.dataset.get_or(BITS_ALLOCATED, 8u16),
                 stored => stored,
-            };
+                };
             stored.saturating_sub(1)
         }
 
+        /// Samples per Pixel (`(0028,0002)`), at least 1.
         pub fn samples_per_pixel(&self) -> u16 {
             self.dataset.get_or(SAMPLES_PER_PIXEL, 1u16).max(1)
         }
@@ -179,21 +195,24 @@ macro_rules! pixel_read_methods {
             self.dataset.get_or(PIXEL_REPRESENTATION, 0u16)
         }
 
+        /// Planar Configuration (`(0028,0006)`); `0` when absent.
         pub fn planar_configuration(&self) -> u16 {
             self.dataset.get_or(PLANAR_CONFIGURATION, 0u16)
         }
 
+        /// Photometric Interpretation (`(0028,0004)`), parsed from the stored string.
         pub fn photometric_interpretation(&self) -> Option<PhotometricInterpretation> {
             self.dataset
                 .try_get_str_ref(PHOTOMETRIC_INTERPRETATION)
                 .map(PhotometricInterpretation::parse)
         }
 
+        /// Transfer syntax of the backing dataset.
         pub fn transfer_syntax(&self) -> Arc<TransferSyntax> {
             self.dataset.transfer_syntax()
         }
 
-        // -- frame size (PIX-03, §9.1) ------------------------------------------
+        // -- frame size (PIX-03) ------------------------------------------
 
         /// Size of one frame once decoded.
         pub fn uncompressed_frame_size(&self) -> Result<u64, Error> {
@@ -214,7 +233,7 @@ macro_rules! pixel_read_methods {
             if bits == 1 {
                 // Single-bit samples pack continuously, least-significant bit first;
                 // row boundaries do not force byte alignment. Only the whole frame
-                // rounds up to a byte (§9.1, review #5).
+                // rounds up to a byte (review #5).
                 return Ok((columns * rows * samples.max(1)).div_ceil(8));
             }
             if pi.is_some_and(|p| p.is_subsampled()) {
@@ -238,9 +257,9 @@ macro_rules! pixel_read_methods {
             Ok(columns * rows * samples * bytes_per_sample)
         }
 
-        // -- frames (PIX-02, §9.1) ----------------------------------------------
+        // -- frames (PIX-02) ----------------------------------------------
 
-        /// One frame's bytes, endianness-normalized (§9.1 guarantee).
+        /// One frame's bytes, endianness-normalized (guarantee).
         pub fn get_frame(&self, index: u32) -> Result<SharedBuffer, Error> {
             match self.kind {
                 PixelDataKind::Encapsulated => self.encapsulated_frame(index),
@@ -260,13 +279,13 @@ macro_rules! pixel_read_methods {
             let frames = self.number_of_frames() as u64;
             if index as u64 >= frames {
                 return Err(pixel_err(format!(
-                    "frame {index} out of range (0..{frames})"
+                "frame {index} out of range (0..{frames})"
                 )));
             }
             if self.bits_allocated()? == 1 {
                 // A zero dimension is a broken dataset, never a zero-byte frame:
                 // the 1-bit fast path bypasses `uncompressed_frame_size`'s guard
-                // and would otherwise return an empty `Ok` frame (§9.1).
+                // and would otherwise return an empty `Ok` frame.
                 if self.width() == 0 || self.height() == 0 {
                     return Err(pixel_err(format!(
                         "image has zero dimensions ({}x{})",
@@ -289,7 +308,7 @@ macro_rules! pixel_read_methods {
                 if end_byte as u64 > buffer.size() {
                     return Err(pixel_err(format!(
                         "frame {index} needs bytes {first_byte}..{end_byte} but pixel data holds {}",
-                        buffer.size()
+                    buffer.size()
                     )));
                 }
                 let frame_bytes = frame_bits.div_ceil(8);
@@ -305,11 +324,11 @@ macro_rules! pixel_read_methods {
                 let mut source = vec![0u8; end_byte - first_byte];
                 buffer
                     .get_byte_range(first_byte as u64, &mut source)
-                    .map_err(|e| pixel_err(format!("pixel data read failed: {e}")))?;
+                .map_err(|e| pixel_err(format!("pixel data read failed: {e}")))?;
                 let mut frame = vec![0u8; frame_bytes];
                 if shift == 0 {
                     frame.copy_from_slice(&source[..frame_bytes]);
-                } else {
+                    } else {
                     for (i, out) in frame.iter_mut().enumerate() {
                         let low = source.get(i).copied().unwrap_or(0) >> shift;
                         let high = source.get(i + 1).map_or(0, |byte| byte << (8 - shift));
@@ -334,18 +353,18 @@ macro_rules! pixel_read_methods {
             if end > buffer.size() {
                 return Err(pixel_err(format!(
                     "frame {index} needs bytes {offset}..{end} but pixel data holds {}",
-                    buffer.size()
+                buffer.size()
                 )));
             }
             let window: SharedBuffer = Arc::new(RangeBuffer::new(buffer, offset, frame_size));
             Ok(window)
         }
 
-        /// Encapsulated frame per the §9.1 decision list.
+        /// Encapsulated frame per the decision list.
         fn encapsulated_frame(&self, index: u32) -> Result<SharedBuffer, Error> {
             let Some(DicomItem::Fragments(f)) = self.dataset.item(&PIXEL_DATA) else {
                 return Err(pixel_err("dataset has no encapsulated pixel data"));
-            };
+                };
             // GH-1586: a trailing empty fragment is a terminator, not frame data
             let fragments = trimmed_fragments(f);
             if fragments.is_empty() {
@@ -354,7 +373,7 @@ macro_rules! pixel_read_methods {
             let frames = self.number_of_frames();
             if index >= frames {
                 return Err(pixel_err(format!(
-                    "frame {index} out of range (0..{frames})"
+                "frame {index} out of range (0..{frames})"
                 )));
             }
             // rule 1: a single-frame image is the concatenation of its fragments
@@ -385,10 +404,10 @@ macro_rules! pixel_read_methods {
         }
 
         fn frame_from_offset_table(
-            &self,
+        &self,
             f: &DicomFragmentSequence,
-            index: u32,
-            frames: u32,
+        index: u32,
+        frames: u32,
         ) -> Result<SharedBuffer, Error> {
             let table = f.offset_table();
             let start = *table.get(index as usize).ok_or_else(|| {
@@ -447,9 +466,9 @@ macro_rules! pixel_read_methods {
                     let local_start = start.saturating_sub(data_start);
                     let local_end = if end >= item_end {
                         fragment.size()
-                    } else {
+                        } else {
                         end.saturating_sub(data_start).min(fragment.size())
-                    };
+                        };
                     if local_end > local_start {
                         parts.push(Arc::new(RangeBuffer::new(
                             fragment.clone(),
@@ -477,7 +496,7 @@ macro_rules! pixel_read_methods {
                 // shift every subsequent `add_frame` index by one.
                 Some(DicomItem::Element(e))
                     if e.value()
-                        .as_buffer()
+                .as_buffer()
                         .is_some_and(|buffer| buffer.size() == 0) =>
                 {
                     0
@@ -491,11 +510,11 @@ macro_rules! pixel_read_methods {
         // In-memory pixel buffers are always host byte order: the reader normalises
         // binary VRs on read (`io::reader`), `add_frame` stores host order and the
         // writer swaps to the target transfer syntax on write. `get_frame` must not
-        // re-apply the file's endianness (§9.1, review #3).
+        // re-apply the file's endianness (review #3).
 
         // -- palette (PIX-04) ---------------------------------------------------
 
-        /// Resolves `PALETTE COLOR` LUTs into colour tables (§9.1).
+        /// Resolves `PALETTE COLOR` LUTs into colour tables.
         ///
         /// Returns `None` when the LUT is missing or fails validation; use
         /// [`palette_color_lut_checked`](Self::palette_color_lut_checked) to surface
@@ -566,18 +585,18 @@ macro_rules! pixel_read_methods {
         /// number of entries (0 ⇒ 65536), `[1]` first mapped pixel value, `[2]`
         /// bits per entry. Each US is little-endian, so the byte layout is
         /// entries@0..2, first@2..4, bits@4..6 — a 6-byte descriptor. The buffer
-        /// is host order in memory (docs §9.1 invariant).
+        /// is host order in memory (docs invariant).
         fn read_palette_descriptor(&self, descriptor_tag: Tag) -> Result<PaletteDescriptor, Error> {
             let DicomItem::Element(element) = self
-                .dataset
+            .dataset
                 .item(&descriptor_tag)
                 .ok_or_else(|| pixel_err("palette LUT descriptor missing"))?
             else {
                 return Err(pixel_err("palette LUT descriptor is not an element"));
-            };
+                };
             let descriptor = element
-                .value()
-                .as_buffer()
+            .value()
+            .as_buffer()
                 .ok_or_else(|| pixel_err("palette LUT descriptor holds no bytes"))?;
             let desc = descriptor.data()?;
             let words = crate::pixel::lut_descriptor::parse_lut_descriptor(&desc)
@@ -594,20 +613,20 @@ macro_rules! pixel_read_methods {
                 count,
                 first_mapped,
                 bits,
-            })
+                })
         }
 
         /// One LUT channel: descriptor-driven 8-bit expansion, validated against
         /// the descriptor entry count and the stored data length.
         fn read_lut_data(
-            &self,
+        &self,
             descriptor: &PaletteDescriptor,
             data_tag: Tag,
         ) -> Result<Vec<u8>, Error> {
             let count = descriptor.count;
             let bits = descriptor.bits;
             let data = self
-                .dataset
+            .dataset
                 .item(&data_tag)
                 .and_then(DicomItem::as_element_buffer)
                 .ok_or_else(|| pixel_err("palette LUT data missing"))?;
@@ -623,17 +642,17 @@ macro_rules! pixel_read_methods {
             } else if raw.len() >= count * 2 {
                 // Two bytes per entry: an 8-bit descriptor inside 16-bit words
                 // takes the low byte, a 16-bit descriptor the high byte. The
-                // buffer is host order (docs §9.1), so read the word, not a byte
+                // buffer is host order (docs), so read the word, not a byte
                 // at a fixed offset.
                 for i in 0..count {
                     let word = u16::from_ne_bytes([raw[i * 2], raw[i * 2 + 1]]);
                     out.push(if bits == 16 {
                         (word >> 8) as u8
-                    } else {
+                        } else {
                         (word & 0xFF) as u8
                     });
                 }
-            } else {
+                } else {
                 return Err(pixel_err(format!(
                     "palette LUT data length {} does not cover {count} entries",
                     raw.len()
@@ -641,8 +660,8 @@ macro_rules! pixel_read_methods {
             }
             Ok(out)
         }
-    };
-}
+        };
+    }
 
 /// One parsed palette LUT descriptor (PS3.3 C.7.6.3.1.5).
 struct PaletteDescriptor {
@@ -663,12 +682,12 @@ pub struct PixelDataRef<'a> {
 
 impl<'a> PixelData<'a> {
     /// Chooses the storage kind for a dataset that is about to receive pixel
-    /// data (§9.1), with the standard `OB` VR for encapsulated data.
+    /// data, with the standard `OB` VR for encapsulated data.
     pub fn create_new(ds: &'a mut Dataset) -> Result<Self, Error> {
         Self::create_new_with_vr_mode(ds, PixelDataVrMode::Standard)
     }
 
-    /// Chooses the storage kind and the encapsulated VR policy (§9.1).
+    /// Chooses the storage kind and the encapsulated VR policy.
     ///
     /// The encapsulated VR is resolved here, once, and never re-decided by
     /// `add_frame`; codecs only append fragments (fo-dicom
@@ -719,6 +738,8 @@ impl<'a> PixelData<'a> {
         })
     }
 
+    /// Mutable view of the backing dataset, for codecs that adjust allocation
+    /// or syntax before writing.
     pub fn dataset_mut(&mut self) -> &mut Dataset {
         self.dataset
     }
@@ -739,12 +760,12 @@ impl<'a> PixelData<'a> {
         Ok(())
     }
 
-    /// Appends a frame, returning its index (§9.1).
+    /// Appends a frame, returning its index.
     ///
     /// Encapsulated fragments are padded individually. Native frames are
     /// concatenated with no per-frame padding: only the whole Pixel Data value
     /// is kept to an even length, and a pad left by the previous append is
-    /// dropped first (§9.1, review #4).
+    /// dropped first (review #4).
     pub fn add_frame(&mut self, data: impl AsRef<[u8]>) -> Result<u32, Error> {
         // A codec may update allocation through dataset_mut before writing.
         self.refresh_kind()?;
@@ -1396,7 +1417,7 @@ mod tests {
     #[test]
     fn odd_length_eight_bit_appends_keep_only_the_final_pad() {
         // 5x5 8-bit frames are 25 bytes each: odd, so frames stay contiguous and
-        // only the whole Pixel Data value is padded (docs §9.1, review #4).
+        // only the whole Pixel Data value is padded (docs, review #4).
         let frames: Vec<Vec<u8>> = (0..3u8)
             .map(|frame| (0..25u8).map(|i| frame * 25 + i).collect())
             .collect();

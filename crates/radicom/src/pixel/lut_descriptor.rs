@@ -8,7 +8,7 @@
 //! getting those two wrong in one reader is a silent off-by-65536.
 
 /// The three `US`/`SS` values of a LUT Descriptor, read from its in-memory
-/// bytes (host order, docs §9.1).
+/// bytes (host order, docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LutDescriptorWords {
     /// The declared entry count, with the standard's `0 ⇒ 65536` rule applied.

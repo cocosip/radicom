@@ -120,18 +120,22 @@ impl PresentationLutTable {
         })
     }
 
+    /// Number of LUT entries.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
+    /// True when the table stores no entries.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
+    /// Entry bit depth from the LUT Descriptor, 10-16.
     pub fn bits(&self) -> u16 {
         self.bits
     }
 
+    /// First input value mapped by the descriptor; always `0` after validation.
     pub fn first_mapped(&self) -> i32 {
         self.first_mapped
     }
@@ -234,14 +238,17 @@ impl PresentationLut {
         self.sop_instance_uid.clone()
     }
 
+    /// The Presentation LUT Shape (`(2050,0020)`), when present.
     pub fn shape(&self) -> Option<PresentationLutShape> {
         self.shape
     }
 
+    /// The embedded Presentation LUT Sequence table (`(2050,0010)`), when present.
     pub fn table(&self) -> Option<&PresentationLutTable> {
         self.table.as_ref()
     }
 
+    /// True when neither a shape nor a table is present.
     pub fn is_empty(&self) -> bool {
         self.shape.is_none() && self.table.is_none()
     }

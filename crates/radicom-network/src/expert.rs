@@ -1,4 +1,4 @@
-//! The expert (advanced) client layer (CLI-02; docs/architecture.md §11).
+//! The expert (advanced) client layer (CLI-02).
 //!
 //! One [`Connection`] holds one TCP/TLS connection and at most one open
 //! association — the rule the wire itself imposes: a second A-ASSOCIATE-RQ on
@@ -18,21 +18,26 @@ use crate::error::{NetworkError, Result};
 use crate::pdu::PresentationContext;
 use crate::server::{Association as WireAssociation, ClientOptions};
 
-/// One connection-level event for the expert API (§11.4).
+/// One connection-level event for the expert API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionEvent {
+    /// The transport was connected to the remote address.
     Connected {
+        /// The address that was dialled.
         remote: String,
     },
+    /// The association request was accepted; requests may now be sent.
     AssociationOpened,
+    /// The association was released (or ended) and the connection is idle.
     AssociationClosed,
     /// The association was aborted; the connection is finished.
     Aborted {
+        /// The A-ABORT reason code sent with the abort.
         reason: u8,
     },
 }
 
-/// The expert connection: one socket, one association at a time (§11.4).
+/// The expert connection: one socket, one association at a time.
 pub struct Connection {
     remote: String,
     calling_ae: String,
@@ -86,14 +91,14 @@ impl Connection {
         &self.remote
     }
 
-    /// The events observed so far, oldest first (§11.4 event stream).
+    /// The events observed so far, oldest first (event stream).
     pub fn events(&self) -> &[ConnectionEvent] {
         &self.events
     }
 
-    /// Opens the association (§11.4).
+    /// Opens the association.
     ///
-    /// Returns `AlreadyAssociated` when one is still open: each connection
+    /// Returns a protocol error when one is already open: each connection
     /// carries exactly one association at a time.
     pub async fn open_association(
         &mut self,
@@ -120,14 +125,14 @@ impl Connection {
         Ok(())
     }
 
-    /// The open association, or `NoOpenAssociation`.
+    /// The open association, or a protocol error when none is open.
     pub fn association(&mut self) -> Result<&mut WireAssociation> {
         self.association.as_mut().ok_or(NetworkError::protocol(
             "no open association on this connection",
         ))
     }
 
-    /// Releases the association gracefully (§11.4).
+    /// Releases the association gracefully.
     pub async fn release(&mut self) -> Result<()> {
         let association = self.association.take().ok_or(NetworkError::protocol(
             "no open association on this connection",
@@ -148,7 +153,7 @@ impl Connection {
     }
 }
 
-/// A response stream handle (§11.4).
+/// A response stream handle.
 ///
 /// The expert layer returns responses one at a time; this small cursor keeps
 /// the "stream" shape without pulling every response into memory twice. It is
@@ -159,6 +164,7 @@ pub struct ResponseStream<T> {
 }
 
 impl<T> ResponseStream<T> {
+    /// Wraps an already-collected response vector as an iterator.
     pub fn from(items: Vec<T>) -> Self {
         ResponseStream {
             items: items.into_iter(),
@@ -188,19 +194,25 @@ impl<T> Iterator for ResponseStream<T> {
     }
 }
 
-/// The request kinds the expert layer can send on an open association (§11.4).
+/// The request kinds the expert layer can send on an open association.
 #[derive(Debug, Clone)]
 pub enum ExpertRequest {
+    /// A C-FIND query to send on the association.
     CFind(crate::cfind::CFindRequest),
+    /// A C-MOVE retrieval to send on the association.
     CMove(crate::cmove::CMoveRequest),
+    /// A C-GET retrieval to send on the association.
     CGet(crate::cget::CGetRequest),
 }
 
-/// What one expert request produced (§11.4).
+/// What one expert request produced.
 #[derive(Debug, Clone)]
 pub enum ExpertResponse {
+    /// A C-FIND response: one match (Pending) or the terminal status.
     CFind(Box<CFindResponse>),
+    /// A C-MOVE response with its running sub-operation counters.
     CMove(Box<CMoveResponse>),
+    /// A C-GET response with its running sub-operation counters.
     CGet(Box<CGetResponse>),
 }
 
@@ -215,8 +227,7 @@ impl ExpertResponse {
     }
 }
 
-/// Sends one request on an open association and returns its response stream
-/// (§11.4).
+/// Sends one request on an open association and returns its response stream.
 pub async fn send(
     association: &mut WireAssociation,
     request: ExpertRequest,
@@ -253,7 +264,7 @@ pub async fn send(
 }
 
 /// Sends one request and forwards each response to `on_response` as it arrives,
-/// without collecting the whole answer set (§11.4). Use [`send`] when you want
+/// without collecting the whole answer set. Use [`send`] when you want
 /// the responses buffered into an iterator instead.
 pub async fn send_streaming<F>(
     association: &mut WireAssociation,
@@ -288,7 +299,7 @@ where
     }
 }
 
-/// The response command field a request kind expects (§11.3).
+/// The response command field a request kind expects.
 pub fn expected_response_field(kind: &ExpertRequest) -> CommandField {
     match kind {
         ExpertRequest::CFind(_) => CommandField::CFindRsp,

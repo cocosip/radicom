@@ -1,5 +1,5 @@
 //! DICOM file container: format detection, file meta, open and save
-//! (FILE-01..06; docs/architecture.md §7).
+//! (FILE-01..06).
 
 use crate::error::{Error, FileError};
 use crate::io::byte_source::ByteSourceReader;
@@ -59,8 +59,10 @@ where
 /// bump renames the identity a peer sees without a second edit. The space and
 /// dots are inside the SH repertoire (PS3.5 §6.2), matching the
 /// `PYDICOM 3.0.1` / `fo-dicom 5.16.7` convention; the network crate reuses
-/// this constant for its user information (§11.2), so both identities agree.
+/// this constant for its user information, so both identities agree.
 pub const IMPLEMENTATION_CLASS_UID: &str = "1.2.826.0.1.3680043.10.1330.1";
+/// Implementation version name written into the file meta group; the workspace
+/// version is appended at compile time.
 pub const IMPLEMENTATION_VERSION_NAME: &str = concat!("RADICOM ", env!("CARGO_PKG_VERSION"));
 
 // (0002,0013) is SH: 16 bytes maximum. A pre-release version does not fit
@@ -109,6 +111,7 @@ pub enum FileReadOption {
 /// Open options (FILE-02).
 #[derive(Debug, Clone)]
 pub struct ReadOptions {
+    /// Large-value policy applied while the dataset is parsed.
     pub read: FileReadOption,
     /// Values at or above this size are "large" (default 64 KiB).
     pub large_object_size: u64,
@@ -159,7 +162,9 @@ impl ReadOptions {
 pub struct DicomFile {
     /// Group 0002 elements (always Explicit VR Little Endian on the wire).
     pub file_meta: Dataset,
+    /// The data set; its own transfer syntax is what a save encodes.
     pub dataset: Dataset,
+    /// The on-disk layout: detected on open, `Dicom3` for a file built in memory.
     pub format: FileFormat,
     /// True when the parse ended before the source was exhausted: a truncated
     /// source (`Suspended`) or a stop predicate (`Stopped`).
@@ -778,7 +783,6 @@ impl DicomFile {
 /// Raw file split: format, optional meta bytes, dataset bytes (FILE-03).
 type Split<'a> = (FileFormat, Option<&'a [u8]>, &'a [u8]);
 
-/// Splits a raw file into (format, meta bytes, dataset bytes) (FILE-03).
 /// Maps the file-level read policy to the parser's large-value policy.
 fn policy_of(read: FileReadOption) -> LargeValuePolicy {
     match read {
@@ -3108,7 +3112,7 @@ mod tests {
             "save_with/write stream through the writer instead of materializing the file"
         );
 
-        // ...and the streaming path produces exactly the in-memory image
+        //...and the streaming path produces exactly the in-memory image
         assert_eq!(sink, file.to_bytes(&WriteOptions::default()).unwrap());
         assert_eq!(
             TO_BYTES_CALLS.with(|count| count.get()),

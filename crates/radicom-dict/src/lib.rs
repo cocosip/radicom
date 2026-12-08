@@ -6,6 +6,10 @@
 //! live in `dictionaries/` with attribution; outputs in `src/generated/` are
 //! committed.
 
+#![deny(missing_docs)]
+
+/// The generated tables; their rows are mechanical data, so the lint is off.
+#[allow(missing_docs)]
 pub mod generated;
 
 /// The bundled dictionary data version, generated from the XML root `version`
@@ -72,7 +76,7 @@ mod tests {
 
     #[test]
     fn lookups_return_usable_entries_not_just_counts() {
-        // §2(d): the shape tests only prove the table length. These assert the
+        //(d): the shape tests only prove the table length. These assert the
         // table is actually usable for lookups a caller depends on.
         let exact = crate::generated::dict::DICTIONARY;
         let modality = exact

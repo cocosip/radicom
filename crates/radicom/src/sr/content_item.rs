@@ -1,4 +1,4 @@
-//! SR content items (SR-01; docs/architecture.md §12).
+//! SR content items (SR-01).
 //!
 //! An SR is a tree of content items. Each item is one `Dataset` inside a
 //! `ContentSequence` (0040,A730) carrying a `ConceptNameCodeSequence`
@@ -11,7 +11,7 @@ use crate::model::dataset::Dataset;
 use crate::model::vr::Vr;
 use crate::sr::code_item::CodeItem;
 
-/// Tags used by a content item (§12.3).
+/// Tags used by a content item.
 pub mod tags {
     use crate::model::tag::Tag;
 
@@ -80,27 +80,43 @@ pub mod tags {
     pub const REFERENCED_CONTENT_ITEM_IDENTIFIER: Tag = Tag::REFERENCED_CONTENT_ITEM_IDENTIFIER;
 }
 
-/// The 15 SR value types (§12.3, PS3.3 C.18.1).
+/// The 15 SR value types (PS3.3 C.18.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
+    /// CONTAINER: a node whose children are further content items.
     Container,
+    /// TEXT: a free-text value (TextValue).
     Text,
+    /// CODE: a coded concept from a ConceptCodeSequence.
     Code,
+    /// NUM: a numeric measurement with its units.
     Num,
+    /// PNAME: a person name.
     PersonName,
+    /// DATE: a calendar date.
     Date,
+    /// TIME: a time of day.
     Time,
+    /// DATETIME: a date and time.
     DateTime,
+    /// UIDREF: a UID value.
     UidRef,
+    /// COMPOSITE: a reference to a composite (image or other) object.
     Composite,
+    /// IMAGE: a reference to an image object.
     Image,
+    /// WAVEFORM: a reference to a waveform object's channels.
     Waveform,
+    /// SCOORD: 2D coordinates in an image, as (column,row) pairs.
     Scoord,
+    /// SCOORD3D: 3D coordinates in a frame of reference.
     Scoord3D,
+    /// TCOORD: temporal coordinates of a time-based object.
     Tcoord,
 }
 
 impl ValueType {
+    /// The DICOM CS text of this value type (for example `CONTAINER`).
     pub fn as_str(self) -> &'static str {
         match self {
             ValueType::Container => "CONTAINER",
@@ -121,6 +137,7 @@ impl ValueType {
         }
     }
 
+    /// Parses a ValueType CS text; `None` for an unknown name.
     pub fn parse(text: &str) -> Option<ValueType> {
         Some(match text.trim() {
             "CONTAINER" => ValueType::Container,
@@ -143,19 +160,27 @@ impl ValueType {
     }
 }
 
-/// The 7 relationship types (§12.3, PS3.3 C.18.1), plus root.
+/// The 7 relationship types (PS3.3 C.18.1); a root item carries none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relationship {
+    /// CONTAINS: the target is a child of this item.
     Contains,
+    /// HAS PROPERTIES: the target item describes properties of this one.
     HasProperties,
+    /// INFERRED FROM: the target is evidence this item was inferred from.
     InferredFrom,
+    /// SELECTED FROM: the target is the object this item selects a region in.
     SelectedFrom,
+    /// HAS OBS CONTEXT: the target gives observation context, such as the observer.
     HasObsContext,
+    /// HAS ACQ CONTEXT: the target gives acquisition context.
     HasAcqContext,
+    /// HAS CONCEPT MOD: the target modifies this item's concept name.
     HasConceptMod,
 }
 
 impl Relationship {
+    /// The DICOM CS text of this relationship (for example `CONTAINS`).
     pub fn as_str(self) -> &'static str {
         match self {
             Relationship::Contains => "CONTAINS",
@@ -168,6 +193,7 @@ impl Relationship {
         }
     }
 
+    /// Parses a RelationshipType CS text; `None` for an unknown name.
     pub fn parse(text: &str) -> Option<Relationship> {
         Some(match text.trim() {
             "CONTAINS" => Relationship::Contains,
@@ -185,14 +211,20 @@ impl Relationship {
 /// The 2D graphic types of a SCOORD item (PS3.3 C.18.6.1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicType {
+    /// POINT: a single (column,row) pair.
     Point,
+    /// MULTIPOINT: one or more unordered points.
     Multipoint,
+    /// POLYLINE: an open path through the points.
     Polyline,
+    /// CIRCLE: a circle given by two points.
     Circle,
+    /// ELLIPSE: an ellipse given by four points.
     Ellipse,
 }
 
 impl GraphicType {
+    /// The DICOM CS text of this graphic type.
     pub fn as_str(self) -> &'static str {
         match self {
             GraphicType::Point => "POINT",
@@ -203,6 +235,7 @@ impl GraphicType {
         }
     }
 
+    /// Parses a GraphicType CS text; `None` for an unknown name.
     pub fn parse(text: &str) -> Option<GraphicType> {
         Some(match text.trim() {
             "POINT" => GraphicType::Point,
@@ -229,15 +262,22 @@ impl GraphicType {
 /// The 3D graphic types of a SCOORD3D item (PS3.3 C.18.9.1.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphicType3D {
+    /// POINT: a single (x,y,z) triplet.
     Point,
+    /// MULTIPOINT: one or more unordered 3D points.
     Multipoint,
+    /// POLYLINE: an open 3D path through the points.
     Polyline,
+    /// POLYGON: a closed 3D path whose first and last vertex coincide.
     Polygon,
+    /// ELLIPSE: an ellipse in 3D space given by four points.
     Ellipse,
+    /// ELLIPSOID: an ellipsoid given by six points.
     Ellipsoid,
 }
 
 impl GraphicType3D {
+    /// The DICOM CS text of this graphic type.
     pub fn as_str(self) -> &'static str {
         match self {
             GraphicType3D::Point => "POINT",
@@ -249,6 +289,7 @@ impl GraphicType3D {
         }
     }
 
+    /// Parses a GraphicType CS text as a 3D graphic type; `None` when unknown.
     pub fn parse(text: &str) -> Option<GraphicType3D> {
         Some(match text.trim() {
             "POINT" => GraphicType3D::Point,
@@ -277,15 +318,22 @@ impl GraphicType3D {
 /// The temporal extent of a TCOORD item (PS3.3 C.18.7.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemporalRangeType {
+    /// POINT: one temporal position.
     Point,
+    /// MULTIPOINT: one or more temporal positions.
     Multipoint,
+    /// SEGMENT: two positions bounding a single interval.
     Segment,
+    /// MULTISEGMENT: an even list of positions bounding several intervals.
     Multisegment,
+    /// BEGIN: the beginning of the data.
     Begin,
+    /// END: the end of the data.
     End,
 }
 
 impl TemporalRangeType {
+    /// The DICOM CS text of this temporal range type.
     pub fn as_str(self) -> &'static str {
         match self {
             TemporalRangeType::Point => "POINT",
@@ -297,6 +345,7 @@ impl TemporalRangeType {
         }
     }
 
+    /// Parses a TemporalRangeType CS text; `None` for an unknown name.
     pub fn parse(text: &str) -> Option<TemporalRangeType> {
         Some(match text.trim() {
             "POINT" => TemporalRangeType::Point,
@@ -362,7 +411,9 @@ pub(crate) fn check_count(
 /// A SCOORD value: the graphic type plus (column,row) pairs (PS3.3 C.18.6).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpatialCoordinates {
+    /// GraphicType: how `points` are interpreted.
     pub graphic_type: GraphicType,
+    /// GraphicData (column,row) pairs, in image pixel coordinates.
     pub points: Vec<(f64, f64)>,
 }
 
@@ -392,7 +443,9 @@ impl SpatialCoordinates {
 /// reference (PS3.3 C.18.9).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpatialCoordinates3D {
+    /// GraphicType: how `points` are interpreted.
     pub graphic_type: GraphicType3D,
+    /// GraphicData (x,y,z) triplets in the referenced frame of reference.
     pub points: Vec<(f64, f64, f64)>,
     /// (3006,0024) Referenced Frame of Reference UID, Type 1 in C.18.9.
     pub frame_of_reference_uid: String,
@@ -446,6 +499,7 @@ pub enum TemporalRange {
 }
 
 impl TemporalRange {
+    /// The number of temporal points the range holds.
     pub fn len(&self) -> usize {
         match self {
             TemporalRange::SamplePositions(values) => values.len(),
@@ -454,6 +508,7 @@ impl TemporalRange {
         }
     }
 
+    /// True when the range holds no temporal points.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -462,7 +517,9 @@ impl TemporalRange {
 /// A TCOORD value: the temporal range type plus its points (PS3.3 C.18.7).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TemporalCoordinates {
+    /// TemporalRangeType: how `range` is interpreted.
     pub range_type: TemporalRangeType,
+    /// The referenced sample positions, time offsets or date-times.
     pub range: TemporalRange,
 }
 
@@ -510,35 +567,51 @@ impl TemporalCoordinates {
 pub enum ContentValue {
     /// A CONTAINER item; read its children with [`ContentItem::children`].
     Container,
+    /// TEXT: the free-text value.
     Text(String),
+    /// CODE: the coded concept.
     Code(CodeItem),
+    /// NUM: the numeric measurement with its units.
     Num(MeasuredValue),
+    /// PNAME: the person name.
     PersonName(String),
+    /// DATE: the DICOM date string.
     Date(String),
+    /// TIME: the DICOM time string.
     Time(String),
+    /// DATETIME: the DICOM date-time string.
     DateTime(String),
+    /// UIDREF: the UID string.
     UidRef(String),
     /// COMPOSITE / IMAGE: the referenced SOP instances.
     References(Vec<ReferencedSop>),
     /// WAVEFORM: the referenced SOP instances and their (multiplex group,
     /// channel) pairs; an empty list means every channel.
     Waveform {
+        /// The referenced waveform SOP instances.
         references: Vec<ReferencedSop>,
+        /// The (multiplex group, channel) pairs to select; empty selects all.
         channels: Vec<(u16, u16)>,
     },
+    /// SCOORD: 2D coordinates in an image.
     Scoord(SpatialCoordinates),
+    /// SCOORD3D: 3D coordinates and their frame of reference.
     Scoord3D(SpatialCoordinates3D),
+    /// TCOORD: temporal coordinates.
     Tcoord(TemporalCoordinates),
 }
 
-/// A NUM measured value: a numeric value plus its measurement units (§12.3).
+/// A NUM measured value: a numeric value plus its measurement units.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MeasuredValue {
+    /// The measured number.
     pub value: f64,
+    /// The units code (MeasurementUnitsCodeSequence).
     pub units: CodeItem,
 }
 
 impl MeasuredValue {
+    /// Builds a measured value from its number and units.
     pub fn new(value: f64, units: CodeItem) -> Self {
         MeasuredValue { value, units }
     }
@@ -570,7 +643,7 @@ impl MeasuredValue {
         Ok(())
     }
 
-    /// Reads a measured value from a MeasuredValueSequence item (§12.3).
+    /// Reads a measured value from a MeasuredValueSequence item.
     pub fn read_from(dataset: &Dataset) -> Result<Self, Error> {
         let text = dataset.try_get_str(tags::NUMERIC_VALUE).ok_or_else(|| {
             Error::Data(DataError::Other {
@@ -602,14 +675,17 @@ fn no_ds_form(value: f64, why: &str) -> Error {
     })
 }
 
-/// A reference to a SOP instance (COMPOSITE / IMAGE content items, §12.3).
+/// A reference to a SOP instance (COMPOSITE / IMAGE content items).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReferencedSop {
+    /// ReferencedSOPClassUID of the referenced instance.
     pub class_uid: String,
+    /// ReferencedSOPInstanceUID of the referenced instance.
     pub instance_uid: String,
 }
 
 impl ReferencedSop {
+    /// Builds a reference from a SOP class UID and a SOP instance UID.
     pub fn new(class_uid: impl Into<String>, instance_uid: impl Into<String>) -> Self {
         ReferencedSop {
             class_uid: class_uid.into(),
@@ -632,7 +708,7 @@ impl ReferencedSop {
         );
     }
 
-    /// Reads a reference from a ReferencedSOPSequence item (§12.3).
+    /// Reads a reference from a ReferencedSOPSequence item.
     pub fn read_from(dataset: &Dataset) -> Result<Self, Error> {
         let class_uid = dataset
             .try_get_str(tags::REFERENCED_SOP_CLASS_UID)
@@ -658,18 +734,20 @@ impl ReferencedSop {
 /// A waveform reference and its channel selection (empty means all channels).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaveformReference {
+    /// The referenced waveform SOP instance.
     pub reference: ReferencedSop,
+    /// The (multiplex group, channel) pairs; empty means every channel.
     pub channels: Vec<(u16, u16)>,
 }
 
-/// One content item: the tagged dataset plus its typed value (§12.3).
+/// One content item: the tagged dataset plus its typed value.
 #[derive(Debug, Clone)]
 pub struct ContentItem {
     dataset: Dataset,
 }
 
 impl ContentItem {
-    /// Starts a container with a concept name (§12.3).
+    /// Starts a container with a concept name.
     ///
     /// ContinuityOfContent is Type 1 for a CONTAINER, so an absent value is
     /// written as `SEPARATE` (fo-dicom's default) rather than left missing.
@@ -687,7 +765,7 @@ impl ContentItem {
         item
     }
 
-    /// A TEXT value (§12.3).
+    /// A TEXT value.
     pub fn text(
         concept_name: CodeItem,
         relationship: Relationship,
@@ -698,7 +776,7 @@ impl ContentItem {
         item
     }
 
-    /// A CODE value: the code is written as a ConceptCodeSequence item (§12.3).
+    /// A CODE value: the code is written as a ConceptCodeSequence item.
     pub fn code(concept_name: CodeItem, relationship: Relationship, code: CodeItem) -> Self {
         let mut item = Self::base(concept_name, ValueType::Code, Some(relationship));
         let mut coded = Dataset::new();
@@ -709,7 +787,7 @@ impl ContentItem {
         item
     }
 
-    /// A PNAME value (§12.3).
+    /// A PNAME value.
     pub fn person_name(
         concept_name: CodeItem,
         relationship: Relationship,
@@ -720,7 +798,7 @@ impl ContentItem {
         item
     }
 
-    /// A DATETIME value (§12.3).
+    /// A DATETIME value.
     pub fn date_time(
         concept_name: CodeItem,
         relationship: Relationship,
@@ -731,7 +809,7 @@ impl ContentItem {
         item
     }
 
-    /// A DATE value (§12.3).
+    /// A DATE value.
     pub fn date(
         concept_name: CodeItem,
         relationship: Relationship,
@@ -742,7 +820,7 @@ impl ContentItem {
         item
     }
 
-    /// A TIME value (§12.3).
+    /// A TIME value.
     pub fn time(
         concept_name: CodeItem,
         relationship: Relationship,
@@ -753,7 +831,7 @@ impl ContentItem {
         item
     }
 
-    /// A UIDREF value (§12.3).
+    /// A UIDREF value.
     pub fn uid_ref(
         concept_name: CodeItem,
         relationship: Relationship,
@@ -764,7 +842,7 @@ impl ContentItem {
         item
     }
 
-    /// A NUM value: one MeasuredValueSequence item (§12.3).
+    /// A NUM value: one MeasuredValueSequence item.
     ///
     /// Fails when the value has no legal DS form (see
     /// [`MeasuredValue::numeric_value_text`]).
@@ -926,10 +1004,12 @@ impl ContentItem {
         ContentItem { dataset }
     }
 
+    /// The ValueType (0040,A040) of the item; `None` when absent or unknown.
     pub fn value_type(&self) -> Option<ValueType> {
         value_type_of(&self.dataset)
     }
 
+    /// The RelationshipType (0040,A010) of the item; `None` on a root item.
     pub fn relationship(&self) -> Option<Relationship> {
         relationship_of(&self.dataset)
     }
@@ -944,7 +1024,7 @@ impl ContentItem {
         self.dataset.try_get_str(tags::TEXT_VALUE)
     }
 
-    /// The measured value, if this is a NUM item (§12.3).
+    /// The measured value, if this is a NUM item.
     pub fn measured_value(&self) -> Option<MeasuredValue> {
         self.dataset
             .try_get_sequence(tags::MEASURED_VALUE_SEQUENCE)
@@ -952,7 +1032,7 @@ impl ContentItem {
             .and_then(|item| MeasuredValue::read_from(item).ok())
     }
 
-    /// The referenced SOP instances of a COMPOSITE/IMAGE item (§12.3).
+    /// The referenced SOP instances of a COMPOSITE/IMAGE item.
     pub fn referenced_sops(&self) -> Vec<ReferencedSop> {
         self.dataset
             .try_get_sequence(tags::REFERENCED_SOP_SEQUENCE)
@@ -966,7 +1046,7 @@ impl ContentItem {
             .unwrap_or_default()
     }
 
-    /// The code value of a CODE item: ConceptCodeSequence (§12.3).
+    /// The code value of a CODE item: ConceptCodeSequence.
     pub fn code_value(&self) -> Option<CodeItem> {
         let sequence = self.dataset.try_get_sequence(tags::CONCEPT_CODE_SEQUENCE)?;
         sequence
@@ -1073,7 +1153,7 @@ impl ContentItem {
         })
     }
 
-    /// The children of a container, read from ContentSequence (§12.3).
+    /// The children of a container, read from ContentSequence.
     ///
     /// Owns every child, so it deep-clones each child dataset. Use
     /// [`Self::children_borrowed`] when the children are only read.
@@ -1085,8 +1165,7 @@ impl ContentItem {
             .collect()
     }
 
-    /// The child datasets of a container, borrowed from its ContentSequence
-    /// (§12.3).
+    /// The child datasets of a container, borrowed from its ContentSequence.
     ///
     /// Zero-copy: no child dataset is cloned. Mutating a child requires
     /// [`Self::children`], which owns (and clones) them.
@@ -1094,7 +1173,7 @@ impl ContentItem {
         children_of(&self.dataset)
     }
 
-    /// Appends a child item to a container's ContentSequence (§12.3).
+    /// Appends a child item to a container's ContentSequence.
     ///
     /// Pushes into the existing sequence item in place (O(1)); reusing the
     /// stored sequence keeps the earlier children. The old code cloned every
@@ -1111,7 +1190,7 @@ impl ContentItem {
         self
     }
 
-    /// The shared header: concept name, value type and relationship (§12.3).
+    /// The shared header: concept name, value type and relationship.
     fn base(
         concept_name: CodeItem,
         value_type: ValueType,
@@ -1156,7 +1235,7 @@ pub(crate) fn concept_name_of(dataset: &Dataset) -> Option<CodeItem> {
         .and_then(|item| CodeItem::read_from(item).ok())
 }
 
-/// Whether the dataset carries the value `value_type` requires (§12.3).
+/// Whether the dataset carries the value `value_type` requires.
 ///
 /// A CONTAINER needs no value tag (children are optional), but every
 /// sequence-valued item needs a non-empty sequence, since an empty one carries

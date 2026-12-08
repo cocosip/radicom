@@ -1,4 +1,4 @@
-//! PDV assembly and PDU fragmentation (NET-05/06; docs/architecture.md §11).
+//! PDV assembly and PDU fragmentation (NET-05/06).
 //!
 //! Both directions are pure state machines over byte slices, so the wire
 //! behaviour (fragmenting, even padding, command/dataset splitting) is fully
@@ -11,10 +11,12 @@ use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// Which stream a PDV belongs to (§11.2).
+/// Which stream a PDV belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stream {
+    /// The command stream: DIMSE command set PDVs.
     Command,
+    /// The dataset stream: dataset PDVs that follow a command.
     Data,
 }
 
@@ -80,6 +82,7 @@ impl MessageBody {
         }
     }
 
+    /// True when the body holds zero bytes.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -152,6 +155,7 @@ impl SpoolFile {
         self.max_message_length
     }
 
+    /// True when no bytes have been written to the spool file yet.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -208,7 +212,7 @@ impl SpillWriter {
     }
 }
 
-/// Reassembles PDVs into complete message units (§11.2).
+/// Reassembles PDVs into complete message units.
 ///
 /// A unit is complete when a PDV with the `last` bit arrives. Buffers are keyed
 /// by `(presentation context, stream)`: two requests may interleave their PDVs
@@ -268,7 +272,9 @@ impl Default for PdvAssembler {
 /// A completed message unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageUnit {
+    /// The presentation context the message arrived on.
     pub context_id: u8,
+    /// Whether this unit is a command set or a dataset.
     pub stream: Stream,
     /// The message bytes. Single-PDV messages share the PDV's `Bytes` (no copy);
     /// fragmented ones are frozen from a `BytesMut` exactly once. Empty when
@@ -304,6 +310,7 @@ impl PdvAssembler {
     /// partial messages are refused instead of filling memory.
     pub const DEFAULT_MAX_BUFFERED_BYTES: usize = Self::DEFAULT_MAX_MESSAGE_LENGTH * 2;
 
+    /// An assembler with the default message and buffer ceilings.
     pub fn new() -> Self {
         Self::default()
     }
@@ -371,7 +378,7 @@ impl PdvAssembler {
     /// pool because it has spilled or could cross its in-memory ceiling (N3).
     ///
     /// The server calls this before `push_pdata` so a spooling write never runs
-    /// on a runtime worker (§6, §11.1). It accounts for all data PDVs of one
+    /// on a runtime worker (). It accounts for all data PDVs of one
     /// context in the same P-DATA-TF, since their sum can cross the ceiling even
     /// when each PDV alone would not.
     pub fn would_spill_pdata(&self, pdata: &crate::pdu::PData) -> bool {
@@ -619,7 +626,7 @@ impl PdvAssembler {
             return Err(NetworkError::MessageTooLarge);
         }
         // Append through a short borrow so a write failure rolls back the spool
-        // state instead of leaving counters/file inconsistent (§13).
+        // state instead of leaving counters/file inconsistent.
         let append_error = match self.spilling.get_mut(&context_id) {
             Some(writer) => writer.append(&pdv.data).err(),
             None => Some(NetworkError::protocol("spool writer missing")),
@@ -694,7 +701,7 @@ impl PdvAssembler {
     }
 }
 
-/// Splits outgoing message bytes into P-DATA-TF PDUs (§11.1).
+/// Splits outgoing message bytes into P-DATA-TF PDUs.
 ///
 /// The command stream always travels in its own P-DATA-TF, before the dataset
 /// stream. Each PDV value is even-padded and no PDU exceeds the negotiated
@@ -782,7 +789,7 @@ impl PduSplitter {
         }
     }
 
-    /// Splits one message stream into PDUs (§11.1).
+    /// Splits one message stream into PDUs.
     ///
     /// Borrowed form: copies `data` into the PDV buffers. Callers that already
     /// own the encoded bytes use [`Self::split_bytes`] to skip that copy.
@@ -791,7 +798,7 @@ impl PduSplitter {
     }
 
     /// Splits an owned message into PDUs without copying its bytes: every PDV
-    /// is a `Bytes::slice` of `data` (§11.2).
+    /// is a `Bytes::slice` of `data`.
     ///
     /// The negotiated maximum excludes the six-byte fixed PDU header (PS3.8 D.1).
     pub fn split_bytes(
@@ -865,7 +872,7 @@ impl PduSplitter {
         Ok(pdus)
     }
 
-    /// Splits a command followed by an optional dataset (§11.1: the command
+    /// Splits a command followed by an optional dataset (: the command
     /// stream is always its own P-DATA-TF).
     pub fn split_message(
         &self,
@@ -1179,7 +1186,7 @@ mod tests {
 
     #[test]
     fn split_bytes_matches_split_without_copying() {
-        // §11.2: the owned-bytes path must produce byte-identical PDUs to the
+        //: the owned-bytes path must produce byte-identical PDUs to the
         // borrowed path; it only avoids the per-PDV copy.
         let splitter = PduSplitter::new(24, 4);
         let data: Vec<u8> = (0..80u8).collect();

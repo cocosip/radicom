@@ -1,4 +1,4 @@
-//! Transport layer (NET-01; docs/architecture.md §11).
+//! Transport layer (NET-01).
 //!
 //! The protocol engine sees only an async byte stream, so TLS and plain TCP
 //! share one code path. PDU framing lives here: read a 6-byte header, then
@@ -13,14 +13,14 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// The 6-byte PDU header: type, reserved, length.
 pub const HEADER_LEN: usize = 6;
 
-/// The typed error a stalled peer produces (§11.4).
+/// The typed error a stalled peer produces.
 ///
 /// Shared by the SCP and the SCU so both report the same failure for a peer that
 /// stops in the middle of a message, and so the SCU can recognise the error and
 /// end the association with A-ABORT.
 pub(crate) const PROGRESS_STALL: &str = "peer stalled inside an unfinished message";
 
-/// [`PROGRESS_STALL`] as the protocol error both sides return (§11.4).
+/// [`PROGRESS_STALL`] as the protocol error both sides return.
 pub(crate) fn progress_stall_error() -> NetworkError {
     NetworkError::protocol(PROGRESS_STALL)
 }
@@ -140,7 +140,7 @@ mod body_boundary_regression {
     }
 }
 
-/// Options applied to a TCP connection (§11.2).
+/// Options applied to a TCP connection.
 #[derive(Debug, Clone)]
 pub struct TcpOptions {
     /// Disable Nagle's algorithm (default on).
@@ -182,7 +182,7 @@ fn write_timeout_error(timeout_ms: u64) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, WriteTimeout { timeout_ms })
 }
 
-/// Bounds every socket write of one connection by `timeout` (§11.4).
+/// Bounds every socket write of one connection by `timeout`.
 ///
 /// A peer can complete association negotiation and then stop reading: without a
 /// bound, the next PDU write parks the connection task and its `max_clients`
@@ -206,6 +206,7 @@ pub struct TimedWriter<S> {
 }
 
 impl<S> TimedWriter<S> {
+    /// Wraps `inner`, bounding each parked write by `timeout`.
     pub fn new(inner: S, timeout: Option<Duration>) -> Self {
         TimedWriter {
             inner,
@@ -282,7 +283,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for TimedWriter<S> {
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         // Only writes are bounded: an idle association may stay quiet forever
-        // (§11.4 leaves reads to `progress_timeout`/`request_timeout`).
+        // (leaves reads to `progress_timeout`/`request_timeout`).
         std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
     }
 }
@@ -328,10 +329,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWriter<S> {
     }
 }
 
-/// Reads one PDU frame from an async stream (§11.2).
+/// Reads one PDU frame from an async stream.
 ///
 /// Returns `Ok(None)` on a clean end of stream before any header byte, which
-/// the engine treats as a peer close (§11.1).
+/// the engine treats as a peer close.
 pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Pdu>> {
     let mut header = [0u8; HEADER_LEN];
     // a clean EOF before the first byte is a normal close
@@ -353,7 +354,7 @@ pub async fn read_pdu<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Pdu
         ));
     }
     // One allocation sized from the validated length field, then read the body
-    // straight into it: no intermediate zero-initialised copy (§11.2). The
+    // straight into it: no intermediate zero-initialised copy. The
     // MAX_PDU_SIZE check above keeps a peer from requesting a huge allocation.
     let mut frame = vec![0u8; HEADER_LEN + length as usize];
     frame[..HEADER_LEN].copy_from_slice(&header);
@@ -379,7 +380,7 @@ pub struct PduReader {
     /// The largest PDU variable field this side will accept: the configured
     /// (clamped) `max_pdu_length` we advertised as Maximum-length-received.
     max_pdu: u32,
-    /// Bounds one socket read that starts with a frame partly buffered (§11.4).
+    /// Bounds one socket read that starts with a frame partly buffered.
     ///
     /// A peer that sends half a PDU header and then stops would otherwise park
     /// the association inside a socket read that never returns. The bound is per
@@ -401,6 +402,7 @@ impl Default for PduReader {
 }
 
 impl PduReader {
+    /// A framer with the default receive limit and no progress timeout.
     pub fn new() -> Self {
         PduReader {
             buf: bytes::BytesMut::new(),
@@ -428,14 +430,14 @@ impl PduReader {
     /// Bounds each read that starts with a partial frame already buffered.
     ///
     /// On expiry the read fails with [`PROGRESS_STALL`]; a caller that ends the
-    /// association on it must send A-ABORT (§11.4). `None` leaves reads
+    /// association on it must send A-ABORT. `None` leaves reads
     /// unbounded, which is what the SCP's own `progress_timeout` wrapper wants.
     pub(crate) fn with_progress_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.progress_timeout = timeout;
         self
     }
 
-    /// Reads one PDU, buffering across cancellation (§11.2, review #13).
+    /// Reads one PDU, buffering across cancellation (review #13).
     ///
     /// Each read fills the buffer's spare capacity directly, so a PDU is read
     /// once instead of through a fixed-size chunk that is copied into `buf`.
@@ -448,7 +450,7 @@ impl PduReader {
                 return Ok(Some(pdu));
             }
             // The bytes of a partly received frame are in flight: bound the read
-            // that waits for the rest of it (§11.4).
+            // that waits for the rest of it.
             let partial = !self.buf.is_empty();
             if self.buf.capacity() == self.buf.len() {
                 self.buf.reserve(FRAME_GROWTH);
@@ -535,7 +537,7 @@ impl PduReader {
         // The advertised Maximum-length-received bounds P-DATA only (PS3.8 §9.3.2):
         // an A-ASSOCIATE-AC/RQ carries an item per presentation context and may
         // legitimately be larger than the P-DATA limit. Every other PDU keeps
-        // the 256 KiB protocol ceiling (§11.2).
+        // the 256 KiB protocol ceiling.
         let limit = if self.buf[0] == 0x04 {
             self.max_pdu
         } else {
@@ -575,7 +577,7 @@ pub async fn write_pdu<W: AsyncWrite + Unpin>(writer: &mut W, pdu: &Pdu) -> Resu
     Ok(())
 }
 
-/// Writes several PDU frames, flushing once (§11.2).
+/// Writes several PDU frames, flushing once.
 ///
 /// The whole batch is assembled into one accumulator: control frames are
 /// encoded into it and a P-DATA frame contributes only its header bytes, so the
@@ -593,7 +595,7 @@ pub async fn write_pdus<W: AsyncWrite + Unpin>(writer: &mut W, pdus: &[Pdu]) -> 
     Ok(())
 }
 
-/// The zero byte appended after an odd-length PDV value (§11.2).
+/// The zero byte appended after an odd-length PDV value.
 const PDV_PAD: [u8; 1] = [0];
 
 /// One piece of an assembled batch, in wire order.
@@ -730,7 +732,7 @@ pub fn apply_options(stream: &tokio::net::TcpStream, options: &TcpOptions) -> Re
     Ok(())
 }
 
-/// Derives a DICOM UID from the primary MAC address (UID-05, §11.2).
+/// Derives a DICOM UID from the primary MAC address (UID-05).
 ///
 /// Machine identity, mirroring fo-dicom `TryGetNetworkIdentifier`. Purely a
 /// utility: nothing in the engine depends on it.
@@ -743,7 +745,7 @@ pub fn network_identifier() -> Option<String> {
             // One identity source for the whole crate: append the host MAC to
             // the implementation class UID, as fo-dicom's
             // NetworkManager.TryGetNetworkIdentifier does. (The old hostname
-            // hash here disagreed with print_sop's MAC form, §11.1/§3.7.)
+            // hash here disagreed with print_sop's MAC form,/)
             crate::print_sop::try_get_network_identifier(crate::server::IMPLEMENTATION_CLASS_UID)
         })
         .clone()
@@ -921,7 +923,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_partly_received_pdu_is_bounded_by_the_progress_timeout() {
-        // §11.4: a peer that sends half a PDU and stops must not hold the
+        //: a peer that sends half a PDU and stops must not hold the
         // association; the framer bounds the read that waits for the rest and
         // keeps the received bytes so the frame can still be completed.
         let pdu = Pdu::PData(PData {

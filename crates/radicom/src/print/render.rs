@@ -1,8 +1,8 @@
-//! Film layout rendering (PRINT-02; docs/architecture.md §12).
+//! Film layout rendering (PRINT-02).
 //!
 //! `FilmBox::render_to_image`: fill a background with the EmptyImageDensity,
 //! draw the Trim border, render each ImageBox's first image through the render
-//! pipeline (docs/architecture.md §10) and scale it into its layout cell;
+//! pipeline and scale it into its layout cell;
 //! Polarity REVERSE inverts the cell. The film box's Presentation LUT is applied
 //! next: a `(2050,0010)` sequence maps output bytes through its table, otherwise
 //! `IDENTITY` is a no-op and `INVERSE` inverts the cell (`LIN OD` is validated
@@ -19,6 +19,7 @@ use crate::render::{bilinear_bgra32, render_frame, RawImage};
 /// How dense to rasterise the film: pixels per millimetre on the printed page.
 #[derive(Debug, Clone, Copy)]
 pub struct RenderScale {
+    /// Raster density in pixels per millimetre.
     pub pixels_per_mm: f64,
 }
 
@@ -36,7 +37,9 @@ impl Default for RenderScale {
 /// value is accepted there as hundredths of optical density as well.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PrintDensity {
+    /// Prints fully black.
     Black,
+    /// Prints fully white.
     White,
     /// An optical-density value in `[0, 2]`; 0 = white, ≥2 = black.
     Optical(f64),
@@ -136,14 +139,14 @@ impl FilmBox {
             .and_then(PrintDensity::parse)
             .unwrap_or(empty_density);
         let mut canvas = Canvas::filled(canvas_w, canvas_h, border.background());
-        // PS3.3 Table C.13-3: `Trim` prints "a trim box ... surrounding each
+        // PS3.3 Table C.13-3: `Trim` prints "a trim box... surrounding each
         // image on the film", so the border goes around every image box, not
         // around the film's outer edge. ≈2 mm (fo-dicom ImageBox BORDER =
         // 100*2/25.4 in 1/100 inch), scaled to the rasterisation so it is a real
         // band and not a 1-px hairline.
         let trim_thickness = ((2.0 * scale.pixels_per_mm).round() as i64).max(1);
 
-        // docs §10: a missing or unparseable layout must fail the render. An empty
+        // docs: a missing or unparseable layout must fail the render. An empty
         // cell list would silently produce a blank film that is indistinguishable
         // from a legitimately empty one.
         if self.image_display_format().is_none() {
@@ -155,7 +158,7 @@ impl FilmBox {
         let cells = self.layout(margins);
         // A CUSTOM format parses but has no closed-form grid, so its cell list is
         // empty. Returning the blank film would be indistinguishable from a
-        // legitimately empty one (docs §10), so it fails like a missing format.
+        // legitimately empty one (docs), so it fails like a missing format.
         if cells.is_empty() {
             return Err(Error::Data(DataError::Other {
                 message: "ImageDisplayFormat (2010,0010) has no renderable cells".into(),
@@ -198,7 +201,7 @@ impl FilmBox {
                 canvas.fill_cell(cell, empty.background(), scale.pixels_per_mm);
                 continue;
             };
-            // docs §10: a cell that cannot be rendered fails the film. Skipping it
+            // docs: a cell that cannot be rendered fails the film. Skipping it
             // left a blank cell indistinguishable from an empty image box.
             let mut patch = render_frame(source, 0)?;
             // The Presentation LUT (or INVERSE shape), the image box polarity and
@@ -1517,7 +1520,7 @@ mod tests {
 
     #[test]
     fn rendering_without_a_display_format_errors() {
-        // docs §10: a missing or unparseable layout is an error, never a blank
+        // docs: a missing or unparseable layout is an error, never a blank
         // film. A film size alone is not a layout.
         let mut film = FilmBox::new();
         film.set_film_size("A4").unwrap();
@@ -1541,7 +1544,7 @@ mod tests {
     fn rendering_a_custom_layout_errors_instead_of_a_blank_film() {
         // `CUSTOM\1` parses but has no closed-form grid: its cell list is empty,
         // so returning the blank film would be indistinguishable from a real one
-        // (docs §10), just like a missing format.
+        // (docs), just like a missing format.
         let mut film = FilmBox::new();
         film.set_film_size("A4").unwrap();
         film.set_image_display_format("CUSTOM\\1").unwrap();
@@ -1747,7 +1750,7 @@ mod tests {
 
     #[test]
     fn an_unrenderable_cell_is_an_error_not_a_blank_film() {
-        // HSV is not a supported render photometric: docs §10 requires the render
+        // HSV is not a supported render photometric: docs requires the render
         // to return the error instead of leaving an empty (blank) cell behind.
         let mut broken = grayscale_image(&[255; 16]);
         broken.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "HSV");

@@ -11,16 +11,25 @@ pub const DICTIONARY_VERSION: &str = "2026b";
 /// One data dictionary row (public rows carry `creator: ""`).
 #[derive(Debug, Clone, Copy)]
 pub struct RawDictEntry {
+    /// Group part of the tag.
     pub group: u16,
+    /// Element part of the tag.
     pub element: u16,
     /// Nibble masks: 0xF per hex digit, 0x0 per 'x'.
     pub group_mask: u16,
+    /// Element nibble mask, encoded like `group_mask`.
     pub element_mask: u16,
+    /// Private creator string; empty for a public row.
     pub creator: &'static str,
+    /// PS3.6 keyword.
     pub keyword: &'static str,
+    /// PS3.6 attribute name.
     pub name: &'static str,
+    /// Value Representation, `\\`-separated when several are allowed.
     pub vr: &'static str,
+    /// Value Multiplicity (`1`, `1-n`, `2n`,...).
     pub vm: &'static str,
+    /// `true` when PS3.6 marks the attribute retired.
     pub retired: bool,
 }
 

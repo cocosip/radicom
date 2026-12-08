@@ -1,4 +1,4 @@
-//! Network error type (docs/architecture.md §11).
+//! Network error type.
 //!
 //! Every failure mode of the protocol engine maps onto this set; nothing
 //! escapes as a generic IO error when a specific variant applies.
@@ -8,14 +8,17 @@ use std::io;
 /// Result alias for the network crate.
 pub type Result<T> = std::result::Result<T, NetworkError>;
 
-/// Association rejection reasons, split by source (§11.2).
+/// The result of an association rejection: permanent or transient.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RejectResult {
+    /// 1 — permanent rejection: retrying the same request cannot succeed.
     Permanent,
+    /// 2 — transient rejection: the peer may accept a later attempt.
     Transient,
 }
 
 impl RejectResult {
+    /// The reject-result value carried in the A-ASSOCIATE-RJ PDU.
     pub fn code(self) -> u8 {
         match self {
             RejectResult::Permanent => 1,
@@ -23,6 +26,7 @@ impl RejectResult {
         }
     }
 
+    /// Decodes a reject result; `None` for any value other than 1 or 2.
     pub fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(RejectResult::Permanent),
@@ -44,6 +48,7 @@ pub enum RejectSource {
 }
 
 impl RejectSource {
+    /// The reject-source value carried in the A-ASSOCIATE-RJ PDU.
     pub fn code(self) -> u8 {
         match self {
             RejectSource::User => 1,
@@ -52,6 +57,7 @@ impl RejectSource {
         }
     }
 
+    /// Decodes a reject source; `None` for any value outside 1/2/3.
     pub fn from_code(code: u8) -> Option<Self> {
         match code {
             1 => Some(RejectSource::User),
@@ -72,6 +78,7 @@ pub enum AbortSource {
 }
 
 impl AbortSource {
+    /// The abort-source value carried in the A-ABORT PDU.
     pub fn code(self) -> u8 {
         match self {
             AbortSource::User => 0,
@@ -90,40 +97,73 @@ impl AbortSource {
     }
 }
 
-/// All network failures (docs/architecture.md §11).
+/// All network failures.
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
+    /// The peer answered A-ASSOCIATE-RJ.
     #[error("association rejected (result {result}, source {source_code}, reason {reason})")]
     Reject {
+        /// Reject result (1 permanent, 2 transient), see [`RejectResult`].
         result: u8,
+        /// Who rejected the association, see [`RejectSource`].
         source_code: u8,
+        /// Provider-specific reject reason code.
         reason: u8,
     },
+    /// One side sent A-ABORT, ending the association.
     #[error("association aborted (source {source_code}, reason {reason})")]
-    Abort { source_code: u8, reason: u8 },
+    Abort {
+        /// The abort source (0 user, 2 provider), see [`AbortSource`].
+        source_code: u8,
+        /// Provider-specific abort reason code.
+        reason: u8,
+    },
+    /// Every attempt to open the association inside the retry budget timed out.
     #[error("association request timed out after {attempts} attempt(s)")]
-    AssociationRequestTimedOut { attempts: u32 },
+    AssociationRequestTimedOut {
+        /// How many attempts were made before giving up.
+        attempts: u32,
+    },
+    /// A request's response did not arrive inside the configured timeout.
     #[error("request {message_id} timed out")]
-    RequestTimedOut { message_id: u16 },
+    RequestTimedOut {
+        /// `(0000,0110) Message ID` of the request that went unanswered.
+        message_id: u16,
+    },
     /// The TCP connect did not complete inside `ClientOptions::connect_timeout`.
     #[error("TCP connect timed out after {timeout_ms} ms")]
-    ConnectTimedOut { timeout_ms: u64 },
+    ConnectTimedOut {
+        /// The configured connect timeout, in milliseconds.
+        timeout_ms: u64,
+    },
+    /// The A-RELEASE-RP answer was not received in time.
     #[error("A-RELEASE-RP did not arrive within {timeout_ms} ms")]
-    ReleaseTimedOut { timeout_ms: u64 },
-    /// A socket write made no progress inside `write_timeout` (§11.4).
+    ReleaseTimedOut {
+        /// The release timeout that elapsed, in milliseconds.
+        timeout_ms: u64,
+    },
+    /// A socket write made no progress inside `write_timeout`.
     ///
     /// The transport is pinned: a peer that negotiated an association and then
     /// stops reading used to hold the connection task and its client slot
     /// forever. Fatal — the association must be dropped.
     #[error("socket write timed out after {timeout_ms} ms")]
-    WriteTimedOut { timeout_ms: u64 },
+    WriteTimedOut {
+        /// The write timeout that elapsed, in milliseconds.
+        timeout_ms: u64,
+    },
     /// A DIMSE message (or the aggregate buffered set) exceeded the configured
     /// receive ceiling. A resource shortfall, not a malformed command: the
     /// C-STORE path answers `0xA700` (OUT_OF_RESOURCES).
     #[error("DIMSE message exceeds the maximum size")]
     MessageTooLarge,
+    /// The peer closed the transport before the exchange finished.
     #[error("connection closed prematurely")]
-    ClosedPrematurely { source: Option<Box<NetworkError>> },
+    ClosedPrematurely {
+        /// The underlying error, when one was observed on the way down.
+        source: Option<Box<NetworkError>>,
+    },
+    /// The peer sent bytes that violate the protocol; fatal to the association.
     #[error("protocol violation: {0}")]
     Protocol(&'static str),
     /// A response command set omitted the mandatory Status field.
@@ -157,6 +197,7 @@ pub enum NetworkError {
     /// connection wrapper must not abort a second time (NET-26).
     #[error("DIMSE violation: {0}")]
     PeerViolation(&'static str),
+    /// A socket or transport error with no more specific mapping.
     #[error("io error: {0}")]
     Io(io::Error),
     /// C-GET/C-MOVE sub-operation handlers must be registered up front.
@@ -164,16 +205,25 @@ pub enum NetworkError {
     ReverseStoreHandlerMissing,
     /// A request needs a presentation context the peer did not accept.
     #[error("SOP class {sop_class} is not supported by the association")]
-    SopClassNotSupported { sop_class: String },
-    /// The peer did not grant this side the SCU role for the class (§11.2).
+    SopClassNotSupported {
+        /// The affected SOP class UID.
+        sop_class: String,
+    },
+    /// The peer did not grant this side the SCU role for the class.
     #[error("SOP class {sop_class}: the peer did not grant this side the SCU role")]
-    ScuRoleNotNegotiated { sop_class: String },
+    ScuRoleNotNegotiated {
+        /// The SOP class whose SCU role was refused.
+        sop_class: String,
+    },
     /// TLS setup failed (bad PEM, unusable key, handshake configuration).
     #[error("TLS error: {0}")]
     Tls(String),
     /// The TLS handshake did not finish inside `tls_handshake_timeout`.
     #[error("TLS handshake timed out after {timeout_ms} ms")]
-    TlsHandshakeTimedOut { timeout_ms: u64 },
+    TlsHandshakeTimedOut {
+        /// The handshake timeout that elapsed, in milliseconds.
+        timeout_ms: u64,
+    },
 }
 
 impl From<io::Error> for NetworkError {

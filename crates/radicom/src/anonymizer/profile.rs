@@ -1,5 +1,4 @@
-//! PS3.15 Basic Profile table and its matching grammar (ANON-01;
-//! docs/architecture.md §12).
+//! PS3.15 Basic Profile table and its matching grammar (ANON-01).
 //!
 //! The profile is the fo-dicom PS3.15 de-identification map, extracted to
 //! `ps3.15.csv` (MS-PL; provenance in
@@ -7,13 +6,13 @@
 //! Each row is:
 //!
 //! ```text
-//! tag-pattern ; action[11] ; ...
+//! tag-pattern ; action[11] ;...
 //! ```
 //!
 //! where `action[i]` is the action under option `i`. The tag patterns use a
 //! deliberately tiny regex subset — literals, `[chars]` classes, and fixed
-//! `{n}` repetition — so matching needs no regex dependency (keeps the core
-//! crate light per architecture §"heavy deps isolated").
+//! `{n}` repetition — so matching needs no regex dependency, which keeps the
+//! core crate free of a heavyweight matcher.
 
 use crate::error::{DataError, Error};
 use crate::model::tag::Tag;
@@ -22,19 +21,30 @@ use std::collections::HashMap;
 use std::ops::BitOr;
 use std::sync::Arc;
 
-/// The 11 de-identification options, in CSV column order (§12.5).
+/// The 11 de-identification options, in CSV column order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnonOption {
+    /// Basic Profile: the PS3.15 baseline de-identification (CSV column 0).
     BasicProfile = 0,
+    /// Retain Safe Private Option: keep private attributes marked safe.
     RetainSafePrivate = 1,
+    /// Retain UID Option: keep UIDs instead of replacing them.
     RetainUids = 2,
+    /// Retain Device Identity Option: keep device-identifying attributes.
     RetainDeviceIdent = 3,
+    /// Retain Institution Identity Option: keep institution-identifying attributes.
     RetainInstitutionIdent = 4,
+    /// Retain Patient Characteristics Option: keep patient demographic attributes.
     RetainPatientChars = 5,
+    /// Retain Long Full Dates Option: keep full dates instead of shortening them.
     RetainLongFullDates = 6,
+    /// Retain Long Modified Dates Option: keep full dates on modified attributes.
     RetainLongModifDates = 7,
+    /// Clean Descriptors Option: clean descriptive attributes instead of removing them.
     CleanDesc = 8,
+    /// Clean Structured Content Option: clean structured content instead of removing it.
     CleanStructdCont = 9,
+    /// Clean Graphics Option: clean embedded graphics instead of removing them.
     CleanGraph = 10,
 }
 
@@ -42,6 +52,7 @@ impl AnonOption {
     /// The number of options; every per-option table is sized with it.
     pub const COUNT: usize = 11;
 
+    /// Every option, in CSV column order.
     pub const ALL: [AnonOption; Self::COUNT] = [
         AnonOption::BasicProfile,
         AnonOption::RetainSafePrivate,
@@ -58,7 +69,7 @@ impl AnonOption {
 }
 
 /// A composable set of PS3.15 de-identification options (fo-dicom
-/// `SecurityProfileOptions`, a `[Flags]` enum with values 1..1024, §12.5).
+/// `SecurityProfileOptions`, a `[Flags]` enum with values 1..1024).
 ///
 /// PS3.15 options are cumulative: the Basic Profile is the baseline and each
 /// additionally enabled Retain*/Clean* option overrides it where its CSV cell
@@ -102,6 +113,7 @@ impl AnonOptions {
         self.0
     }
 
+    /// True when no option is enabled.
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
@@ -140,7 +152,7 @@ impl From<AnonOption> for AnonOptions {
     }
 }
 
-/// One de-identification action (§12.5).
+/// One de-identification action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     /// D: replace with a non-zero dummy consistent with the VR.
@@ -176,7 +188,7 @@ impl Action {
     }
 }
 
-/// A compiled tag pattern: literal hex + classes + `{n}` repetition (§12.5).
+/// A compiled tag pattern: literal hex + classes + `{n}` repetition.
 #[derive(Debug, Clone)]
 pub struct TagPattern {
     text: String,
@@ -277,6 +289,7 @@ impl TagPattern {
         })
     }
 
+    /// The pattern text exactly as it appears in the profile table.
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -334,9 +347,10 @@ fn tag_bytes(mut key: u32) -> [u8; 9] {
     bytes
 }
 
-/// One profile row: a tag pattern and its per-option action (§12.5).
+/// One profile row: a tag pattern and its per-option action.
 #[derive(Debug, Clone)]
 pub struct ProfileRow {
+    /// The tag pattern this row applies to.
     pub pattern: TagPattern,
     /// `None` means the row leaves the tag untouched under that option.
     pub actions: [Option<Action>; AnonOption::COUNT],
@@ -362,7 +376,7 @@ impl ProfileRow {
     }
 }
 
-/// A parsed de-identification profile (§12.5).
+/// A parsed de-identification profile.
 ///
 /// Cloning is cheap: the rows and their lookup index are shared behind an
 /// `Arc`, so [`SecurityProfile::basic`] can hand out the one parsed table.
@@ -498,7 +512,7 @@ impl SecurityProfile {
         }
     }
 
-    /// The action for `tag` under `option` (§12.5).
+    /// The action for `tag` under `option`.
     ///
     /// fo-dicom builds one table per option and inserts a row only when that
     /// option's cell is filled, so a row whose cell is empty for the selected
@@ -527,7 +541,7 @@ impl SecurityProfile {
         self.match_wildcard_bytes(&tag_bytes(tag.to_u32()), option)
     }
 
-    /// The action for `tag` under a combination of options (§12.5).
+    /// The action for `tag` under a combination of options.
     ///
     /// fo-dicom merges the enabled flag columns into one table when the
     /// profile is loaded (`SecurityProfile.LoadProfile`: the highest enabled
@@ -595,6 +609,7 @@ impl SecurityProfile {
         })
     }
 
+    /// Every profile row, in precedence order: the first match with an action wins.
     pub fn rows(&self) -> &[ProfileRow] {
         &self.inner.rows
     }
@@ -714,7 +729,7 @@ mod tests {
             Some(Action::Clean)
         );
 
-        // ... while the options the leading row does take part in are unchanged
+        //... while the options the leading row does take part in are unchanged
         assert_eq!(
             profile.action_for("5011,1234", AnonOption::BasicProfile),
             Some(Action::Remove)

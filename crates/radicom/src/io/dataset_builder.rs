@@ -1,4 +1,4 @@
-//! Dataset-building parse observer (RD-02; docs/architecture.md §7).
+//! Dataset-building parse observer (RD-02).
 
 use crate::encoding::charset::{charset_encoding, decode_multi_charset};
 use crate::error::{DataError, Error};
@@ -80,6 +80,8 @@ impl DatasetBuilder {
         }
     }
 
+    /// An empty builder with the default dataset transfer syntax and no
+    /// fallback encoding; the same configuration as `DatasetBuilder::default()`.
     pub fn new() -> Self {
         DatasetBuilder::default()
     }
@@ -292,7 +294,7 @@ impl ParseObserver for DatasetBuilder {
 /// stored as those two spaces plus one pad byte, and the old loop ate all three.
 /// (A value whose content ends in a single space at even length is inherently
 /// ambiguous on the wire - that space is the padding - so nothing can tell it
-/// apart from a padded value.)
+/// apart from a padded value.
 fn trim_value_padding(vr: Vr, mut text: String) -> String {
     let pad = vr.padding() as char;
     if text.ends_with(pad) {
@@ -379,7 +381,7 @@ mod tests {
         assert_eq!(
             ds.get_str(Tag::PATIENT_ID).unwrap(),
             "张",
-            "an ESC $ ) A designation switches to GBK"
+            "an ESC $) A designation switches to GBK"
         );
     }
 

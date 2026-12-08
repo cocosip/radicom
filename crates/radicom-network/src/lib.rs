@@ -1,8 +1,8 @@
 //! radicom-network — DICOM network communication (DIMSE) on tokio.
 //!
 //! PDU codec, association negotiation, the per-connection protocol engine,
-//! SCU/SCP services and the two-layer client. Implementation follows
-//! milestones M5–M6 per docs/architecture.md §11.
+//! SCU/SCP services and the two-layer client. Implementation follows the
+//! M5–M6 milestones.
 //!
 //! # Quick start
 //!
@@ -59,6 +59,8 @@
 //! }
 //! ```
 
+#![deny(missing_docs)]
+
 /// The `tracing` target every event of this crate is emitted on, so a
 /// subscriber filters the whole crate with `radicom::network=debug`
 /// ([`radicom::logging::targets::NETWORK`]).
@@ -82,6 +84,7 @@ pub mod nservice;
 pub mod observability;
 pub mod pdu;
 pub mod print_sop;
+/// Process-local registry of DICOM server addresses.
 pub mod registry;
 pub mod server;
 pub mod services;

@@ -4,7 +4,7 @@ use super::options::ConnectionCountGuard;
 use super::wire::*;
 use super::*;
 
-/// A DIMSE server bound to one address (§11.4).
+/// A DIMSE server bound to one address.
 pub struct DicomServer<P: ServiceProvider> {
     listener: TcpListener,
     provider: Arc<P>,
@@ -18,7 +18,7 @@ pub struct DicomServer<P: ServiceProvider> {
 }
 
 impl<P: ServiceProvider + 'static> DicomServer<P> {
-    /// Binds and starts accepting (§11.4).
+    /// Binds and starts accepting.
     pub async fn bind(
         addr: impl tokio::net::ToSocketAddrs,
         provider: Arc<P>,
@@ -60,7 +60,7 @@ impl<P: ServiceProvider + 'static> DicomServer<P> {
         }
     }
 
-    /// Serves connections until the listener errors (§11.4).
+    /// Serves connections until the listener errors.
     pub async fn run(self) -> Result<()> {
         let (_shutdown, receiver) = tokio::sync::watch::channel(false);
         self.run_until(receiver).await
@@ -85,29 +85,29 @@ impl<P: ServiceProvider + 'static> DicomServer<P> {
             let permit = match &slots {
                 Some(slots) => {
                     let permit = tokio::select! {
-                        changed = shutdown.changed() => {
-                            match changed {
-                                Ok(()) if *shutdown.borrow() => return Ok(()),
-                                Ok(()) => continue,
-                                Err(_) => return Ok(()),
-                            }
+                      changed = shutdown.changed() => {
+                        match changed {
+                          Ok(()) if *shutdown.borrow() => return Ok(()),
+                          Ok(()) => continue,
+                          Err(_) => return Ok(()),
                         }
-                        permit = slots.clone().acquire_owned() => permit,
+                      }
+                      permit = slots.clone().acquire_owned() => permit,
                     };
                     Some(permit.map_err(|_| NetworkError::protocol("connection limiter closed"))?)
                 }
                 None => None,
             };
             let accepted = tokio::select! {
-                changed = shutdown.changed() => {
-                    match changed {
-                        Ok(()) if *shutdown.borrow() => return Ok(()),
-                        // dropping the permit releases the reserved slot
-                        Ok(()) => continue,
-                        Err(_) => return Ok(()),
-                    }
+              changed = shutdown.changed() => {
+                match changed {
+                  Ok(()) if *shutdown.borrow() => return Ok(()),
+                  // dropping the permit releases the reserved slot
+                  Ok(()) => continue,
+                  Err(_) => return Ok(()),
                 }
-                accepted = self.listener.accept() => accepted,
+              }
+              accepted = self.listener.accept() => accepted,
             };
             let (stream, _peer) = match accepted {
                 Ok(pair) => pair,
@@ -194,7 +194,7 @@ impl<P: ServiceProvider + 'static> DicomServer<P> {
     }
 }
 
-/// Drives one accepted connection through association, one exchange, release (§11.1).
+/// Drives one accepted connection through association, one exchange, release.
 pub async fn serve_connection<P: ServiceProvider + 'static, S>(
     stream: S,
     provider: Arc<P>,
@@ -209,7 +209,7 @@ where
     let _connection = crate::observability::ConnectionGuard::new(metrics.clone());
     // One wrapper bounds every write of this connection (`write_timeout`): a
     // peer that negotiates and then stops reading cannot pin the task and its
-    // client slot inside a socket write (§11.4).
+    // client slot inside a socket write.
     let stream = crate::transport::TimedWriter::new(stream, options.write_timeout);
     let mut stream = crate::observability::CountingStream::new(stream, metrics.clone());
 
@@ -218,7 +218,7 @@ where
     // be aborted twice: `Protocol` is the typed signal for that (NET-26).
     // `MessageTooLarge` is the other case where the stream is still usable but
     // desynchronised — the refused message's remaining PDVs are in flight — so
-    // the peer is told instead of silently dropped (§11.2). A peer's own
+    // the peer is told instead of silently dropped. A peer's own
     // `Abort`, a dead transport (`Io`/`ClosedPrematurely`) and a peer that
     // stopped reading (`WriteTimedOut`) get no second abort.
     if matches!(
@@ -310,7 +310,7 @@ where
         return Ok(());
     }
     // a malformed context set is a broken RQ: the connection wrapper answers
-    // with an A-ABORT, since no rejection reason describes it (§9.3.2/§9.3.8)
+    // with an A-ABORT, since no rejection reason describes it (/)
     validate_proposed_contexts(&request.presentation_contexts)?;
 
     let mut policy = NegotiationPolicy::new(provider.supported_sop_classes());
@@ -329,7 +329,7 @@ where
     // PS3.8 §9.3.2: an A-ASSOCIATE-RQ carries one or more Presentation Context
     // items, so a request with none is a protocol violation rather than a
     // rejection: there is nothing to negotiate and the association is aborted
-    // (docs/architecture.md §11).
+    //.
     if request.presentation_contexts.is_empty() {
         let abort = crate::pdu::Abort {
             source: AbortSource::User,
@@ -359,14 +359,14 @@ where
         return Ok(());
     }
 
-    // the AC repeats the RQ's AE titles in the RQ's order: called first (§9.3.3)
+    // the AC repeats the RQ's AE titles in the RQ's order: called first
     let mut accept = Associate::new(request.called_ae.clone(), request.calling_ae.clone());
     accept.presentation_contexts = negotiated.iter().map(|c| c.to_wire()).collect();
     let mut user = crate::association::build_user_information(
         options.max_pdu_length,
         IMPLEMENTATION_CLASS_UID,
         IMPLEMENTATION_VERSION_NAME,
-        // the AC echoes exactly the roles granted above (§11.2, review #16)
+        // the AC echoes exactly the roles granted above (review #16)
         negotiated.iter().flat_map(|c| c.roles.clone()).collect(),
     );
 
@@ -387,12 +387,12 @@ where
         .map(|offered| capacity.negotiate_as_acceptor(offered));
     let incoming_window = usize::from(user.async_operations.unwrap_or_default().invoked);
 
-    // extended negotiation: the AC echoes one item per requested SOP class (§11.2)
+    // extended negotiation: the AC echoes one item per requested SOP class
     user.extended_negotiations = options
         .extended_negotiation
         .answer(&request.user_information.extended_negotiations);
 
-    // user identity: refused identities reject the association (§11.2)
+    // user identity: refused identities reject the association
     if let Some(identity) = &request.user_information.user_identity {
         let Some(response) = options.user_identity.answer(identity) else {
             tracing::warn!(
@@ -434,7 +434,7 @@ where
         options.max_command_buffer.map(|limit| limit as usize),
         options.max_data_buffer.map(|limit| limit as usize),
     );
-    // a command awaiting its dataset (§11.2)
+    // a command awaiting its dataset
     let mut awaiting_dataset: std::collections::HashMap<u8, Command> =
         std::collections::HashMap::new();
 
@@ -468,7 +468,7 @@ where
     // M6: a request that needs no further read from this association runs on
     // its own task (see [`DispatchJob`]). This loop is still the only writer,
     // so one response is written in one batch and the PDVs of two messages
-    // never interleave (§11.1); the message ID in the response is the request's,
+    // never interleave); the message ID in the response is the request's,
     // so finishing order does not matter. `select!` prefers a ready response
     // over the next read, and a dropped read keeps its half frame in the
     // cancel-safe framer (review #13).
@@ -487,284 +487,284 @@ where
     };
     loop {
         tokio::select! {
-            biased;
-            outgoing = out_rx.recv() => {
-                if let Some(outgoing) = outgoing {
-                    let outgoing = outgoing?;
-                    serving
-                        .send_with_dataset(
-                            outgoing.context_id,
-                            &outgoing.command,
-                            outgoing.dataset.as_ref(),
-                            &outgoing.syntax,
-                        )
-                        .await?;
-                }
+          biased;
+          outgoing = out_rx.recv() => {
+            if let Some(outgoing) = outgoing {
+              let outgoing = outgoing?;
+              serving
+               .send_with_dataset(
+                  outgoing.context_id,
+                  &outgoing.command,
+                  outgoing.dataset.as_ref(),
+                  &outgoing.syntax,
+                )
+               .await?;
             }
-            joined = jobs.join_next(), if !jobs.is_empty() => {
-                if let Some(Err(error)) = joined {
-                    // a panicking provider leaves a request unanswered: the
-                    // association cannot be trusted to stay in step
-                    tracing::error!("a dispatched request task failed: {error}");
-                    return Err(NetworkError::protocol("a dispatched request task failed"));
-                }
+          }
+          joined = jobs.join_next(), if !jobs.is_empty() => {
+            if let Some(Err(error)) = joined {
+              // a panicking provider leaves a request unanswered: the
+              // association cannot be trusted to stay in step
+              tracing::error!("a dispatched request task failed: {error}");
+              return Err(NetworkError::protocol("a dispatched request task failed"));
             }
-            // a command still awaiting its dataset counts as a message in flight
-            maybe = serving.next_pdu_with_progress(!awaiting_dataset.is_empty()) => {
+          }
+          // a command still awaiting its dataset counts as a message in flight
+          maybe = serving.next_pdu_with_progress(!awaiting_dataset.is_empty()) => {
         let Some(pdu) = maybe? else {
             return Ok(()); // peer closed
         };
         match pdu {
-            Pdu::PData(pdata) => {
-                let units = serving.push_pdata_offloaded(pdata).await?;
-                serving.pending_units.extend(units);
-                while let Some(unit) = serving.pending_units.pop_front() {
-                    match unit.stream {
-                        Stream::Command => {
-                            // PS3.8 §9.3.3: only an accepted context may carry
-                            // messages; anything else is a protocol violation.
-                            if serving.accepted.by_id(unit.context_id).is_none() {
-                                return Err(NetworkError::protocol(
-                                    "command on an unaccepted presentation context",
-                                ));
-                            }
-                            let command = match command_from_bytes(&unit.bytes) {
-                                Ok(command) => command,
-                                Err(_error) => {
-                                    // A malformed command is a service-user
-                                    // violation; tell the peer before closing.
-                                    let abort = Abort {
-                                        source: AbortSource::User,
-                                        reason: 0,
-                                    };
-                                    serving.send_pdu(&Pdu::Abort(abort)).await?;
-                                    return Err(NetworkError::PeerViolation(
-                                        "peer sent a malformed command",
-                                    ));
-                                }
-                            };
-                            serving
-                                .accepted
-                                .validate_request(unit.context_id, &command, true)?;
-                            // Only C-STORE, C-FIND, C-MOVE and C-GET carry a
-                            // dataset (§7.2..§11.4). Any other request is
-                            // answered at once: trusting the peer's
-                            // (0000,0800) flag would hang the engine on a peer
-                            // that sets it wrongly.
-                            let expects_dataset = !command.no_dataset
-                                && matches!(
-                                    command.field,
-                                    CommandField::CStoreRq
-                                        | CommandField::CFindRq
-                                        | CommandField::CMoveRq
-                                        | CommandField::CGetRq
-                                        | CommandField::NEventReportRq
-                                        | CommandField::NCreateRq
-                                        | CommandField::NSetRq
-                                        | CommandField::NActionRq
-                                );
-                            if expects_dataset {
-                                // H3: a C-STORE dataset streams to a temp file
-                                // instead of growing in memory. Armed before its
-                                // first data PDV can arrive.
-                                if command.field == CommandField::CStoreRq {
-                                    serving.assembler.arm_spill(unit.context_id);
-                                }
-                                // the dataset arrives in later PDVs; keyed by
-                                // context so a second request cannot displace it
-                                if awaiting_dataset.insert(unit.context_id, command).is_some() {
-                                    return Err(NetworkError::protocol(
-                                        "overlapping command/dataset pairs on one context",
-                                    ));
-                                }
-                            } else if command.field == CommandField::CCancelRq {
-                                // SRV-08: a request running on a task cannot read
-                                // this socket, so the loop forwards the cancel
-                                if let Some(id) = command.message_id_being_responded_to {
-                                    if let Some(cancel) = cancels.lock().unwrap().get(&id) {
-                                        let _ = cancel.send(true);
-                                    } else {
-                                        // the request is still awaiting its
-                                        // dataset: the slot does not exist yet
-                                        pending_cancels.insert(id);
-                                    }
-                                }
-                                handle_command(&mut serving, unit.context_id, command).await?;
-                                serving.resume_deferred();
-                            } else if DispatchJob::is_concurrent(&command) {
-                                // C: keep concurrent providers within the
-                                // negotiated window. When it is full, wait for a
-                                // running job to finish (writing its response)
-                                // instead of running this provider inline, which
-                                // let max_jobs + 1 run at once.
-                                while jobs.len() >= max_jobs {
-                                    tokio::select! {
-                                        outgoing = out_rx.recv() => {
-                                            if let Some(outgoing) = outgoing {
-                                                let outgoing = outgoing?;
-                                                serving
-                                                    .send_with_dataset(
-                                                        outgoing.context_id,
-                                                        &outgoing.command,
-                                                        outgoing.dataset.as_ref(),
-                                                        &outgoing.syntax,
-                                                    )
-                                                    .await?;
-                                            }
-                                        }
-                                        joined = jobs.join_next() => {
-                                            if let Some(Err(error)) = joined {
-                                                tracing::error!(
-                                                    "a dispatched request task failed: {error}"
-                                                );
-                                                return Err(NetworkError::protocol(
-                                                    "a dispatched request task failed",
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                                // M6: the provider runs on its own task while this
-                                // loop keeps reading the association
-                                let syntax = match serving.accepted.by_id(unit.context_id) {
-                                    Some(context) => {
-                                        transfer_syntax_of(&context.transfer_syntax)?
-                                    }
-                                    None => {
-                                        return Err(NetworkError::protocol(
-                                            "command on an unaccepted presentation context",
-                                        ))
-                                    }
-                                };
-                                jobs.spawn(run_job(
-                                    DispatchJob {
-                                        context_id: unit.context_id,
-                                        command,
-                                        body: MessageBody::Memory(bytes::Bytes::new()),
-                                        syntax,
-                                        cancel: None,
-                                        peer: accepted.peer().clone(),
-                                    },
-                                    provider.clone(),
-                                    options.clone(),
-                                    out_tx.clone(),
-                                ));
-                                serving.resume_deferred();
-                            } else {
-                                handle_command(&mut serving, unit.context_id, command).await?;
-                                serving.resume_deferred();
-                            }
-                        }
-                        Stream::Data => {
-                            let Some(command) = awaiting_dataset.remove(&unit.context_id) else {
-                                return Err(NetworkError::protocol(
-                                    "dataset PDV without a command",
-                                ));
-                            };
-                            let context_id = unit.context_id;
-                            // the PDV names its context: use that context's
-                            // accepted syntax, never another context of the
-                            // same SOP class (review #15)
-                            let context = accepted.by_id(context_id).ok_or_else(|| {
-                                NetworkError::protocol(
-                                    "dataset on an unaccepted presentation context",
-                                )
-                            })?;
-                            let syntax = transfer_syntax_of(&context.transfer_syntax)?;
-                            if DispatchJob::is_concurrent(&command) {
-                                // C: wait for a free window slot rather than
-                                // running this provider inline (max_jobs + 1).
-                                while jobs.len() >= max_jobs {
-                                    tokio::select! {
-                                        outgoing = out_rx.recv() => {
-                                            if let Some(outgoing) = outgoing {
-                                                let outgoing = outgoing?;
-                                                serving
-                                                    .send_with_dataset(
-                                                        outgoing.context_id,
-                                                        &outgoing.command,
-                                                        outgoing.dataset.as_ref(),
-                                                        &outgoing.syntax,
-                                                    )
-                                                    .await?;
-                                            }
-                                        }
-                                        joined = jobs.join_next() => {
-                                            if let Some(Err(error)) = joined {
-                                                tracing::error!(
-                                                    "a dispatched request task failed: {error}"
-                                                );
-                                                return Err(NetworkError::protocol(
-                                                    "a dispatched request task failed",
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
-                                let was_cancelled = pending_cancels.remove(&command.message_id);
-                                let cancel = (command.field == CommandField::CFindRq).then(|| {
-                                    let slot = CancelSlot::register(&cancels, command.message_id);
-                                    if was_cancelled {
-                                        // a cancel that beat the dataset here
-                                        slot.signal();
-                                    }
-                                    slot
-                                });
-                                jobs.spawn(run_job(
-                                    DispatchJob {
-                                        context_id,
-                                        command,
-                                        body: unit.body(),
-                                        syntax: syntax.clone(),
-                                        cancel,
-                                        peer: accepted.peer().clone(),
-                                    },
-                                    provider.clone(),
-                                    options.clone(),
-                                    out_tx.clone(),
-                                ));
-                            } else {
-                                handle_command_with_dataset(
-                                    &mut serving,
-                                    context_id,
-                                    command,
-                                    unit.body(),
-                                    &syntax,
-                                )
-                                .await?;
-                            }
-                            serving.resume_deferred();
-                        }
+          Pdu::PData(pdata) => {
+            let units = serving.push_pdata_offloaded(pdata).await?;
+            serving.pending_units.extend(units);
+            while let Some(unit) = serving.pending_units.pop_front() {
+              match unit.stream {
+                Stream::Command => {
+                                // PS3.8 §9.3.3: only an accepted context may carry
+                  // messages; anything else is a protocol violation.
+                  if serving.accepted.by_id(unit.context_id).is_none() {
+                    return Err(NetworkError::protocol(
+                      "command on an unaccepted presentation context",
+                    ));
+                  }
+                  let command = match command_from_bytes(&unit.bytes) {
+                    Ok(command) => command,
+                    Err(_error) => {
+                      // A malformed command is a service-user
+                      // violation; tell the peer before closing.
+                      let abort = Abort {
+                        source: AbortSource::User,
+                        reason: 0,
+                      };
+                      serving.send_pdu(&Pdu::Abort(abort)).await?;
+                      return Err(NetworkError::PeerViolation(
+                        "peer sent a malformed command",
+                      ));
                     }
+                  };
+                  serving
+                   .accepted
+                   .validate_request(unit.context_id, &command, true)?;
+                  // Only C-STORE, C-FIND, C-MOVE and C-GET carry a
+                                // dataset (..). Any other request is
+                  // answered at once: trusting the peer's
+                  // (0000,0800) flag would hang the engine on a peer
+                  // that sets it wrongly.
+                  let expects_dataset = !command.no_dataset
+                    && matches!(
+                      command.field,
+                      CommandField::CStoreRq
+                        | CommandField::CFindRq
+                        | CommandField::CMoveRq
+                        | CommandField::CGetRq
+                        | CommandField::NEventReportRq
+                        | CommandField::NCreateRq
+                        | CommandField::NSetRq
+                        | CommandField::NActionRq
+                    );
+                  if expects_dataset {
+                    // H3: a C-STORE dataset streams to a temp file
+                    // instead of growing in memory. Armed before its
+                    // first data PDV can arrive.
+                    if command.field == CommandField::CStoreRq {
+                      serving.assembler.arm_spill(unit.context_id);
+                    }
+                    // the dataset arrives in later PDVs; keyed by
+                    // context so a second request cannot displace it
+                    if awaiting_dataset.insert(unit.context_id, command).is_some() {
+                      return Err(NetworkError::protocol(
+                        "overlapping command/dataset pairs on one context",
+                      ));
+                    }
+                  } else if command.field == CommandField::CCancelRq {
+                    // SRV-08: a request running on a task cannot read
+                    // this socket, so the loop forwards the cancel
+                    if let Some(id) = command.message_id_being_responded_to {
+                      if let Some(cancel) = cancels.lock().unwrap().get(&id) {
+                        let _ = cancel.send(true);
+                      } else {
+                        // the request is still awaiting its
+                        // dataset: the slot does not exist yet
+                        pending_cancels.insert(id);
+                      }
+                    }
+                    handle_command(&mut serving, unit.context_id, command).await?;
+                    serving.resume_deferred();
+                  } else if DispatchJob::is_concurrent(&command) {
+                    // C: keep concurrent providers within the
+                    // negotiated window. When it is full, wait for a
+                    // running job to finish (writing its response)
+                    // instead of running this provider inline, which
+                    // let max_jobs + 1 run at once.
+                    while jobs.len() >= max_jobs {
+                      tokio::select! {
+                        outgoing = out_rx.recv() => {
+                          if let Some(outgoing) = outgoing {
+                            let outgoing = outgoing?;
+                            serving
+                             .send_with_dataset(
+                                outgoing.context_id,
+                                &outgoing.command,
+                                outgoing.dataset.as_ref(),
+                                &outgoing.syntax,
+                              )
+                             .await?;
+                          }
+                        }
+                        joined = jobs.join_next() => {
+                          if let Some(Err(error)) = joined {
+                            tracing::error!(
+                              "a dispatched request task failed: {error}"
+                            );
+                            return Err(NetworkError::protocol(
+                              "a dispatched request task failed",
+                            ));
+                          }
+                        }
+                      }
+                    }
+                    // M6: the provider runs on its own task while this
+                    // loop keeps reading the association
+                    let syntax = match serving.accepted.by_id(unit.context_id) {
+                      Some(context) => {
+                        transfer_syntax_of(&context.transfer_syntax)?
+                      }
+                      None => {
+                        return Err(NetworkError::protocol(
+                          "command on an unaccepted presentation context",
+                        ))
+                      }
+                    };
+                    jobs.spawn(run_job(
+                      DispatchJob {
+                        context_id: unit.context_id,
+                        command,
+                        body: MessageBody::Memory(bytes::Bytes::new()),
+                        syntax,
+                        cancel: None,
+                        peer: accepted.peer().clone(),
+                      },
+                      provider.clone(),
+                      options.clone(),
+                      out_tx.clone(),
+                    ));
+                    serving.resume_deferred();
+                  } else {
+                    handle_command(&mut serving, unit.context_id, command).await?;
+                    serving.resume_deferred();
+                  }
                 }
-            }
-            Pdu::ReleaseRq => {
-                serving.send_pdu(&Pdu::ReleaseRp).await?;
-                if !jobs.is_empty() {
-                    // PS3.8 §9.3: the requestor releases once its operations
-                    // completed; releasing with one still running ends the
-                    // association abnormally, as it did before M6
-                    return Err(NetworkError::ClosedPrematurely { source: None });
+                Stream::Data => {
+                  let Some(command) = awaiting_dataset.remove(&unit.context_id) else {
+                    return Err(NetworkError::protocol(
+                      "dataset PDV without a command",
+                    ));
+                  };
+                  let context_id = unit.context_id;
+                  // the PDV names its context: use that context's
+                  // accepted syntax, never another context of the
+                  // same SOP class (review #15)
+                  let context = accepted.by_id(context_id).ok_or_else(|| {
+                    NetworkError::protocol(
+                      "dataset on an unaccepted presentation context",
+                    )
+                  })?;
+                  let syntax = transfer_syntax_of(&context.transfer_syntax)?;
+                  if DispatchJob::is_concurrent(&command) {
+                    // C: wait for a free window slot rather than
+                    // running this provider inline (max_jobs + 1).
+                    while jobs.len() >= max_jobs {
+                      tokio::select! {
+                        outgoing = out_rx.recv() => {
+                          if let Some(outgoing) = outgoing {
+                            let outgoing = outgoing?;
+                            serving
+                             .send_with_dataset(
+                                outgoing.context_id,
+                                &outgoing.command,
+                                outgoing.dataset.as_ref(),
+                                &outgoing.syntax,
+                              )
+                             .await?;
+                          }
+                        }
+                        joined = jobs.join_next() => {
+                          if let Some(Err(error)) = joined {
+                            tracing::error!(
+                              "a dispatched request task failed: {error}"
+                            );
+                            return Err(NetworkError::protocol(
+                              "a dispatched request task failed",
+                            ));
+                          }
+                        }
+                      }
+                    }
+                    let was_cancelled = pending_cancels.remove(&command.message_id);
+                    let cancel = (command.field == CommandField::CFindRq).then(|| {
+                      let slot = CancelSlot::register(&cancels, command.message_id);
+                      if was_cancelled {
+                        // a cancel that beat the dataset here
+                        slot.signal();
+                      }
+                      slot
+                    });
+                    jobs.spawn(run_job(
+                      DispatchJob {
+                        context_id,
+                        command,
+                        body: unit.body(),
+                        syntax: syntax.clone(),
+                        cancel,
+                        peer: accepted.peer().clone(),
+                      },
+                      provider.clone(),
+                      options.clone(),
+                      out_tx.clone(),
+                    ));
+                  } else {
+                    handle_command_with_dataset(
+                      &mut serving,
+                      context_id,
+                      command,
+                      unit.body(),
+                      &syntax,
+                    )
+                   .await?;
+                  }
+                  serving.resume_deferred();
                 }
-                return Ok(());
+              }
             }
-            // PS3.8 §9.3.8: the peer gave up on the association. Returning Ok
-            // here would report a peer abort as a clean close.
-            Pdu::Abort(abort) => {
-                return Err(NetworkError::Abort {
-                    source_code: abort.source.code(),
-                    reason: abort.reason,
-                })
+          }
+          Pdu::ReleaseRq => {
+            serving.send_pdu(&Pdu::ReleaseRp).await?;
+            if !jobs.is_empty() {
+                        // PS3.8 §9.3: the requestor releases once its operations
+              // completed; releasing with one still running ends the
+              // association abnormally, as it did before M6
+              return Err(NetworkError::ClosedPrematurely { source: None });
             }
-            other => {
-                return Err(NetworkError::protocol(match other {
-                    Pdu::AssociateRq(_) => "unexpected A-ASSOCIATE-RQ after association",
-                    Pdu::AssociateAc(_) => "unexpected A-ASSOCIATE-AC",
-                    Pdu::AssociateRj(_) => "unexpected A-ASSOCIATE-RJ",
-                    Pdu::ReleaseRp => "unexpected A-RELEASE-RP",
-                    _ => "unexpected PDU",
-                }))
-            }
+            return Ok(());
+          }
+                // PS3.8 §9.3.8: the peer gave up on the association. Returning Ok
+          // here would report a peer abort as a clean close.
+          Pdu::Abort(abort) => {
+            return Err(NetworkError::Abort {
+              source_code: abort.source.code(),
+              reason: abort.reason,
+            })
+          }
+          other => {
+            return Err(NetworkError::protocol(match other {
+              Pdu::AssociateRq(_) => "unexpected A-ASSOCIATE-RQ after association",
+              Pdu::AssociateAc(_) => "unexpected A-ASSOCIATE-AC",
+              Pdu::AssociateRj(_) => "unexpected A-ASSOCIATE-RJ",
+              Pdu::ReleaseRp => "unexpected A-RELEASE-RP",
+              _ => "unexpected PDU",
+            }))
+          }
         }
             }
         }
@@ -881,111 +881,111 @@ where
         }
 
         tokio::select! {
-            biased;
-            pdu = serving.next_pdu() => {
-                let Some(pdu) = pdu? else { return Ok(()) };
-                match pdu {
-                    Pdu::PData(pdata) => {
-                        let units = serving.push_pdata_offloaded(pdata).await?;
-                        serving.pending_units.extend(units);
-                    }
-                    Pdu::Abort(abort) => {
-                        return Err(NetworkError::Abort { source_code: abort.source.code(), reason: abort.reason });
-                    }
-                    Pdu::ReleaseRq => {
-                        serving.send_pdu(&Pdu::ReleaseRp).await?;
-                        return Err(NetworkError::ClosedPrematurely { source: None });
-                    }
-                    _ => return Err(NetworkError::protocol("unexpected PDU while C-GET is in flight")),
-                }
+          biased;
+          pdu = serving.next_pdu() => {
+            let Some(pdu) = pdu? else { return Ok(()) };
+            match pdu {
+              Pdu::PData(pdata) => {
+                let units = serving.push_pdata_offloaded(pdata).await?;
+                serving.pending_units.extend(units);
+              }
+              Pdu::Abort(abort) => {
+                return Err(NetworkError::Abort { source_code: abort.source.code(), reason: abort.reason });
+              }
+              Pdu::ReleaseRq => {
+                serving.send_pdu(&Pdu::ReleaseRp).await?;
+                return Err(NetworkError::ClosedPrematurely { source: None });
+              }
+              _ => return Err(NetworkError::protocol("unexpected PDU while C-GET is in flight")),
             }
-            event = stream.next() => {
-                let Some(event) = event else { break };
-                let event = match event {
-                    Ok(event) => event,
-                    Err(error) => crate::cget::CGetEvent::Response(crate::cget::CGetResponse::failure(
-                        &request,
-                        crate::dimse::status::PROCESSING_FAILURE,
-                        error.to_string(),
-                    )),
+          }
+          event = stream.next() => {
+            let Some(event) = event else { break };
+            let event = match event {
+              Ok(event) => event,
+              Err(error) => crate::cget::CGetEvent::Response(crate::cget::CGetResponse::failure(
+                &request,
+                crate::dimse::status::PROCESSING_FAILURE,
+                error.to_string(),
+              )),
+            };
+            match event {
+              crate::cget::CGetEvent::Instance(file) => {
+                let (state, cancelled) = match serving
+                 .send_reverse_store(&file, context_id, request.message_id)
+                 .await
+                {
+                  Ok(result) => result,
+                  // PS3.4 C.4.2: an instance that cannot be delivered is one
+                  // failed sub-operation, not a reason to drop the
+                  // association and every instance already sent
+                  Err(error) if is_fatal(&error) => return Err(error),
+                  Err(_) => (StatusState::Failure, false),
                 };
-                match event {
-                    crate::cget::CGetEvent::Instance(file) => {
-                        let (state, cancelled) = match serving
-                            .send_reverse_store(&file, context_id, request.message_id)
-                            .await
-                        {
-                            Ok(result) => result,
-                            // PS3.4 C.4.2: an instance that cannot be delivered is one
-                            // failed sub-operation, not a reason to drop the
-                            // association and every instance already sent
-                            Err(error) if is_fatal(&error) => return Err(error),
-                            Err(_) => (StatusState::Failure, false),
-                        };
-                        if state == StatusState::Failure {
-                            if let Some(uid) = file.dataset.try_get_str(Tag::SOP_INSTANCE_UID) { failed_uids.push(uid.trim().to_string()); }
-                        }
-                        summary.record(state);
-                        saw_instance = true;
-                        if cancelled {
-                            let mut response = crate::cget::CGetResponse::failure(
-                                &request,
-                                crate::dimse::status::CANCEL,
-                                "C-GET cancelled",
-                            );
-                            response.remaining = remaining;
-                            response.summary = summary;
-                            response.failed_sop_instance_uids = failed_uids.clone();
-                            serving.send_with_dataset(context_id, &response.to_command(), response.identifier().as_ref(), syntax).await?;
-                            return Ok(());
-                        }
+                if state == StatusState::Failure {
+                  if let Some(uid) = file.dataset.try_get_str(Tag::SOP_INSTANCE_UID) { failed_uids.push(uid.trim().to_string()); }
+                }
+                summary.record(state);
+                saw_instance = true;
+                if cancelled {
+                  let mut response = crate::cget::CGetResponse::failure(
+                    &request,
+                    crate::dimse::status::CANCEL,
+                    "C-GET cancelled",
+                  );
+                  response.remaining = remaining;
+                  response.summary = summary;
+                  response.failed_sop_instance_uids = failed_uids.clone();
+                  serving.send_with_dataset(context_id, &response.to_command(), response.identifier().as_ref(), syntax).await?;
+                  return Ok(());
+                }
+              }
+              crate::cget::CGetEvent::Response(response) => {
+                if response.is_pending() {
+                  remaining = response.remaining;
+                  provider_summary = Some(response.summary);
+                  let mut response = response;
+                  if saw_instance {
+                    response.summary = summary;
+                  }
+                  serving.send_with_dataset(context_id, &response.to_command(), response.identifier().as_ref(), syntax).await?;
+                } else {
+                  terminated = true;
+                  // Preserve provider failures/warnings even when they have
+                  // no sub-operation counters. Once instances have been
+                  // handed to the engine, its reverse-store outcomes are
+                  // authoritative for the terminal counters.
+                  let mut terminal = if saw_instance {
+                    if response.state() == crate::dimse::StatusState::Success {
+                      crate::cget::CGetResponse::completed(&request, summary)
+                    } else {
+                      let mut response = response;
+                      response.summary = summary;
+                      response
                     }
-                    crate::cget::CGetEvent::Response(response) => {
-                        if response.is_pending() {
-                            remaining = response.remaining;
-                            provider_summary = Some(response.summary);
-                            let mut response = response;
-                            if saw_instance {
-                                response.summary = summary;
-                            }
-                            serving.send_with_dataset(context_id, &response.to_command(), response.identifier().as_ref(), syntax).await?;
-                        } else {
-                            terminated = true;
-                            // Preserve provider failures/warnings even when they have
-                            // no sub-operation counters. Once instances have been
-                            // handed to the engine, its reverse-store outcomes are
-                            // authoritative for the terminal counters.
-                            let mut terminal = if saw_instance {
-                                if response.state() == crate::dimse::StatusState::Success {
-                                    crate::cget::CGetResponse::completed(&request, summary)
-                                } else {
-                                    let mut response = response;
-                                    response.summary = summary;
-                                    response
-                                }
-                            } else if response.state() == crate::dimse::StatusState::Success {
-                                let summary = if response.summary.total() > 0 {
-                                    response.summary
-                                } else {
-                                    provider_summary.unwrap_or(summary)
-                                };
-                                crate::cget::CGetResponse::completed(&request, summary)
-                            } else {
-                                let mut response = response;
-                                if response.summary.total() == 0 {
-                                    response.summary = provider_summary.unwrap_or(summary);
-                                }
-                                response
-                            };
-                            terminal.failed_sop_instance_uids.extend(failed_uids.clone());
+                  } else if response.state() == crate::dimse::StatusState::Success {
+                    let summary = if response.summary.total() > 0 {
+                      response.summary
+                    } else {
+                      provider_summary.unwrap_or(summary)
+                    };
+                    crate::cget::CGetResponse::completed(&request, summary)
+                  } else {
+                    let mut response = response;
+                    if response.summary.total() == 0 {
+                      response.summary = provider_summary.unwrap_or(summary);
+                    }
+                    response
+                  };
+                  terminal.failed_sop_instance_uids.extend(failed_uids.clone());
         serving.send_with_dataset(context_id, &terminal.to_command(), terminal.identifier().as_ref(), syntax).await?;
-                        }
-                    }
                 }
-                if terminated {
-                    break;
-                }
+              }
             }
+            if terminated {
+              break;
+            }
+          }
         }
     }
     if !terminated {
@@ -1135,45 +1135,45 @@ where
         }
 
         tokio::select! {
-            biased;
-            pdu = serving.next_pdu() => {
-                let Some(pdu) = pdu? else { return Ok(()) };
-                match pdu {
-                    Pdu::PData(pdata) => {
-                        let units = serving.push_pdata_offloaded(pdata).await?;
-                        serving.pending_units.extend(units);
-                    }
-                    Pdu::Abort(abort) => {
-                        return Err(NetworkError::Abort { source_code: abort.source.code(), reason: abort.reason });
-                    }
-                    Pdu::ReleaseRq => {
-                        serving.send_pdu(&Pdu::ReleaseRp).await?;
-                        return Err(NetworkError::ClosedPrematurely { source: None });
-                    }
-                    _ => return Err(NetworkError::protocol("unexpected PDU while C-MOVE is in flight")),
-                }
+          biased;
+          pdu = serving.next_pdu() => {
+            let Some(pdu) = pdu? else { return Ok(()) };
+            match pdu {
+              Pdu::PData(pdata) => {
+                let units = serving.push_pdata_offloaded(pdata).await?;
+                serving.pending_units.extend(units);
+              }
+              Pdu::Abort(abort) => {
+                return Err(NetworkError::Abort { source_code: abort.source.code(), reason: abort.reason });
+              }
+              Pdu::ReleaseRq => {
+                serving.send_pdu(&Pdu::ReleaseRp).await?;
+                return Err(NetworkError::ClosedPrematurely { source: None });
+              }
+              _ => return Err(NetworkError::protocol("unexpected PDU while C-MOVE is in flight")),
             }
-            response = stream.next() => {
-                let Some(response) = response else { break };
-                let response = match response {
-                    Ok(response) => response,
-                    Err(error) => crate::cmove::CMoveResponse::failure(
-                        &request,
-                        crate::dimse::status::PROCESSING_FAILURE,
-                        error.to_string(),
-                    ),
-                };
-                if response.is_pending() {
-                    remaining = response.remaining;
-                    summary = response.summary;
-                } else {
-                    terminated = true;
-                }
-                serving.send_with_dataset(context_id, &response.to_command(), response.identifier().as_ref(), syntax).await?;
-                if terminated {
-                    break;
-                }
+          }
+          response = stream.next() => {
+            let Some(response) = response else { break };
+            let response = match response {
+              Ok(response) => response,
+              Err(error) => crate::cmove::CMoveResponse::failure(
+                &request,
+                crate::dimse::status::PROCESSING_FAILURE,
+                error.to_string(),
+              ),
+            };
+            if response.is_pending() {
+              remaining = response.remaining;
+              summary = response.summary;
+            } else {
+              terminated = true;
             }
+            serving.send_with_dataset(context_id, &response.to_command(), response.identifier().as_ref(), syntax).await?;
+            if terminated {
+              break;
+            }
+          }
         }
     }
     if !terminated {
@@ -1208,7 +1208,7 @@ pub struct Serving<'a, P: ServiceProvider, S> {
     pub(crate) provider: &'a Arc<P>,
     pub(crate) options: &'a ServerOptions,
     /// Owned so a nested sub-operation can read the reverse C-STORE responses
-    /// of its own C-GET (§11.4).
+    /// of its own C-GET.
     pub(crate) assembler: PdvAssembler,
     /// Completed units that arrived in the same P-DATA-TF as a dispatched request.
     pub(crate) pending_units: VecDeque<MessageUnit>,
@@ -1218,7 +1218,7 @@ pub struct Serving<'a, P: ServiceProvider, S> {
     pub(crate) active_request_ids: std::collections::HashSet<u16>,
     pub(crate) incoming_window: usize,
     pub(crate) accepted: &'a AcceptedContexts,
-    /// The next message ID for reverse sub-operations (§11.4).
+    /// The next message ID for reverse sub-operations.
     pub(crate) reverse_message_id: u16,
     /// Transcoder per (source, target) syntax pair, reused across the many
     /// sub-operations of one C-GET instead of rebuilt per instance.
@@ -1296,7 +1296,7 @@ where
 
     /// Feeds a P-DATA-TF to the assembler, moving any spooling work onto the
     /// blocking pool so a dataset streaming to disk never blocks a runtime
-    /// worker (§6, §11.1). Messages that stay in memory are assembled inline.
+    /// worker (). Messages that stay in memory are assembled inline.
     pub(crate) async fn push_pdata_offloaded(
         &mut self,
         mut pdata: crate::pdu::PData,
@@ -1404,7 +1404,7 @@ where
         Ok(())
     }
 
-    /// Sends a command followed by an optional dataset (§11.1).
+    /// Sends a command followed by an optional dataset.
     async fn send_with_dataset(
         &mut self,
         context_id: u8,
@@ -1420,7 +1420,7 @@ where
             None => None,
         };
         // Owned bytes handed straight to the splitter: each PDV is a shared
-        // slice instead of a fresh copy (§11.2). One vectored write per message
+        // slice instead of a fresh copy. One vectored write per message
         // instead of a flush per PDU (NET-12).
         let pdus = self
             .splitter
@@ -1454,7 +1454,7 @@ where
         self.send(context_id, &response).await
     }
 
-    /// Reads PDUs until the C-STORE response for `message_id` arrives (§11.4).
+    /// Reads PDUs until the C-STORE response for `message_id` arrives.
     ///
     /// Cancellation uses the C-GET context; its C-STORE response must use the
     /// storage context. Other negotiated incoming requests are deferred.
@@ -1678,7 +1678,7 @@ where
         Ok(())
     }
 
-    /// Delivers one instance as a reverse C-STORE sub-operation (§11.4).
+    /// Delivers one instance as a reverse C-STORE sub-operation.
     ///
     /// The SCU side must have registered a C-STORE handler, otherwise this is
     /// `ReverseStoreHandlerMissing` on the *caller*; the SCP just records the
@@ -1808,7 +1808,7 @@ where
     }
 
     /// Message IDs for reverse sub-operations; the SCP side of a C-GET owns
-    /// this sequence because it is the one issuing requests (§11.4).
+    /// this sequence because it is the one issuing requests.
     fn next_reverse_message_id(&mut self) -> u16 {
         let id = self.reverse_message_id;
         self.reverse_message_id = if self.reverse_message_id == u16::MAX {
@@ -1907,7 +1907,7 @@ impl DispatchJob {
 /// A response a dispatched task produced, ready for the loop to write.
 ///
 /// The loop encodes and writes it in one go, so PDVs of different messages can
-/// never interleave on the wire (§11.1) and the response keeps the request's
+/// never interleave on the wire and the response keeps the request's
 /// message ID whatever order the tasks finish in.
 pub struct Outgoing {
     pub(crate) context_id: u8,
@@ -1916,7 +1916,7 @@ pub struct Outgoing {
     pub(crate) syntax: Arc<radicom::model::transfer_syntax::TransferSyntax>,
 }
 
-/// A ProcessingFailure answer for `request` (§11.3).
+/// A ProcessingFailure answer for `request`.
 pub fn failure_outgoing(
     context_id: u8,
     request: &Command,
@@ -2022,7 +2022,7 @@ pub async fn execute_c_store<P: ServiceProvider>(
         command,
         body,
         syntax,
-        // C-STORE and the N-services are not cancellable (§11.4)
+        // C-STORE and the N-services are not cancellable)
         cancel: _,
         peer,
     } = job;
@@ -2247,7 +2247,7 @@ pub async fn execute_n_service<P: ServiceProvider>(
         command,
         body,
         syntax,
-        // C-STORE and the N-services are not cancellable (§11.4)
+        // C-STORE and the N-services are not cancellable)
         cancel: _,
         peer,
     } = job;
@@ -2330,7 +2330,7 @@ pub fn transfer_syntax_of(
         .map_err(|_| NetworkError::protocol("accepted transfer syntax is not supported"))
 }
 
-/// Validates the presentation contexts of an A-ASSOCIATE-RQ (§9.3.2):
+/// Validates the presentation contexts of an A-ASSOCIATE-RQ:
 /// identifiers must be odd, non-zero and unique, and both syntaxes must be
 /// present. An RQ has no Result/Reason field (the third byte is reserved and
 /// must not be tested, PS3.8 Table 9-13).
@@ -2361,7 +2361,7 @@ pub fn validate_proposed_contexts(contexts: &[PresentationContext]) -> Result<()
     Ok(())
 }
 
-/// Writes one DIMSE message's P-DATA PDUs in a single `write_all` (§11.2).
+/// Writes one DIMSE message's P-DATA PDUs in a single `write_all`.
 pub async fn write_pdata_batch<S>(stream: &mut S, pdus: Vec<crate::pdu::PData>) -> Result<()>
 where
     S: tokio::io::AsyncWrite + Unpin,
@@ -2386,7 +2386,7 @@ pub fn transcoder_for<'a>(
     })
 }
 
-/// Dispatches a command that carries no dataset (§11.1).
+/// Dispatches a command that carries no dataset.
 pub async fn handle_command<P: ServiceProvider, S>(
     serving: &mut Serving<'_, P, S>,
     context_id: u8,
@@ -2414,7 +2414,7 @@ where
             }
         }
         CommandField::CCancelRq => {
-            // §11.4 / SRV-08: streaming C-FIND handles its own cancel while
+            // / SRV-08: streaming C-FIND handles its own cancel while
             // waiting for provider output. A cancel received by the idle
             // dispatcher has no matching in-flight operation, so consume it
             // and keep the association healthy.
@@ -2422,7 +2422,7 @@ where
             Ok(())
         }
         // N-services without a dataset (N-GET / N-DELETE, and any N request
-        // sent with the no-dataset flag set) — §11.4 / SRV-07.
+        // sent with the no-dataset flag set) — / SRV-07.
         field if crate::nservice::is_n_request(field) => {
             // responses are written on the request's own context, so they use
             // that context's accepted syntax (review #15)
@@ -2457,7 +2457,7 @@ where
     }
 }
 
-/// Dispatches a command together with its dataset — the C-STORE path (§11.4).
+/// Dispatches a command together with its dataset — the C-STORE path.
 pub async fn handle_command_with_dataset<P: ServiceProvider, S>(
     serving: &mut Serving<'_, P, S>,
     context_id: u8,
@@ -2513,7 +2513,7 @@ where
     }
 }
 
-/// Dispatches an N-service request to the matching provider method (§11.4, SRV-07).
+/// Dispatches an N-service request to the matching provider method (SRV-07).
 pub async fn handle_n_service<P: ServiceProvider, S>(
     serving: &mut Serving<'_, P, S>,
     context_id: u8,
@@ -2617,7 +2617,7 @@ pub fn is_fatal(error: &NetworkError) -> bool {
     }
 }
 
-/// Sends a command-only message (§11.1).
+/// Sends a command-only message.
 pub async fn send_command<S>(
     stream: &mut S,
     splitter: &PduSplitter,

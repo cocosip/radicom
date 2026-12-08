@@ -1,5 +1,5 @@
 //! Protocol engine state: the message IDs with a request in flight
-//! (NET-05; docs/architecture.md §11).
+//! (NET-05).
 //!
 //! The table is deliberately free of IO so the allocator can be tested
 //! deterministically. Deadlines live where they can be armed (the association
@@ -9,7 +9,7 @@
 use crate::error::{NetworkError, Result};
 use std::collections::HashSet;
 
-/// The message IDs with a request in flight (§11.2, D3).
+/// The message IDs with a request in flight (D3).
 #[derive(Debug)]
 pub struct PendingTable {
     entries: HashSet<u16>,
@@ -23,6 +23,7 @@ impl Default for PendingTable {
 }
 
 impl PendingTable {
+    /// An empty table whose next message ID is 1.
     pub fn new() -> Self {
         // High-level APIs reserve 0 for automatic allocation; the wire codec
         // still accepts and preserves an explicit zero Message ID.
@@ -66,13 +67,14 @@ impl PendingTable {
     }
 }
 
-/// Connection lifecycle state for the client's event stream (§11.4).
+/// Connection lifecycle state for the client's event stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionState {
     /// Accepting and sending.
     Open,
     /// A graceful close was requested; new sends are refused.
     Closing,
+    /// The connection is closed and cannot be reused.
     Closed,
 }
 

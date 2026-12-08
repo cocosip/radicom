@@ -1,5 +1,4 @@
-//! DICOM element value model and typed access (ELEM-01, ELEM-02;
-//! docs/architecture.md §3).
+//! DICOM element value model and typed access (ELEM-01, ELEM-02).
 
 use crate::error::{DataError, Error};
 use crate::model::buffer::{MemoryBuffer, SharedBuffer};
@@ -19,11 +18,14 @@ use std::sync::Arc;
 /// VRs hold a shared buffer.
 #[derive(Debug, Clone)]
 pub enum ElementValue {
+    /// Lazily-encoded text value.
     Str(String),
+    /// Materialized byte buffer.
     Bytes(SharedBuffer),
 }
 
 impl ElementValue {
+    /// The text form, or `None` when the value is byte-backed.
     #[inline]
     pub fn as_str(&self) -> Option<&str> {
         match self {
@@ -32,6 +34,7 @@ impl ElementValue {
         }
     }
 
+    /// The shared buffer, or `None` when the value is text.
     #[inline]
     pub fn as_buffer(&self) -> Option<&SharedBuffer> {
         match self {
@@ -40,6 +43,7 @@ impl ElementValue {
         }
     }
 
+    /// True when the value holds no content.
     pub fn is_empty(&self) -> bool {
         match self {
             ElementValue::Str(s) => s.is_empty(),
@@ -57,6 +61,7 @@ pub struct DicomElement {
 }
 
 impl DicomElement {
+    /// Creates a text-valued element; `vr` must be a string VR or `Implicit`.
     pub fn new_str(tag: Tag, vr: Vr, text: impl Into<String>) -> Self {
         debug_assert!(
             vr.is_string() || vr == Vr::Implicit,
@@ -70,6 +75,7 @@ impl DicomElement {
         }
     }
 
+    /// Creates a binary element from a shared buffer.
     pub fn new_bytes(tag: Tag, vr: Vr, buffer: SharedBuffer) -> Self {
         DicomElement {
             tag,
@@ -78,6 +84,7 @@ impl DicomElement {
         }
     }
 
+    /// Creates an element whose value is empty.
     pub fn new_empty(tag: Tag, vr: Vr) -> Self {
         DicomElement {
             tag,
@@ -86,6 +93,7 @@ impl DicomElement {
         }
     }
 
+    /// The element tag.
     #[inline]
     pub fn tag(&self) -> &Tag {
         &self.tag
@@ -96,16 +104,19 @@ impl DicomElement {
         self
     }
 
+    /// The element VR.
     #[inline]
     pub fn vr(&self) -> Vr {
         self.vr
     }
 
+    /// The element payload.
     #[inline]
     pub fn value(&self) -> &ElementValue {
         &self.value
     }
 
+    /// True when the value holds no content.
     pub fn is_empty(&self) -> bool {
         self.value.is_empty()
     }
@@ -250,6 +261,8 @@ impl DicomElement {
 
 /// Conversion from an element into Rust types (ELEM-02 conversion matrix).
 pub trait FromElement: Sized {
+    /// Reads the value as `Self`; `index` picks one `\`-separated part and
+    /// `None` reads the joined whole.
     fn from_element(e: &DicomElement, index: Option<usize>) -> Result<Self, Error>;
 }
 
@@ -304,7 +317,7 @@ fn select(e: &DicomElement, index: Option<usize>) -> Result<String, Error> {
 /// Reads the `index`-th `unit_size` group of a binary value as a host-order
 /// integer/float. The reader wraps a value whose file byte order differs from
 /// the host in an `EndianBuffer`, so range reads yield host order
-/// (docs §6: in-memory values are native).
+/// (docs: in-memory values are native).
 fn read_host_unit<T: FromHostBytes>(
     e: &DicomElement,
     b: &SharedBuffer,
@@ -353,7 +366,9 @@ fn read_host_unit<T: FromHostBytes>(
 /// Host-order construction for numeric element reads (see `read_host_unit`):
 /// the byte order of a file is resolved at parse time.
 pub trait FromHostBytes: Sized {
+    /// Width in bytes of the destination type.
     const SIZE: usize;
+    /// Reads one VR unit, already in host order, as this type.
     fn from_host(bytes: &[u8]) -> Self;
     /// Interpret `bytes` (the VR's natural unit) as this type, zero- or
     /// sign-extending to the destination width. `sign` is the *source VR's*
@@ -959,7 +974,7 @@ mod tests {
         assert!(
             matches!(
                 error,
-                Error::Data(DataError::IndexOutOfRange { index, count: 1, .. })
+              Error::Data(DataError::IndexOutOfRange { index, count: 1,.. })
                     if index == usize::MAX
             ),
             "expected an IndexOutOfRange error, got {error:?}"
@@ -1270,6 +1285,7 @@ impl Eq for DicomElement {}
 /// `preferred_vr` hints the dictionary resolver; the dataset layer picks
 /// the final VR from the dictionary entry whose value type matches.
 pub trait IntoElement {
+    /// VR to prefer when the caller has no explicit VR, if any.
     fn preferred_vr(&self) -> Option<Vr>;
     /// True only when the value is a negative integer. Lets the dataset resolve
     /// a `US\SS` attribute to `SS` for signed values instead of always taking
@@ -1277,6 +1293,7 @@ pub trait IntoElement {
     fn is_negative_integer(&self) -> bool {
         false
     }
+    /// Builds the element for `tag` with the already-chosen `vr`.
     fn into_element(self, tag: Tag, vr: Vr) -> DicomElement;
 }
 

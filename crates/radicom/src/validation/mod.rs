@@ -1,4 +1,4 @@
-//! Value validation (VAL-01..03; docs/architecture.md §5).
+//! Value validation (VAL-01..03).
 //!
 //! Layering: global switch × per-dataset flag × RAII scope guard. File
 //! parsing runs with validation off (read-tolerant policy).
@@ -25,6 +25,8 @@ pub fn set_validation_enabled(on: bool) {
     VALIDATION_ENABLED.store(on, Ordering::SeqCst);
 }
 
+/// True when validation runs on the calling thread: no scope guard is active
+/// there and the global switch is on.
 pub fn validation_enabled() -> bool {
     if SCOPE_DISABLE_DEPTH.with(Cell::get) > 0 {
         return false;
@@ -40,6 +42,8 @@ pub struct ValidationScopeGuard {
 }
 
 impl ValidationScopeGuard {
+    /// Disables validation on the current thread until the guard is dropped;
+    /// guards nest, and the setting is restored when the outermost one drops.
     pub fn validation_off() -> Self {
         SCOPE_DISABLE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
         ValidationScopeGuard {
@@ -473,7 +477,7 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             }
             // PS3.5 Table 6.2-1: AE is the Default Character Repertoire only -
             // the replacement repertoire of (0008,0005) does not apply to AE and
-            // CS (§6.1.2.3), so UTF-8 bytes are never a legal AE value.
+            // CS, so UTF-8 bytes are never a legal AE value.
             if !content.is_ascii() {
                 return Err(fail(
                     vr,

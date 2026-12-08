@@ -66,7 +66,7 @@ impl tokio::io::AsyncWrite for ClientStream {
     }
 }
 
-/// Reads the next PDU, bounding the wait while a message is in flight (§11.4).
+/// Reads the next PDU, bounding the wait while a message is in flight.
 ///
 /// The idle association waits unbounded for a *new* message; once a command or
 /// dataset is partly received (`in_flight`), a peer that stops sending would
@@ -91,7 +91,7 @@ async fn read_pdu_with_progress<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// An open association from the SCU side (§11.4 expert layer).
+/// An open association from the SCU side (expert layer).
 pub struct Association {
     pub(crate) stream:
         crate::observability::CountingStream<crate::transport::TimedWriter<ClientStream>>,
@@ -99,7 +99,7 @@ pub struct Association {
     pub(crate) splitter: PduSplitter,
     assembler: PdvAssembler,
     /// Requests this side sent and whose response is still outstanding; the
-    /// allocator skips their message IDs (§11.2).
+    /// allocator skips their message IDs.
     pub(crate) pending: crate::engine::PendingTable,
     request_cancellation: Option<(u8, tokio::sync::watch::Receiver<Option<u16>>)>,
     /// How long [`Self::release`] waits for the peer's A-RELEASE-RP.
@@ -107,21 +107,21 @@ pub struct Association {
     /// Maximum quiet time while waiting for a DIMSE response.
     request_timeout: Option<Duration>,
     /// How long the peer may stay silent *inside* an unfinished message
-    /// (§11.4). An idle association stays unbounded.
+    ///. An idle association stays unbounded.
     progress_timeout: Option<Duration>,
-    /// True once this side sent A-ABORT. PS3.8 §9.3.8 makes it the last PDU,
+    /// True once this side sent A-ABORT. PS3.8 makes it the last PDU,
     /// so a later [`Self::abort`] must not write a second one.
     aborted: bool,
-    /// Answers reverse C-STORE sub-operations; required for C-GET (§11.4).
+    /// Answers reverse C-STORE sub-operations; required for C-GET.
     reverse_store: Option<ReverseStoreHandler>,
     /// Answers an incoming N-EVENT-REPORT-RQ (H2); `None` leaves it to the
     /// caller, which ignores it as before.
     n_event: Option<NEventReportHandler>,
     /// An incoming N-EVENT-REPORT whose dataset has not arrived yet (H2).
     pending_incoming: Option<(u8, Command)>,
-    /// What the peer granted in SOP Class Extended Negotiation (§11.2).
+    /// What the peer granted in SOP Class Extended Negotiation.
     peer_extended: Vec<crate::pdu::ExtendedNegotiation>,
-    /// The peer's user identity response (§11.2).
+    /// The peer's user identity response.
     peer_identity_response: Option<Vec<u8>>,
     /// Send an untranscodable dataset in its own syntax instead of failing (L3).
     ignore_unsupported_syntax_change: bool,
@@ -146,13 +146,13 @@ pub struct Association {
         std::collections::HashMap<(String, String), radicom::pixel::transcoder::Transcoder>,
 }
 
-/// The SCU-side answer to a reverse C-STORE (§11.4).
+/// The SCU-side answer to a reverse C-STORE.
 ///
 /// **Ceiling:** the handler is a synchronous `Fn` and runs inline on the
 /// association task. A handler that persists the instance therefore performs
 /// blocking file IO on a runtime worker; move that work to `spawn_blocking` (or
-/// a dedicated thread) inside the handler. `docs/architecture.md` §6 forbids
-/// blocking IO on a worker thread, and the engine cannot lift this without
+/// a dedicated thread) inside the handler. Blocking IO on a runtime worker is
+/// not allowed, and the engine cannot lift this without
 /// making the handler `async`.
 pub type ReverseStoreHandler = Arc<
     dyn Fn(&crate::services::CStoreRequest) -> Result<crate::services::CStoreResponse>
@@ -201,7 +201,7 @@ impl std::fmt::Debug for Association {
 impl Association {
     /// Feeds a P-DATA-TF to the assembler, moving any spooling work onto the
     /// blocking pool so a reverse C-STORE instance never blocks a runtime worker
-    /// (§6, §11.1). Messages that stay in memory are assembled inline.
+    /// (). Messages that stay in memory are assembled inline.
     async fn push_pdata_offloaded(
         &mut self,
         mut pdata: crate::pdu::PData,
@@ -229,7 +229,7 @@ impl Association {
         }
     }
 
-    /// Opens a connection and negotiates an association (§11.4).
+    /// Opens a connection and negotiates an association.
     pub async fn open(
         addr: impl tokio::net::ToSocketAddrs,
         calling_ae: &str,
@@ -242,7 +242,7 @@ impl Association {
         crate::pdu::validate_ae_title(calling_ae)?;
         crate::pdu::validate_ae_title(called_ae)?;
         // validate before touching the network: a bad identity must not
-        // depend on whether the peer happens to be reachable (§11.2)
+        // depend on whether the peer happens to be reachable
         if let Some(identity) = &options.user_identity {
             identity.validate()?;
         }
@@ -293,7 +293,7 @@ impl Association {
         request.user_information = user;
 
         // the AC does not repeat the abstract syntax; keep the RQ around so we
-        // can recover it by presentation-context id (§9.3.3)
+        // can recover it by presentation-context id
         let requested_contexts = request.presentation_contexts.clone();
         write_pdu(&mut stream, &Pdu::AssociateRq(request)).await?;
 
@@ -390,7 +390,7 @@ impl Association {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                // the peer's advertised maximum caps what we may send (§11.1);
+                // the peer's advertised maximum caps what we may send);
                 // 0 means "unlimited", so fall back to our own value
                 let peer = accept.user_information.max_pdu_length;
                 let cap = if peer == 0 {
@@ -421,7 +421,7 @@ impl Association {
         };
 
         // A positive identity response was required but the peer sent none:
-        // silently continuing would authenticate nobody (§11.4).
+        // silently continuing would authenticate nobody.
         if let Some(identity) = &options.user_identity {
             if identity.positive_response_requested && peer_identity_response.is_none() {
                 return Err(NetworkError::protocol(
@@ -478,13 +478,14 @@ impl Association {
             pdu_reader: crate::transport::PduReader::with_max_pdu(
                 crate::pdu::clamp_max_pdu_length(options.max_pdu_length),
             )
-            // §11.4: a partly received PDU is progress too, so the framer bounds
+            //: a partly received PDU is progress too, so the framer bounds
             // the wait for the rest of it.
             .with_progress_timeout(options.progress_timeout),
             transcoder_cache: std::collections::HashMap::new(),
         })
     }
 
+    /// Watches `receiver` for a cancel signal while awaiting responses on `context_id`.
     pub fn set_request_cancellation(
         &mut self,
         context_id: u8,
@@ -623,12 +624,12 @@ impl Association {
         result
     }
 
-    /// The extended negotiation items the peer accepted (§11.2).
+    /// The extended negotiation items the peer accepted.
     pub fn accepted_extended_negotiations(&self) -> &[crate::pdu::ExtendedNegotiation] {
         &self.peer_extended
     }
 
-    /// The peer's user identity response, when it sent one (§11.2).
+    /// The peer's user identity response, when it sent one.
     pub fn user_identity_response(&self) -> Option<&[u8]> {
         self.peer_identity_response.as_deref()
     }
@@ -646,7 +647,7 @@ impl Association {
         self.peer_implementation_version_name.as_deref()
     }
 
-    /// True when the peer granted `field` of `sop_class` (§11.2).
+    /// True when the peer granted `field` of `sop_class`.
     ///
     /// A field the peer did not answer, or answered with 0, is not granted.
     pub fn extended_field(&self, sop_class: &str, field: u8) -> Option<&[u8]> {
@@ -659,7 +660,7 @@ impl Association {
             })
     }
 
-    /// Registers the reverse C-STORE handler (§11.4).
+    /// Registers the reverse C-STORE handler.
     ///
     /// C-GET is impossible without one: the instances come back as C-STORE
     /// sub-operations that this side must answer, so [`Self::send_c_get`]
@@ -906,13 +907,21 @@ impl Association {
                 cancel_sent.retain(|id| inflight.contains_key(id));
                 while next < requests.len() && inflight.len() < window {
                     // Reverse C-STORE needs the peer to read: drain earlier work and keep GET alone.
-                    if inflight.values().any(|pending| pending.kind == crate::batch::RequestKind::Get)
-                        || (!inflight.is_empty() && matches!(requests[next], crate::batch::DicomRequest::Get { .. }))
+                    if inflight
+                        .values()
+                        .any(|pending| pending.kind == crate::batch::RequestKind::Get)
+                        || (!inflight.is_empty()
+                            && matches!(requests[next], crate::batch::DicomRequest::Get { .. }))
                     {
                         break;
                     }
                     let pending = self.send_mixed_request(next, &requests[next]).await?;
-                    if matches!(pending.kind, crate::batch::RequestKind::Find | crate::batch::RequestKind::Get | crate::batch::RequestKind::Move) {
+                    if matches!(
+                        pending.kind,
+                        crate::batch::RequestKind::Find
+                            | crate::batch::RequestKind::Get
+                            | crate::batch::RequestKind::Move
+                    ) {
                         if let Some(handle) = &cancellation {
                             active.insert(pending.message_id, handle.register(pending.message_id));
                         }
@@ -964,9 +973,10 @@ impl Association {
                                         )?;
                                         continue;
                                     }
-                                    let id = command
-                                        .message_id_being_responded_to
-                                        .ok_or(NetworkError::protocol(
+                                    let id =
+                                        command
+                                            .message_id_being_responded_to
+                                            .ok_or(NetworkError::protocol(
                                             "mixed response has no Message ID Being Responded To",
                                         ))?;
                                     let pending = inflight.get(&id).cloned().ok_or_else(|| {
@@ -994,13 +1004,12 @@ impl Association {
                                             &mut on_response,
                                         )?;
                                     } else {
-                                        datasets
-                                            .entry(unit.context_id)
-                                            .or_default()
-                                            .push_back(MixedDataset::Response {
+                                        datasets.entry(unit.context_id).or_default().push_back(
+                                            MixedDataset::Response {
                                                 message_id: id,
                                                 command,
-                                            });
+                                            },
+                                        );
                                     }
                                 }
                                 Stream::Data => {
@@ -1028,8 +1037,9 @@ impl Association {
                                                 unit.context_id,
                                                 "mixed batch",
                                             )?;
-                                            let dataset =
-                                                self.decode_response_body(&unit, &pending.syntax).await?;
+                                            let dataset = self
+                                                .decode_response_body(&unit, &pending.syntax)
+                                                .await?;
                                             Self::emit_mixed_response(
                                                 &mut self.pending,
                                                 pending,
@@ -1503,7 +1513,7 @@ impl Association {
         &self.contexts
     }
 
-    /// Sends a C-ECHO and waits for its response (§11.4).
+    /// Sends a C-ECHO and waits for its response.
     ///
     /// PS3.4 §C.2 defines C-ECHO only for the Verification SOP Class; any other
     /// abstract syntax is refused instead of being negotiated and sent.
@@ -1540,11 +1550,11 @@ impl Association {
         Ok(response)
     }
 
-    /// Sends a C-STORE and waits for its response (§11.4).
+    /// Sends a C-STORE and waits for its response.
     ///
     /// The dataset travels under the presentation context's accepted syntax;
     /// when that differs from the file's own syntax the dataset is transcoded
-    /// through the global codec registry (§11.1).
+    /// through the global codec registry.
     ///
     /// **Ceiling (L3):** a syntax pair that no registered codec handles fails
     /// the request instead of falling back to an uncompressed syntax. Offer the
@@ -1556,7 +1566,7 @@ impl Association {
         self.send_c_store_with_originator(file, None, None).await
     }
 
-    /// Sends a C-STORE carrying Move Originator information (§11.4).
+    /// Sends a C-STORE carrying Move Originator information.
     ///
     /// The SCP of a C-MOVE uses this when pushing instances to the destination
     /// so the destination can attribute the sub-operation (divergence D5: the
@@ -1739,7 +1749,7 @@ impl Association {
         Ok((message_id, context_id))
     }
 
-    /// Waits for the response of the C-STORE sent as `message_id` (§11.4).
+    /// Waits for the response of the C-STORE sent as `message_id`.
     async fn finish_c_store(
         &mut self,
         message_id: u16,
@@ -2039,7 +2049,10 @@ impl Association {
                     next += 1;
                 }
                 let message_id = Self::next_inflight_id(&inflight)?;
-                let Some(pdu) = self.read_request_pdu(message_id, awaiting.is_some()).await? else {
+                let Some(pdu) = self
+                    .read_request_pdu(message_id, awaiting.is_some())
+                    .await?
+                else {
                     return Err(NetworkError::ClosedPrematurely { source: None });
                 };
                 match pdu {
@@ -2051,8 +2064,7 @@ impl Association {
                             match unit.stream {
                                 Stream::Command => {
                                     let command = command_from_bytes(&unit.bytes)?;
-                                    let Some(id) = command.message_id_being_responded_to
-                                    else {
+                                    let Some(id) = command.message_id_being_responded_to else {
                                         return Err(NetworkError::protocol(
                                             "C-FIND batch response has no message ID being responded to",
                                         ));
@@ -2062,7 +2074,10 @@ impl Association {
                                             "duplicate or unexpected C-FIND batch response ID",
                                         )
                                     })?;
-                                    Self::validate_response_sop_class(&requests[index].sop_class_uid, command.affected_sop_class_uid.as_deref())?;
+                                    Self::validate_response_sop_class(
+                                        &requests[index].sop_class_uid,
+                                        command.affected_sop_class_uid.as_deref(),
+                                    )?;
                                     let expected_context_id = prepared[index].2;
                                     Self::validate_response_context(
                                         expected_context_id,
@@ -2101,7 +2116,8 @@ impl Association {
                                         "C-FIND batch",
                                     )?;
                                     let (_, syntax, _) = &prepared[index];
-                                    let identifier = self.decode_response_body(&unit, syntax).await?;
+                                    let identifier =
+                                        self.decode_response_body(&unit, syntax).await?;
                                     self.record_find_response(
                                         index,
                                         command,
@@ -2198,7 +2214,7 @@ impl Association {
             })
             .collect()
     }
-    /// Runs a C-FIND and returns every match plus the terminal response (§11.4).
+    /// Runs a C-FIND and returns every match plus the terminal response.
     ///
     /// Matches are collected because each response carries a full Identifier;
     /// a caller that needs incremental delivery can drive [`Self::send_c_find_stream`].
@@ -2353,8 +2369,7 @@ impl Association {
         result
     }
 
-    /// Runs a C-MOVE and collects every progress plus the terminal response
-    /// (§11.4).
+    /// Runs a C-MOVE and collects every progress plus the terminal response.
     pub async fn send_c_move(
         &mut self,
         request: &crate::cmove::CMoveRequest,
@@ -2483,7 +2498,7 @@ impl Association {
         result
     }
 
-    /// Runs a C-GET, collecting every response (§11.4).
+    /// Runs a C-GET, collecting every response.
     ///
     /// Instances arrive as reverse C-STORE sub-operations, so a handler must be
     /// registered first; see [`Self::set_reverse_store_handler`].
@@ -2771,7 +2786,7 @@ impl Association {
         result
     }
 
-    /// Reads PDUs until the response for `message_id` arrives (§11.2).
+    /// Reads PDUs until the response for `message_id` arrives.
     ///
     /// Reads go through the cancel-safe framer: a request timeout drops the
     /// read future, and without the retained half-frame the next call would
@@ -2782,7 +2797,7 @@ impl Association {
     /// N-EVENT-REPORT whose dataset is due) it makes the wait for the next PDU a
     /// *message in flight*, which `progress_timeout` bounds; an idle association
     /// stays unbounded, and the framer bounds a partly received PDU itself
-    /// (§11.4). On expiry the association is ended with A-ABORT and the same
+    ///. On expiry the association is ended with A-ABORT and the same
     /// protocol error the SCP reports for a stalled peer.
     pub(crate) async fn read_request_pdu(
         &mut self,
@@ -2847,7 +2862,7 @@ impl Association {
         result
     }
 
-    /// Reads PDUs until the response for `message_id` arrives (§11.2).
+    /// Reads PDUs until the response for `message_id` arrives.
     #[allow(dead_code)]
     pub(crate) async fn await_response(
         &mut self,
@@ -3012,7 +3027,7 @@ impl Association {
         Ok(())
     }
 
-    /// Sends a C-CANCEL-RQ (0x0FFF) for an in-flight request (§11.4, SRV-08).
+    /// Sends a C-CANCEL-RQ (0x0FFF) for an in-flight request (SRV-08).
     ///
     /// The command carries the target `message_id` in
     /// `(0000,0120) MessageIDBeingRespondedTo`, matching fo-dicom's
@@ -3031,7 +3046,7 @@ impl Association {
         Ok(())
     }
 
-    /// Sends an N-service request and returns its response (§11.4, SRV-07).
+    /// Sends an N-service request and returns its response (SRV-07).
     ///
     /// The presentation context is chosen from the request's SOP class. The
     /// Requested/Affected tags follow the command field (PS3.7 §10.1). A
@@ -3187,7 +3202,7 @@ impl Association {
         }
     }
 
-    /// Releases the association and waits for the peer's A-RELEASE-RP (§9.3.6).
+    /// Releases the association and waits for the peer's A-RELEASE-RP.
     ///
     /// A peer that answers with an A-ABORT, with something else, or not at all
     /// within `release_timeout` did not release: reporting success there would
@@ -3279,9 +3294,9 @@ impl Association {
         }
     }
 
-    /// Aborts the association (§11.2).
+    /// Aborts the association.
     ///
-    /// A-ABORT is the last PDU (§9.3.8), so an association that already wrote
+    /// A-ABORT is the last PDU, so an association that already wrote
     /// one (a progress stall, for instance) only drops the stream here.
     pub async fn abort(mut self, reason: u8) -> Result<()> {
         if self.aborted {
@@ -3295,7 +3310,7 @@ impl Association {
         write_pdu(&mut self.stream, &Pdu::Abort(abort)).await
     }
 
-    /// Allocates a message ID for a request this side sends (§11.2).
+    /// Allocates a message ID for a request this side sends.
     ///
     /// IDs still awaiting a response are skipped, so the wrap at 65535 can
     /// never hand an in-flight ID to a new request. Public because a caller
@@ -3304,7 +3319,7 @@ impl Association {
         self.allocate_message_id()
     }
 
-    /// Allocates a message ID for a request this side sends (§11.2).
+    /// Allocates a message ID for a request this side sends.
     ///
     /// IDs still awaiting a response are skipped, so the wrap at 65535 can
     /// never hand an in-flight ID to a new request.

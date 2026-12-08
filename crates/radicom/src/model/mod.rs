@@ -1,5 +1,5 @@
 //! Data model: tags, VRs, elements, datasets, UIDs, transfer syntaxes and
-//! dictionaries (docs/architecture.md §2).
+//! dictionaries.
 
 pub mod buffer;
 pub mod dataset;

@@ -1,4 +1,4 @@
-//! Parser trace observer (INF-03; docs/architecture.md §12).
+//! Parser trace observer (INF-03).
 //!
 //! [`TraceObserver`] implements [`ParseObserver`] and logs every parse event at
 //! debug level on the `radicom::io` target, so a subscriber like
@@ -18,6 +18,7 @@ use crate::model::vr::Vr;
 pub struct TraceObserver;
 
 impl TraceObserver {
+    /// Creates an observer; it holds no state between events.
     pub fn new() -> Self {
         TraceObserver
     }

@@ -1,4 +1,4 @@
-//! Masked (repeating-group) tags (TAG-05; docs/architecture.md §1.4).
+//! Masked (repeating-group) tags (TAG-05).
 
 use crate::error::{DataError, Error};
 
@@ -26,19 +26,23 @@ impl MaskedTag {
         }
     }
 
+    /// The fixed nibbles; wildcard positions are stored as `0`.
     pub const fn card(&self) -> u32 {
         self.card
     }
 
+    /// Mask with a `0xF` nibble per fixed hex digit and `0x0` per `x`.
     pub const fn mask(&self) -> u32 {
         self.mask
     }
 
+    /// True when `(tag_group, tag_element)` fits the mask.
     pub fn matches(&self, tag_group: u16, tag_element: u16) -> bool {
         let tag = ((tag_group as u32) << 16) | tag_element as u32;
         (tag & self.mask) == (self.card & self.mask)
     }
 
+    /// True when `tag`, packed as `(group << 16) | element`, fits the mask.
     pub fn matches_u32(&self, tag: u32) -> bool {
         (tag & self.mask) == (self.card & self.mask)
     }

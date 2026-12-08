@@ -1,5 +1,4 @@
-//! DA / DT / TM parsing and formatting (ELEM-01 date-time family;
-//! docs/architecture.md §3).
+//! DA / DT / TM parsing and formatting (ELEM-01 date-time family).
 //!
 //! Accepted input shapes mirror fo-dicom's format arrays:
 //! - DA: `YYYY`, `YYYYMM`, `YYYYMMDD`, `YYYY.MM.DD`, `YYYY/MM/DD`
@@ -17,11 +16,16 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZon
 /// A DT point: wall-clock time with an optional UTC offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DtPoint {
+    /// Local wall-clock date and time, before any offset is applied.
     pub naive: NaiveDateTime,
+    /// UTC offset carried by the value; `None` when it was absent, in which
+    /// case the containing dataset's offset applies.
     pub offset: Option<FixedOffset>,
 }
 
 impl DtPoint {
+    /// The absolute instant, treating `naive` as local time in `offset`;
+    /// `None` when no offset was carried.
     pub fn to_fixed(self) -> Option<DateTime<FixedOffset>> {
         // `naive` is the local wall-clock reading, so attach the offset as
         // local time, not by treating the wall clock as UTC (review #11).
@@ -383,7 +387,7 @@ pub fn format_da(d: NaiveDate) -> String {
 /// trailing zeros trimmed.
 pub fn format_tm(t: NaiveTime) -> String {
     let mut s = format!("{:02}{:02}{:02}", t.hour(), t.minute(), t.second());
-    // TM fractions are microseconds (PS3.5 §6.2); a sub-microsecond value has no
+    // TM fractions are microseconds (PS3.5); a sub-microsecond value has no
     // printable fraction and must not leave a bare trailing '.' (review CORE-19).
     let micros = t.nanosecond() / 1_000;
     if micros > 0 {

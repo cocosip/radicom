@@ -305,16 +305,28 @@ fn emit_dict_source(public: &[RawTag], private: &[(String, RawTag)], version: &s
     );
     let _ = writeln!(s, "#[derive(Debug, Clone, Copy)]");
     let _ = writeln!(s, "pub struct RawDictEntry {{");
+    let _ = writeln!(s, "    /// Group part of the tag.");
     let _ = writeln!(s, "    pub group: u16,");
+    let _ = writeln!(s, "    /// Element part of the tag.");
     let _ = writeln!(s, "    pub element: u16,");
     let _ = writeln!(s, "    /// Nibble masks: 0xF per hex digit, 0x0 per 'x'.");
     let _ = writeln!(s, "    pub group_mask: u16,");
+    let _ = writeln!(s, "    /// Element nibble mask, encoded like `group_mask`.");
     let _ = writeln!(s, "    pub element_mask: u16,");
+    let _ = writeln!(s, "    /// Private creator string; empty for a public row.");
     let _ = writeln!(s, "    pub creator: &'static str,");
+    let _ = writeln!(s, "    /// PS3.6 keyword.");
     let _ = writeln!(s, "    pub keyword: &'static str,");
+    let _ = writeln!(s, "    /// PS3.6 attribute name.");
     let _ = writeln!(s, "    pub name: &'static str,");
+    let _ = writeln!(
+        s,
+        "    /// Value Representation, `\\\\`-separated when several are allowed."
+    );
     let _ = writeln!(s, "    pub vr: &'static str,");
+    let _ = writeln!(s, "    /// Value Multiplicity (`1`, `1-n`, `2n`,...).");
     let _ = writeln!(s, "    pub vm: &'static str,");
+    let _ = writeln!(s, "    /// `true` when PS3.6 marks the attribute retired.");
     let _ = writeln!(s, "    pub retired: bool,");
     let _ = writeln!(s, "}}");
     s.push('\n');
@@ -385,15 +397,21 @@ fn emit_uids_source(uids: &[UsvRow]) -> String {
     );
     let _ = writeln!(s, "#[derive(Debug, Clone, Copy)]");
     let _ = writeln!(s, "pub struct RawUid {{");
+    let _ = writeln!(s, "    /// The UID string.");
     let _ = writeln!(s, "    pub uid: &'static str,");
+    let _ = writeln!(s, "    /// PS3.6 keyword.");
     let _ = writeln!(s, "    pub keyword: &'static str,");
+    let _ = writeln!(s, "    /// PS3.6 UID name.");
     let _ = writeln!(s, "    pub name: &'static str,");
+    let _ = writeln!(s, "    /// UID type code (see the module header).");
     let _ = writeln!(s, "    pub type_code: u8,");
+    let _ = writeln!(s, "    /// `true` when the registry marks the UID retired.");
     let _ = writeln!(s, "    pub retired: bool,");
     let _ = writeln!(s, "}}");
     s.push('\n');
     // the rows are one per line by design; rustfmt would reflow all of them
     let _ = writeln!(s, "#[rustfmt::skip]");
+    let _ = writeln!(s, "/// Every registered UID row, in registry order.");
     let _ = writeln!(s, "pub static UIDS: &[RawUid] = &[");
     for r in uids {
         let name = r.name.replace('\\', "\\\\").replace('"', "\\\"");
@@ -427,6 +445,15 @@ fn emit_uids_source(uids: &[UsvRow]) -> String {
         } else {
             format!("{base}_{count}")
         };
+        // A name with square brackets ("... (Process 14 [Selection Value 1])")
+        // would be read as an intra-doc link, so the docs build escapes them.
+        let doc = r
+            .name
+            .replace('\\', "\\\\")
+            .replace('[', "\\[")
+            .replace(']', "\\]");
+        // Every retired row already says "Retired" in its name, so no marker is added.
+        let _ = writeln!(s, "    /// {doc} ({})", r.uid);
         let _ = writeln!(s, "    pub const {name}: &str = \"{}\";", r.uid);
     }
     let _ = writeln!(s, "}}");
@@ -568,7 +595,7 @@ fn build_generated_sources() -> Result<Generated, String> {
 }
 
 /// Parses the private dictionary XML, tracking the `<dictionary creator>` block
-/// each `<tag>` belongs to. Self-closing `<tag .../>` rows are kept too (they
+/// each `<tag>` belongs to. Self-closing `<tag.../>` rows are kept too (they
 /// carry no name text).
 fn parse_private_dictionary_xml(reader: impl Read) -> Result<Vec<(String, RawTag)>, String> {
     let mut reader = Reader::from_reader(std::io::BufReader::new(reader));
@@ -599,7 +626,7 @@ fn parse_private_dictionary_xml(reader: impl Read) -> Result<Vec<(String, RawTag
             },
             Ok(Event::Empty(e)) => {
                 if e.name().as_ref() == "tag" {
-                    // `<tag .../>` has no child text; keep the row immediately
+                    // `<tag.../>` has no child text; keep the row immediately
                     rows.push((creator.clone(), private_tag(&e)?));
                 }
             }
@@ -719,7 +746,7 @@ fn gen_dict(check: bool) {
 }
 
 /// Regenerates the golden snapshot files under `tests-data/goldens/`
-/// (docs/development-guide.md §5). Sources are deterministic corpus files, so the
+///. Sources are deterministic corpus files, so the
 /// outputs are reproducible; the integration tests in `radicom`/`radicom-json`
 /// fail when they drift.
 fn regen_goldens() {
@@ -750,7 +777,7 @@ fn regen_goldens() {
         radicom_json::dataset_to_json(&file.dataset, &Default::default()).expect("encode json");
     fs::write(golden_dir.join("GH178.json"), json).expect("write GH178.json");
 
-    // PDU byte-stream goldens (docs/development-guide.md §3.4). The fixtures are
+    // PDU byte-stream goldens. The fixtures are
     // the shared module so the generator and the drift test
     // (`crates/radicom-network/tests/goldens.rs`) build the same bytes.
     for (name, bytes) in pdu_fixtures::pdu_goldens() {

@@ -1,5 +1,5 @@
 //! Byte sources and targets over `Read+Seek` / `Write`
-//! (IO-02; docs/architecture.md §7).
+//! (IO-02).
 
 use crate::error::ReaderError;
 use crate::model::buffer::{FileWindow, MemoryBuffer, RangeBuffer, SharedBuffer};
@@ -15,6 +15,7 @@ use std::sync::Arc;
 /// parsing an order of magnitude slower than parsing from memory.
 pub struct ByteSourceReader<R: Read + Seek> {
     inner: R,
+    /// Byte order used by the multi-byte scalar reads.
     pub endian: Endian,
     /// When set, large values become lazy windows over this one shared handle
     /// instead of being read into memory (FILE-02).
@@ -30,6 +31,9 @@ pub struct ByteSourceReader<R: Read + Seek> {
 }
 
 impl<R: Read + Seek> ByteSourceReader<R> {
+    /// Wraps `inner`, measuring the source length once and recording the
+    /// current stream position as the start. A source whose seek fails reports
+    /// an unknown length (`u64::MAX`) and detects EOF from read errors instead.
     pub fn new(mut inner: R, endian: Endian) -> Self {
         let pos = inner.stream_position().unwrap_or(0);
         let len = match inner.seek(SeekFrom::End(0)) {
@@ -91,10 +95,12 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         Ok(None)
     }
 
+    /// Unwraps the reader, discarding the cached length and position.
     pub fn into_inner(self) -> R {
         self.inner
     }
 
+    /// The tracked stream position in bytes; no seek is issued.
     pub fn position(&mut self) -> io::Result<u64> {
         Ok(self.pos)
     }
@@ -126,10 +132,14 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         Ok(())
     }
 
+    /// True once the tracked position has reached the measured source length.
     pub fn is_eof(&mut self) -> io::Result<bool> {
         Ok(self.pos >= self.len)
     }
 
+    /// Fills `buf` and advances the tracked position; after a failed read the
+    /// position is re-synchronized from the stream, so a later check reports the
+    /// real offset rather than a stale one.
     pub fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
         match self.inner.read_exact(buf) {
             Ok(()) => {
@@ -145,6 +155,7 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         }
     }
 
+    /// Reads one byte.
     pub fn read_u8(&mut self) -> io::Result<u8> {
         let mut b = [0u8; 1];
         self.read_exact(&mut b)?;
@@ -168,6 +179,7 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         }
     }
 
+    /// Reads a 2-byte unsigned integer in the reader's byte order.
     pub fn read_u16(&mut self) -> io::Result<u16> {
         let mut b = [0u8; 2];
         self.read_exact(&mut b)?;
@@ -177,6 +189,7 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         })
     }
 
+    /// Reads a 4-byte unsigned integer in the reader's byte order.
     pub fn read_u32(&mut self) -> io::Result<u32> {
         let mut b = [0u8; 4];
         self.read_exact(&mut b)?;
@@ -186,6 +199,7 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         })
     }
 
+    /// Reads an 8-byte unsigned integer in the reader's byte order.
     pub fn read_u64(&mut self) -> io::Result<u64> {
         let mut b = [0u8; 8];
         self.read_exact(&mut b)?;
@@ -195,14 +209,17 @@ impl<R: Read + Seek> ByteSourceReader<R> {
         })
     }
 
+    /// Reads 4 bytes whose bit pattern is an IEEE-754 single-precision float.
     pub fn read_f32(&mut self) -> io::Result<f32> {
         Ok(f32::from_bits(self.read_u32()?))
     }
 
+    /// Reads 8 bytes whose bit pattern is an IEEE-754 double-precision float.
     pub fn read_f64(&mut self) -> io::Result<f64> {
         Ok(f64::from_bits(self.read_u64()?))
     }
 
+    /// Reads exactly `n` bytes into a fresh `Vec`.
     pub fn read_bytes(&mut self, n: usize) -> io::Result<Vec<u8>> {
         let mut v = vec![0u8; n];
         self.read_exact(&mut v)?;
@@ -238,6 +255,7 @@ impl<R: Read + Seek> ByteSourceReader<R> {
 /// Endianness-aware writer with chunked buffer streaming.
 pub struct ByteTargetWriter<W: Write> {
     inner: W,
+    /// Byte order used by the multi-byte scalar writes.
     pub endian: Endian,
     /// Reused chunk buffer for streamed (non-memory) values, so writing many
     /// large elements does not allocate a fresh chunk each time.
@@ -248,6 +266,7 @@ pub struct ByteTargetWriter<W: Write> {
 pub const WRITE_CHUNK: usize = 1024 * 1024;
 
 impl<W: Write> ByteTargetWriter<W> {
+    /// Wraps `inner` and sets the byte order the scalar writes will use.
     pub fn new(inner: W, endian: Endian) -> Self {
         ByteTargetWriter {
             inner,
@@ -256,18 +275,22 @@ impl<W: Write> ByteTargetWriter<W> {
         }
     }
 
+    /// Unwraps the target writer.
     pub fn into_inner(self) -> W {
         self.inner
     }
 
+    /// Writes `bytes` in full.
     pub fn write_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.inner.write_all(bytes)
     }
 
+    /// Writes one byte.
     pub fn write_u8(&mut self, v: u8) -> io::Result<()> {
         self.inner.write_all(&[v])
     }
 
+    /// Writes a 2-byte unsigned integer in the writer's byte order.
     pub fn write_u16(&mut self, v: u16) -> io::Result<()> {
         self.inner.write_all(&match self.endian {
             Endian::Little => v.to_le_bytes(),
@@ -275,6 +298,7 @@ impl<W: Write> ByteTargetWriter<W> {
         })
     }
 
+    /// Writes a 4-byte unsigned integer in the writer's byte order.
     pub fn write_u32(&mut self, v: u32) -> io::Result<()> {
         self.inner.write_all(&match self.endian {
             Endian::Little => v.to_le_bytes(),
@@ -282,6 +306,7 @@ impl<W: Write> ByteTargetWriter<W> {
         })
     }
 
+    /// Writes an 8-byte unsigned integer in the writer's byte order.
     pub fn write_u64(&mut self, v: u64) -> io::Result<()> {
         self.inner.write_all(&match self.endian {
             Endian::Little => v.to_le_bytes(),
@@ -289,10 +314,12 @@ impl<W: Write> ByteTargetWriter<W> {
         })
     }
 
+    /// Writes 4 bytes holding an IEEE-754 single-precision float's bit pattern.
     pub fn write_f32(&mut self, v: f32) -> io::Result<()> {
         self.write_u32(v.to_bits())
     }
 
+    /// Writes 8 bytes holding an IEEE-754 double-precision float's bit pattern.
     pub fn write_f64(&mut self, v: f64) -> io::Result<()> {
         self.write_u64(v.to_bits())
     }

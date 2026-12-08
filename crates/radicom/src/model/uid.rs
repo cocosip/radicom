@@ -1,4 +1,4 @@
-//! DICOM UID: typing, registry and generation (UID-01..03; docs/architecture.md §2).
+//! DICOM UID: typing, registry and generation (UID-01..03).
 
 use crate::error::{DataError, Error};
 use crate::model::dataset::Dataset;
@@ -13,36 +13,60 @@ use std::sync::{Arc, Mutex, RwLock};
 /// The 13 UID classifications (UID-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UidType {
+    /// Transfer Syntax UID.
     TransferSyntax,
+    /// SOP Class UID.
     SopClass,
+    /// Meta SOP Class UID: a group of SOP Classes served together.
     MetaSopClass,
+    /// Service Class UID, such as Storage.
     ServiceClass,
+    /// SOP Instance UID.
     SopInstance,
+    /// Application Context Name UID used in association negotiation.
     ApplicationContextName,
+    /// Application Hosting Model UID.
     ApplicationHostingModel,
+    /// Coding Scheme UID for coded terminology.
     CodingScheme,
+    /// Frame of Reference UID defining a spatial frame.
     FrameOfReference,
+    /// LDAP OID.
     Ldap,
+    /// Mapping Resource UID.
     MappingResource,
+    /// Context Group Name UID.
     ContextGroupName,
+    /// Not classified; an unregistered UID.
     Unknown,
 }
 
 /// Storage classification derived for SOP Class UIDs (UID-01 heuristic).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageCategory {
+    /// Not a storage SOP Class.
     None,
+    /// Image Storage SOP Class.
     Image,
+    /// Presentation State Storage SOP Class.
     PresentationState,
+    /// Structured Report Storage SOP Class.
     StructuredReport,
+    /// Waveform Storage SOP Class.
     Waveform,
+    /// Document Storage SOP Class, e.g. encapsulated PDF or CDA.
     Document,
+    /// Raw Data Storage SOP Class.
     Raw,
+    /// Storage SOP Class outside the named categories.
     Other,
+    /// SOP Class under a non-standard (private) UID root.
     Private,
+    /// Volume Storage SOP Class.
     Volume,
 }
 
+/// A DICOM UID value together with its registry metadata.
 #[derive(Clone)]
 pub struct Uid {
     value: Arc<str>,
@@ -63,7 +87,7 @@ impl std::fmt::Debug for Uid {
 }
 
 impl PartialEq for Uid {
-    /// UIDs compare by their value string only (spec §2).
+    /// UIDs compare by their value string only (spec).
     fn eq(&self, other: &Self) -> bool {
         self.value == other.value
     }
@@ -163,18 +187,22 @@ impl Uid {
         }
     }
 
+    /// The UID string.
     pub fn value(&self) -> &str {
         &self.value
     }
 
+    /// The registered name, or `None` for an unregistered UID.
     pub fn name(&self) -> Option<&'static str> {
         self.name
     }
 
+    /// The UID classification.
     pub fn uid_type(&self) -> UidType {
         self.uid_type
     }
 
+    /// Whether the standard has retired the UID.
     pub fn is_retired(&self) -> bool {
         self.retired
     }
@@ -307,15 +335,17 @@ impl Uid {
         }
     }
 
+    /// True when the UID is an Image Storage SOP Class.
     pub fn is_image_storage(&self) -> bool {
         self.storage_category() == StorageCategory::Image
     }
 
+    /// True when the UID is a Volume Storage SOP Class.
     pub fn is_volume_storage(&self) -> bool {
         self.storage_category() == StorageCategory::Volume
     }
 
-    // -- validity (VAL UI rules, spec §5) -------------------------------
+    // -- validity (VAL UI rules, spec) -------------------------------
 
     /// UI validity: ≤64 chars, digits and dots only, no empty components,
     /// no component starting with `'0'` (a single "0" component is allowed, as
@@ -334,6 +364,7 @@ impl Uid {
             .all(|comp| !comp.is_empty() && (comp == "0" || comp.as_bytes()[0] != b'0'))
     }
 
+    /// Whether this UID string passes [`Uid::is_valid`].
     pub fn is_valid_uid(&self) -> bool {
         Uid::is_valid(&self.value)
     }
@@ -374,6 +405,7 @@ pub struct UidGenerator {
 }
 
 impl UidGenerator {
+    /// A generator with no mappings yet.
     pub fn new() -> Self {
         Self::default()
     }

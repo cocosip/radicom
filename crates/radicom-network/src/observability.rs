@@ -1,4 +1,4 @@
-//! Observability instrumentation (OBS-01; docs/architecture.md §11).
+//! Observability instrumentation (OBS-01).
 //!
 //! A pluggable [`MetricsCollector`] receives byte and lifecycle events. The
 //! server wires one in through [`crate::server::ServerOptions::metrics`]; a
@@ -13,22 +13,34 @@ use std::sync::Arc;
 
 /// Metric names mirrored from fo-dicom's Instrumentation package.
 pub mod names {
+    /// `dicom.bytes.sent` — payload bytes written to the transport.
     pub const BYTES_SENT: &str = "dicom.bytes.sent";
+    /// `dicom.bytes.received` — payload bytes read from the transport.
     pub const BYTES_RECEIVED: &str = "dicom.bytes.received";
+    /// `dicom.connections.opened` — accepted or dialled TCP connections.
     pub const CONNECTIONS_OPENED: &str = "dicom.connections.opened";
+    /// `dicom.connections.closed` — TCP connections that have gone away.
     pub const CONNECTIONS_CLOSED: &str = "dicom.connections.closed";
+    /// `dicom.associations.opened` — associations that reached the accepted state.
     pub const ASSOCIATIONS_OPENED: &str = "dicom.associations.opened";
+    /// `dicom.associations.closed` — associations that were released or aborted.
     pub const ASSOCIATIONS_CLOSED: &str = "dicom.associations.closed";
 }
 
 /// A metrics sink. Every method defaults to a no-op so implementations override
 /// only what they care about (fo-dicom `MetricsCollector`).
 pub trait MetricsCollector: Send + Sync + std::fmt::Debug {
+    /// Bytes written to the transport; called once per completed write.
     fn on_bytes_sent(&self, _bytes: u64) {}
+    /// Bytes read from the transport; called once per non-empty read.
     fn on_bytes_received(&self, _bytes: u64) {}
+    /// A TCP connection was established; the server calls this on accept.
     fn on_connection_opened(&self) {}
+    /// A TCP connection ended, reported when its connection guard drops.
     fn on_connection_closed(&self) {}
+    /// An association was negotiated; the peer accepted the A-ASSOCIATE-RQ.
     fn on_association_opened(&self) {}
+    /// An association ended, reported when its association guard drops.
     fn on_association_closed(&self) {}
 }
 
@@ -41,11 +53,17 @@ impl MetricsCollector for NoopMetrics {}
 /// A snapshot of [`CountingMetrics`] counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MetricsSnapshot {
+    /// Total bytes written across all connections.
     pub bytes_sent: u64,
+    /// Total bytes read across all connections.
     pub bytes_received: u64,
+    /// Connections opened since the counter was created.
     pub connections_opened: u64,
+    /// Connections closed since the counter was created.
     pub connections_closed: u64,
+    /// Associations negotiated since the counter was created.
     pub associations_opened: u64,
+    /// Associations ended since the counter was created.
     pub associations_closed: u64,
 }
 
@@ -69,6 +87,7 @@ pub struct CountingMetrics {
 }
 
 impl CountingMetrics {
+    /// Creates a collector whose counters all start at zero.
     pub fn new() -> Self {
         Self::default()
     }
@@ -111,7 +130,7 @@ impl MetricsCollector for CountingMetrics {
 /// `gauge.*` field conventions that downstream `tracing-opentelemetry` (or any
 /// metrics layer) turns into OTel instruments — with **no** `opentelemetry`
 /// dependency in this crate. This mirrors fo-dicom's `FO-DICOM.Instrumentation`
-/// package, which emits via .NET's built-in `System.Diagnostics.Metrics` and
+/// package, which emits via.NET's built-in `System.Diagnostics.Metrics` and
 /// only references OpenTelemetry in optional `AddMeter`/`AddSource` glue.
 ///
 /// Metric-name mapping (ours ↔ fo-dicom):
@@ -126,12 +145,14 @@ mod tracing_metrics {
 
     const TARGET: &str = crate::LOG_TARGET;
 
+    /// Emits each event as a `tracing` metric field on the crate's log target.
     #[derive(Debug, Default)]
     pub struct TracingMetrics {
         concurrent: AtomicI64,
     }
 
     impl TracingMetrics {
+        /// Creates a collector whose concurrent-connection gauge starts at zero.
         pub fn new() -> Self {
             Self::default()
         }
@@ -170,6 +191,7 @@ pub struct CountingStream<S> {
 }
 
 impl<S> CountingStream<S> {
+    /// Wraps `inner`, reporting byte counts to `metrics` when one is supplied.
     pub fn new(inner: S, metrics: Option<Arc<dyn MetricsCollector>>) -> Self {
         CountingStream { inner, metrics }
     }
@@ -239,6 +261,7 @@ impl<S: std::fmt::Debug> std::fmt::Debug for CountingStream<S> {
 pub struct ConnectionGuard(Option<Arc<dyn MetricsCollector>>);
 
 impl ConnectionGuard {
+    /// Reports the connection as opened and schedules the close on drop.
     pub fn new(metrics: Option<Arc<dyn MetricsCollector>>) -> Self {
         if let Some(m) = &metrics {
             m.on_connection_opened();
@@ -259,6 +282,7 @@ impl Drop for ConnectionGuard {
 pub struct AssociationGuard(Option<Arc<dyn MetricsCollector>>);
 
 impl AssociationGuard {
+    /// Reports the association as opened and schedules the close on drop.
     pub fn new(metrics: Option<Arc<dyn MetricsCollector>>) -> Self {
         if let Some(m) = &metrics {
             m.on_association_opened();

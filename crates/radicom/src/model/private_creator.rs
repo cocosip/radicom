@@ -6,10 +6,14 @@
 
 use std::sync::Arc;
 
+/// A private creator identifier, cheaply shared through `Arc`.
+///
+/// Equality, ordering and hashing all use the creator string content.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PrivateCreator(Arc<str>);
 
 impl PrivateCreator {
+    /// Creates a creator from `name` without consulting the intern table.
     pub fn new(name: impl Into<Arc<str>>) -> Self {
         PrivateCreator(name.into())
     }
@@ -40,6 +44,7 @@ impl PrivateCreator {
         creator
     }
 
+    /// The creator text.
     pub fn as_str(&self) -> &str {
         &self.0
     }

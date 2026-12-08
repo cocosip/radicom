@@ -1,4 +1,4 @@
-//! Transcoder (TR-01..03; docs/architecture.md §9).
+//! Transcoder (TR-01..03).
 //!
 //! Decides how to move pixel data between transfer syntaxes, resolves codecs
 //! lazily through the global registry, and keeps the lossy-compression
@@ -37,7 +37,7 @@ pub struct Transcoder {
 }
 
 impl Transcoder {
-    /// Builds a transcoder; codecs are resolved lazily at use time (§9.1).
+    /// Builds a transcoder; codecs are resolved lazily at use time.
     /// Omitted parameters use the codec's defaults; `Some(CodecParams::None)`
     /// explicitly passes no parameters.
     ///
@@ -60,7 +60,7 @@ impl Transcoder {
         }
     }
 
-    /// How strictly the input's Pixel Data VR is checked (§8.2 read rules).
+    /// How strictly the input's Pixel Data VR is checked (read rules).
     pub fn with_pixel_data_read_mode(mut self, mode: PixelDataVrMode) -> Self {
         self.pixel_data_read_mode = mode;
         self
@@ -91,15 +91,17 @@ impl Transcoder {
         self
     }
 
+    /// The source transfer syntax of this transcoder.
     pub fn from_syntax(&self) -> &TransferSyntax {
         &self.from
     }
 
+    /// The target transfer syntax of this transcoder.
     pub fn to_syntax(&self) -> &TransferSyntax {
         &self.to
     }
 
-    /// Transcodes a dataset, returning a new one (§9.1 decision table).
+    /// Transcodes a dataset, returning a new one (decision table).
     ///
     /// The input is never mutated: every path works on a clone.
     pub fn transcode_dataset(&self, ds: &Dataset) -> Result<Dataset, Error> {
@@ -166,7 +168,7 @@ impl Transcoder {
         Ok(out)
     }
 
-    /// Decodes one frame without mutating the source (TR-02, §9.1).
+    /// Decodes one frame without mutating the source (TR-02).
     pub fn decode_frame(
         &self,
         ds: &Dataset,
@@ -356,7 +358,7 @@ impl Transcoder {
         }
     }
 
-    /// Records lossy compression on `out` (§9.1), given the original and
+    /// Records lossy compression on `out`, given the original and
     /// encoded first-frame sizes.
     pub fn mark_lossy(out: &mut Dataset, method: &str, original_bytes: u64, encoded_bytes: u64) {
         out.insert_str(LOSSY_IMAGE_COMPRESSION, Vr::Cs, "01");
@@ -391,7 +393,7 @@ fn split_multi(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Ensures the output syntax has a codec, failing fast otherwise (§9.1).
+/// Ensures the output syntax has a codec, failing fast otherwise.
 pub fn require_codec(syntax: &TransferSyntax) -> Result<(), Error> {
     if syntax.is_encapsulated() && !codec_registry().has_codec(syntax) {
         return Err(Error::Codec(CodecError::NotRegistered(
@@ -403,6 +405,8 @@ pub fn require_codec(syntax: &TransferSyntax) -> Result<(), Error> {
 
 /// TR-03: a transcoded copy of a dataset (the source is never mutated).
 impl Dataset {
+    /// Returns a transcoded copy of this dataset in `syntax`; the source is
+    /// never mutated.
     pub fn clone_with_syntax(
         &self,
         syntax: Arc<TransferSyntax>,
@@ -428,6 +432,8 @@ impl Dataset {
 
 /// TR-03: a transcoded copy of a file (the source is never mutated).
 impl crate::io::file::DicomFile {
+    /// Returns a transcoded copy of this file in `syntax`; the source is never
+    /// mutated.
     pub fn clone_with_syntax(
         &self,
         syntax: Arc<TransferSyntax>,

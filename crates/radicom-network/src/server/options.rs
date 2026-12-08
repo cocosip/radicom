@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Server options (§11.4).
+/// Server options.
 #[derive(Debug, Clone)]
 pub struct ServerOptions {
     /// Called AE title accepted by the SCP; `None` accepts any title.
@@ -91,9 +91,9 @@ pub struct ServerOptions {
     /// expiry the connection fails with [`crate::NetworkError::WriteTimedOut`],
     /// which is fatal. `None` restores the unbounded behaviour.
     pub write_timeout: Option<Duration>,
-    /// Answers SOP Class Extended Negotiation requests (§11.2).
+    /// Answers SOP Class Extended Negotiation requests.
     pub extended_negotiation: crate::extended::ExtendedNegotiationPolicy,
-    /// User identity types this SCP accepts, and the response to echo (§11.2).
+    /// User identity types this SCP accepts, and the response to echo.
     pub user_identity: UserIdentityPolicy,
     /// TLS material; `None` serves plain TCP (NET-01, `tls` feature).
     #[cfg(feature = "tls")]
@@ -106,6 +106,7 @@ pub struct ServerOptions {
 /// being served by an SCP.
 #[derive(Clone, Debug)]
 pub struct ConnectedClients {
+    /// The live connection count, shared with the connection guards.
     pub count: Arc<AtomicUsize>,
 }
 
@@ -126,7 +127,7 @@ impl Drop for ConnectionCountGuard {
     }
 }
 
-/// How an SCP handles User Identity negotiation (§11.2).
+/// How an SCP handles User Identity negotiation.
 #[derive(Debug, Clone, Default)]
 pub enum UserIdentityPolicy {
     /// Reject the association when a user identity is requested.
@@ -194,9 +195,10 @@ impl Default for ServerOptions {
     }
 }
 
-/// Client options (§11.4, reduced to what M5/M6 need).
+/// Client options (reduced to what M5/M6 need).
 #[derive(Debug, Clone)]
 pub struct ClientOptions {
+    /// Maximum PDU length this endpoint receives.
     pub max_pdu_length: u32,
     /// How many PDVs may share one P-DATA-TF this side writes (L7, fo-dicom
     /// `MaxPDVsPerPDU`).
@@ -210,6 +212,7 @@ pub struct ClientOptions {
     /// Maximum simultaneous operations this endpoint invokes/performs. Zero
     /// requests unlimited; accepted server windows and echo batches cap at 64.
     pub async_operations: crate::pdu::AsyncOperations,
+    /// How long an association attempt may take before it fails (M7).
     pub association_timeout: Duration,
     /// How long the TCP connect may take before the attempt fails (M7).
     ///
@@ -249,12 +252,11 @@ pub struct ClientOptions {
     /// Socket options applied to the connected stream.
     pub tcp: TcpOptions,
     /// How long a graceful release waits for the peer's A-RELEASE-RP before
-    /// the association is reported as timed out (§9.3.6).
+    /// the association is reported as timed out.
     pub release_timeout: Duration,
-    /// User identity to offer; validated before the association is attempted
-    /// (§11.2).
+    /// User identity to offer; validated before the association is attempted.
     pub user_identity: Option<crate::pdu::UserIdentity>,
-    /// SOP Class Extended Negotiation items to offer (§11.2).
+    /// SOP Class Extended Negotiation items to offer.
     pub extended_negotiations: Vec<crate::pdu::ExtendedNegotiation>,
     /// Send a dataset whose syntax cannot be transcoded as-is, in its own
     /// source syntax (L3, fo-dicom `IgnoreUnsupportedTransferSyntaxChange`).
@@ -283,7 +285,7 @@ pub struct ClientOptions {
     /// The item names a service class and its related general SOP classes, so
     /// an SCP can recognise a familiar family under a new class UID.
     pub common_extended: Vec<crate::pdu::CommonExtended>,
-    /// Role selection items to propose (§11.2).
+    /// Role selection items to propose.
     ///
     /// A peer may only send C-STORE requests to this side when the SCP role for
     /// that storage class was proposed here and granted in the accept

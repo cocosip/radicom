@@ -1,5 +1,5 @@
 //! Dataset items: elements, sequences and fragment sequences
-//! (ELEM-03, ELEM-04; docs/architecture.md §3).
+//! (ELEM-03, ELEM-04).
 
 use crate::model::buffer::SharedBuffer;
 use crate::model::dataset::Dataset;
@@ -11,8 +11,11 @@ use crate::model::vr::Vr;
 /// encapsulated-pixel-data fragment sequence.
 #[derive(Debug, Clone)]
 pub enum DicomItem {
+    /// A single data element with its value.
     Element(DicomElement),
+    /// A sequence (SQ) of nested datasets.
     Sequence(DicomSequence),
+    /// Encapsulated pixel data: basic offset table plus fragments.
     Fragments(DicomFragmentSequence),
 }
 
@@ -25,6 +28,7 @@ pub struct DicomSequence {
 }
 
 impl DicomSequence {
+    /// Creates an empty sequence for `tag`.
     pub fn new(tag: Tag) -> Self {
         DicomSequence {
             tag,
@@ -32,30 +36,37 @@ impl DicomSequence {
         }
     }
 
+    /// Creates a sequence for `tag` holding `items`.
     pub fn with_items(tag: Tag, items: Vec<Dataset>) -> Self {
         DicomSequence { tag, items }
     }
 
+    /// The tag identifying the sequence element.
     pub fn tag(&self) -> &Tag {
         &self.tag
     }
 
+    /// The nested datasets, in wire order.
     pub fn items(&self) -> &[Dataset] {
         &self.items
     }
 
+    /// Mutable access to the nested datasets.
     pub fn items_mut(&mut self) -> &mut Vec<Dataset> {
         &mut self.items
     }
 
+    /// Number of nested datasets.
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    /// True when the sequence holds no items.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
 
+    /// Appends a nested dataset.
     pub fn push(&mut self, item: Dataset) {
         self.items.push(item);
     }
@@ -76,6 +87,7 @@ pub struct DicomFragmentSequence {
 }
 
 impl DicomFragmentSequence {
+    /// Creates an empty fragment sequence; `vr` must be `OB` or `OW`.
     pub fn new(tag: Tag, vr: Vr) -> Self {
         debug_assert!(matches!(vr, Vr::Ob | Vr::Ow), "fragments are OB/OW only");
         DicomFragmentSequence {
@@ -87,10 +99,12 @@ impl DicomFragmentSequence {
         }
     }
 
+    /// The tag the fragments belong to (Pixel Data in practice).
     pub fn tag(&self) -> &Tag {
         &self.tag
     }
 
+    /// The VR the fragments are stored with (`OB` or `OW`).
     pub fn vr(&self) -> Vr {
         self.vr
     }
@@ -107,6 +121,7 @@ impl DicomFragmentSequence {
         &self.offset_table
     }
 
+    /// The fragment buffers, excluding the basic offset table.
     pub fn fragments(&self) -> &[SharedBuffer] {
         &self.fragments
     }
@@ -114,9 +129,9 @@ impl DicomFragmentSequence {
     /// Appends a fragment and maintains the basic offset table: each entry is
     /// the byte distance from the first fragment's item tag to this
     /// fragment's item tag, i.e. every preceding fragment contributes its
-    /// 8-byte item header plus its padded length (docs/architecture.md §7).
+    /// 8-byte item header plus its padded length.
     /// A computed offset beyond `u32::MAX` clears the table (readers then
-    /// fall back to the fragment-count == frame-count mapping, docs/architecture.md §9.1).
+    /// fall back to the fragment-count == frame-count mapping).
     pub fn push_fragment(&mut self, fragment: SharedBuffer) {
         if self.next_offset <= u32::MAX as u64 {
             self.offset_table.push(self.next_offset as u32);
@@ -134,6 +149,8 @@ impl DicomFragmentSequence {
         self.fragments.push(fragment);
     }
 
+    /// Installs a basic offset table and re-syncs the running offset counter to
+    /// the fragments already stored.
     pub fn set_offset_table(&mut self, table: Vec<u32>) {
         self.offset_table = table;
         // re-sync the incremental counter with whatever was installed
@@ -146,6 +163,7 @@ impl DicomFragmentSequence {
 }
 
 impl DicomItem {
+    /// The tag of the contained item.
     #[inline]
     pub fn tag(&self) -> &Tag {
         match self {
@@ -169,6 +187,7 @@ impl DicomItem {
         }
     }
 
+    /// The VR of the item; `SQ` for a sequence.
     pub fn vr(&self) -> Vr {
         match self {
             DicomItem::Element(e) => e.vr(),
@@ -177,6 +196,8 @@ impl DicomItem {
         }
     }
 
+    /// True when the item carries no value content; a fragment sequence is
+    /// empty only when every fragment is.
     pub fn is_empty_value(&self) -> bool {
         match self {
             DicomItem::Element(e) => e.is_empty(),

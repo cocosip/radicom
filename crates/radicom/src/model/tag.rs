@@ -1,4 +1,4 @@
-//! DICOM data element tag (TAG-01, TAG-02; docs/architecture.md §1).
+//! DICOM data element tag (TAG-01, TAG-02).
 
 use crate::error::{DataError, Error, TagRef};
 use crate::model::private_creator::PrivateCreator;
@@ -35,6 +35,7 @@ impl Tag {
         private_creator: None,
     };
 
+    /// Creates a public tag with no private creator.
     #[inline]
     pub const fn new(group: u16, element: u16) -> Self {
         Tag {
@@ -55,16 +56,19 @@ impl Tag {
         }
     }
 
+    /// The group number.
     #[inline]
     pub const fn group(&self) -> u16 {
         self.group
     }
 
+    /// The element number.
     #[inline]
     pub const fn element(&self) -> u16 {
         self.element
     }
 
+    /// The bound private creator, or `None` for a public tag.
     #[inline]
     pub fn private_creator(&self) -> Option<&PrivateCreator> {
         self.private_creator.as_deref()
@@ -176,7 +180,7 @@ impl Tag {
             // debug assertion.
             Some(_) if group & 1 == 0 => Err(bad_tag(s)),
             // Intern through the dictionary's creator cache so equal creator
-            // strings share one `Arc<PrivateCreator>` (docs §1.3), instead of a
+            // strings share one `Arc<PrivateCreator>` (docs), instead of a
             // fresh allocation per parse.
             Some(c) => Ok(Tag::private(
                 group,
@@ -301,7 +305,7 @@ mod tests {
         assert_eq!(Tag::from_u32(0x7FE0_0010), t);
     }
 
-    // §1.2 ordering table -------------------------------------------------
+    // ordering table -------------------------------------------------
 
     #[test]
     fn ordering_public_vs_public() {
@@ -356,7 +360,7 @@ mod tests {
         assert_eq!(hash_of(&p), hash_of(&Tag::from_u32(p.to_u32())));
     }
 
-    // §1.3 string formats --------------------------------------------------
+    // string formats --------------------------------------------------
 
     #[test]
     fn display_formats() {
@@ -435,7 +439,7 @@ mod tests {
 
     #[test]
     fn sorted_collection_is_stable() {
-        // Spec §1.2 ordering (fo-dicom CompareTo): group, then full element,
+        // Spec ordering (fo-dicom CompareTo): group, then full element,
         // then the private creator only when the element ties.
         let mut tags = [
             Tag::private(0x0029, 0x1202, creator("ACME")),
@@ -483,7 +487,7 @@ mod coverage_tests {
 
     #[test]
     fn parsing_the_same_private_creator_is_interned() {
-        // Two parses of the same creator string must share one Arc (§1.3),
+        // Two parses of the same creator string must share one Arc,
         // instead of allocating a fresh PrivateCreator each time.
         let a = Tag::parse("(0029,1010:ACME)").unwrap();
         let b = Tag::parse("(0029,1010:ACME)").unwrap();

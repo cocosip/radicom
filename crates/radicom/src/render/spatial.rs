@@ -1,4 +1,4 @@
-//! Spatial 2D transform for the output stage (REND-11; docs/architecture.md §10).
+//! Spatial 2D transform for the output stage (REND-11).
 //!
 //! Mirrors fo-dicom `SpatialTransform`: scale / rotation (90° steps) / flip_x /
 //! flip_y / pan / reset. Rendering applies rotation first, then flips (fo-dicom
@@ -11,10 +11,15 @@ use super::RawImage;
 /// A spatial 2D transform (fo-dicom `SpatialTransform`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpatialTransform {
+    /// Uniform scale factor applied last; 1.0 leaves the size unchanged.
     pub scale: f64,
+    /// Accumulated rotation in degrees; only 90/180/270 are applied.
     pub rotation: i32,
+    /// Mirror the image horizontally.
     pub flip_x: bool,
+    /// Mirror the image vertically.
     pub flip_y: bool,
+    /// Translation in pixels, applied before scaling.
     pub pan: Point2,
 }
 
@@ -25,6 +30,7 @@ impl Default for SpatialTransform {
 }
 
 impl SpatialTransform {
+    /// The identity transform: unit scale, no rotation, no flips, no pan.
     pub fn new() -> Self {
         SpatialTransform {
             scale: 1.0,

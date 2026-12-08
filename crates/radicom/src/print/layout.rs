@@ -1,4 +1,4 @@
-//! Print layout primitives (PRINT-01; docs/architecture.md §12).
+//! Print layout primitives (PRINT-01).
 //!
 //! The film-layout maths that PRINT-02's `render_to_image` will consume: how an
 //! `ImageDisplayFormat` turns into a grid of image cells, and how a film size
@@ -7,14 +7,17 @@
 
 use crate::error::{DataError, Error};
 
-/// A film's physical size in millimetres (§12.4).
+/// A film's physical size in millimetres.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FilmSize {
+    /// Film width in millimetres.
     pub width_mm: f64,
+    /// Film height in millimetres.
     pub height_mm: f64,
 }
 
 impl FilmSize {
+    /// Builds a film size from width and height in millimetres.
     pub fn new(width_mm: f64, height_mm: f64) -> Self {
         FilmSize {
             width_mm,
@@ -22,9 +25,9 @@ impl FilmSize {
         }
     }
 
-    /// Parses a DICOM film size string (§12.4).
+    /// Parses a DICOM film size string.
     ///
-    /// Recognises the standard named sizes (`8INX10IN`, `A4`, `A3`, ...) and the
+    /// Recognises the standard named sizes (`8INX10IN`, `A4`, `A3`,...) and the
     /// `NNCMXNNCM` form. Returns `None` for an unknown string so the caller can
     /// fall back to a default rather than mis-lay out the film.
     pub fn parse(text: &str) -> Option<FilmSize> {
@@ -71,16 +74,20 @@ impl FilmSize {
     }
 }
 
-/// A rectangular cell in millimetres, origin at the film's top-left (§12.4).
+/// A rectangular cell in millimetres, origin at the film's top-left.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutCell {
+    /// Left edge in millimetres from the film's top-left corner.
     pub x: f64,
+    /// Top edge in millimetres from the film's top-left corner.
     pub y: f64,
+    /// Cell width in millimetres.
     pub width: f64,
+    /// Cell height in millimetres.
     pub height: f64,
 }
 
-/// How images are arranged on the film (§12.4, PS3.3 C.13.3.2).
+/// How images are arranged on the film (PS3.3 C.13.3.2).
 ///
 /// The doc names six forms; `CUSTOM` and `SLIDE`/`SUPERSLIDE` are accepted by
 /// the parser but this round only lays out the three composite forms
@@ -88,7 +95,12 @@ pub struct LayoutCell {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageDisplayFormat {
     /// `STANDARD\C,R`: `columns × rows` equal grid.
-    Standard { columns: u32, rows: u32 },
+    Standard {
+        /// Number of columns.
+        columns: u32,
+        /// Number of rows.
+        rows: u32,
+    },
     /// `ROW\R1,R2,..`: `Ri` cells in the i-th row (row-major).
     Row(Vec<u32>),
     /// `COL\C1,C2,..`: `Ci` cells in the i-th column (column-major).
@@ -103,7 +115,7 @@ pub enum ImageDisplayFormat {
 
 impl ImageDisplayFormat {
     const MAX_CELLS: u64 = 1_000_000;
-    /// Parses a DICOM `ImageDisplayFormat` string (§12.4).
+    /// Parses a DICOM `ImageDisplayFormat` string.
     pub fn parse(text: &str) -> Result<ImageDisplayFormat, Error> {
         let text = text.trim();
         let (kind, rest) = match text.split_once('\\') {
@@ -149,7 +161,7 @@ impl ImageDisplayFormat {
     }
 
     /// Computes each cell's rectangle on `film`, inset by `margin` mm on every
-    /// side (§12.4). `STANDARD`/`ROW`/`COL` are laid out; `SLIDE`, `SUPERSLIDE`
+    /// side. `STANDARD`/`ROW`/`COL` are laid out; `SLIDE`, `SUPERSLIDE`
     /// and `CUSTOM` return an empty list (no closed-form grid this round).
     pub fn layout(&self, film: FilmSize, margin: f64) -> Vec<LayoutCell> {
         let left = margin;

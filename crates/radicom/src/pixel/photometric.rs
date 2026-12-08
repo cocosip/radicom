@@ -1,4 +1,4 @@
-//! Photometric interpretation values (PIX-01; docs/architecture.md §9).
+//! Photometric interpretation values (PIX-01).
 //!
 //! Only the well-known values are typed; anything else round-trips as the
 //! raw string so unknown vendor values never fail a read.
@@ -10,41 +10,66 @@ use crate::model::vr::Vr;
 /// How the samples of a pixel map to colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PhotometricInterpretation {
+    /// MONOCHROME1: the minimum sample value is displayed as white.
     Monochrome1,
+    /// MONOCHROME2: the minimum sample value is displayed as black.
     Monochrome2,
+    /// PALETTE COLOR: samples index the palette LUTs.
     PaletteColor,
+    /// RGB: interleaved red, green and blue samples.
     Rgb,
+    /// YBR_FULL: YCbCr with no chroma subsampling.
     YbrFull,
+    /// YBR_FULL_422: YCbCr with horizontally halved chroma.
     YbrFull422,
+    /// YBR_PARTIAL_422: partial-range YCbCr with horizontally halved chroma.
     YbrPartial422,
+    /// YBR_PARTIAL_420: partial-range YCbCr with chroma halved in both dimensions.
     YbrPartial420,
+    /// YBR_ICT: YCbCr with no chroma subsampling.
     YbrIct,
+    /// YBR_RCT: YCbCr with no chroma subsampling.
     YbrRct,
+    /// HSV: hue, saturation and value samples; no colour-space descriptor.
     Hsv,
+    /// ARGB: alpha, red, green and blue samples; no colour-space descriptor.
     Argb,
+    /// CMYK: cyan, magenta, yellow and black samples; no colour-space descriptor.
     Cmyk,
+    /// A value this crate does not type; callers keep the raw string.
     Other,
 }
 
-/// Colour space category (REND-06 / docs §6; fo-dicom `ColorSpace.Type`).
+/// Colour space category (REND-06 / docs; fo-dicom `ColorSpace.Type`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ColorSpaceType {
+    /// Single-bit samples.
     OneBit,
+    /// Single-sample gray.
     Grayscale,
+    /// Palette-indexed samples.
     Indexed,
+    /// Three-component RGB.
     Rgb,
+    /// Three-component BGR.
     Bgr,
+    /// Four-component RGBA.
     Rgba,
+    /// Three-component YCbCr.
     YCbCr,
 }
 
 /// A colour-space descriptor: category, component count and per-component
-/// `(horizontal, vertical)` chroma subsampling factors (REND-06 / docs §6;
+/// `(horizontal, vertical)` chroma subsampling factors (REND-06 / docs;
 /// fo-dicom `ColorSpace`). Components without chroma subsampling use `(1, 1)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ColorSpace {
+    /// Category of the colour space.
     pub kind: ColorSpaceType,
+    /// Number of samples per pixel.
     pub components: u8,
+    /// Per-component `(horizontal, vertical)` chroma subsampling factors;
+    /// `(1, 1)` means the component is not downsampled.
     pub subsampling: [(u8, u8); 3],
 }
 
@@ -133,7 +158,7 @@ impl PhotometricInterpretation {
         )
     }
 
-    /// The colour-space descriptor for this PI (REND-06 / docs §6). `None` for
+    /// The colour-space descriptor for this PI (REND-06 / docs). `None` for
     /// colour spaces without a documented descriptor (HSV/ARGB/CMYK/Other).
     pub fn color_space(self) -> Option<ColorSpace> {
         use ColorSpaceType::*;
@@ -165,7 +190,7 @@ impl PhotometricInterpretation {
     }
 
     /// Infers the photometric interpretation for legacy (ACR-NEMA) files whose
-    /// `(0028,0004)` is absent (docs §1.1 / REND-05 `PixelDataFactory`): a palette
+    /// `(0028,0004)` is absent (docs / REND-05 `PixelDataFactory`): a palette
     /// LUT (`(0028,1101/1102/1103)`) with ≤1 sample ⇒ PALETTE COLOR, other
     /// single-sample data ⇒ MONOCHROME2, and multi-sample data ⇒ RGB.
     pub fn infer_from_dataset(dataset: &Dataset) -> Self {

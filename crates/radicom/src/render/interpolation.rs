@@ -1,5 +1,4 @@
-//! 2D rescaling: bilinear and nearest-neighbour interpolation (REND-06;
-//! docs/architecture.md §10).
+//! 2D rescaling: bilinear and nearest-neighbour interpolation (REND-06).
 //!
 //! Mirrors fo-dicom `Imaging/Algorithms`: bilinear for grayscale (any integer
 //! sample type) and 24-bit colour, nearest-neighbour for 1-bit. Both map output
@@ -190,6 +189,7 @@ fn ratio(input: usize, output: usize) -> f64 {
 
 /// Converts an `f64` back to the sample type, truncating like fo-dicom's casts.
 pub trait FromF64Clamped {
+    /// Converts `value`, clamped to the sample type's range, into the sample type.
     fn from_f64_clamped(value: f64) -> Self;
 }
 
@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     fn nearest_neighbor_downscale_picks_source_pixels() {
-        // 4x1 → 2x1 picks input[0] and input[2] (round-to-nearest of 0 and 2*1.5=3→… )
+        // 4x1 → 2x1 picks input[0] and input[2] (round-to-nearest of 0 and 2*1.5=3→…)
         let input: Vec<u8> = vec![10, 20, 30, 40];
         let out = nearest_grayscale(&input, 4, 1, 2, 1);
         assert_eq!(out.len(), 2);

@@ -64,8 +64,11 @@ impl From<&str> for RegexPattern {
 /// Which end(s) to trim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrimPosition {
+    /// Trim from the start of the value.
     Start,
+    /// Trim from the end of the value.
     End,
+    /// Trim from both ends.
     Both,
 }
 
@@ -98,7 +101,9 @@ pub enum TransformRule {
     /// Split on any of `separators` and re-join with a format string where `{0}`
     /// is replaced by the joined components (`format` is a plain template).
     SplitFormat(Tag, Vec<char>, String),
+    /// Upper-case the value of `(tag)`.
     ToUpper(Tag),
+    /// Lower-case the value of `(tag)`.
     ToLower(Tag),
     /// Generate a fresh UID for `(tag)`.
     GenerateUid(Tag),
@@ -305,20 +310,25 @@ impl TransformRule {
 /// `DicomTransformRuleSet`).
 #[derive(Debug, Clone, Default)]
 pub struct TransformRuleSet {
+    /// Match conditions; when set, the rules run only for matching datasets.
     pub conditions: Option<MatchRuleSet>,
+    /// The rules applied in order when the conditions hold.
     pub rules: Vec<TransformRule>,
 }
 
 impl TransformRuleSet {
+    /// An empty rule set with no conditions.
     pub fn new() -> Self {
         TransformRuleSet::default()
     }
 
+    /// Adds the match conditions the rules run under.
     pub fn with_condition(mut self, conditions: MatchRuleSet) -> Self {
         self.conditions = Some(conditions);
         self
     }
 
+    /// Appends one rule to the set.
     pub fn with(mut self, rule: TransformRule) -> Self {
         self.rules.push(rule);
         self

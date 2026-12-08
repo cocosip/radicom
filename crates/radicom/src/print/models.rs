@@ -1,4 +1,4 @@
-//! Printing data models (PRINT-01; docs/architecture.md §12).
+//! Printing data models (PRINT-01).
 //!
 //! `FilmSession`, `FilmBox` and `ImageBox` wrap a `Dataset` each, exposing the
 //! common attributes and the film-box layout maths. They are the document model
@@ -13,7 +13,7 @@ use crate::model::vr::Vr;
 use crate::print::layout::{FilmSize, ImageDisplayFormat, LayoutCell};
 use crate::print::presentation_lut::{PresentationLut, PresentationLutShape};
 
-/// Tags used by the print data model (§12.4).
+/// Tags used by the print data model.
 pub mod tags {
     use crate::model::tag::Tag;
 
@@ -117,7 +117,7 @@ impl FilmOrientation {
     }
 }
 
-/// A print film session (§12.4): film destination/label/medium/priority/copies.
+/// A print film session: film destination/label/medium/priority/copies.
 ///
 /// A session also owns the Presentation LUT SOP instances created for it
 /// (`fo-dicom FilmSession.CreatePresentationLut`), so a film box can reference
@@ -129,6 +129,7 @@ pub struct FilmSession {
 }
 
 impl FilmSession {
+    /// Creates a session with a fresh Basic Film Session SOP instance.
     pub fn new() -> Self {
         let mut dataset = Dataset::new();
         // A film session is a Basic Film Session SOP instance (PS3.3 C.13.2): a
@@ -142,6 +143,7 @@ impl FilmSession {
         }
     }
 
+    /// Wraps an existing dataset as a film session.
     pub fn from_dataset(dataset: Dataset) -> Self {
         FilmSession {
             dataset,
@@ -149,6 +151,7 @@ impl FilmSession {
         }
     }
 
+    /// The session's dataset.
     pub fn dataset(&self) -> &Dataset {
         &self.dataset
     }
@@ -159,45 +162,55 @@ impl FilmSession {
         self.dataset
     }
 
+    /// Sets the Number of Copies (`(2000,0010)`).
     pub fn set_copies(&mut self, copies: u16) {
         self.dataset.insert_value(tags::NUMBER_OF_COPIES, copies);
     }
 
+    /// Number of Copies (`(2000,0010)`); `None` when absent.
     pub fn copies(&self) -> Option<u16> {
         self.dataset.try_get(tags::NUMBER_OF_COPIES)
     }
 
+    /// Sets the Film Session Label (`(2000,0050)`).
     pub fn set_label(&mut self, label: impl Into<String>) {
         self.dataset
             .insert_str(tags::FILM_SESSION_LABEL, Vr::Lo, label);
     }
 
+    /// Film Session Label (`(2000,0050)`), when present.
     pub fn label(&self) -> Option<String> {
         self.dataset.try_get_str(tags::FILM_SESSION_LABEL)
     }
 
+    /// Sets the Print Priority (`(2000,0020)`).
     pub fn set_priority(&mut self, priority: impl Into<String>) {
         self.dataset
             .insert_str(tags::PRINT_PRIORITY, Vr::Cs, priority);
     }
 
+    /// Print Priority (`(2000,0020)`), when present.
     pub fn priority(&self) -> Option<String> {
         self.dataset.try_get_str(tags::PRINT_PRIORITY)
     }
 
+    /// Sets the Medium Type (`(2000,0030)`).
     pub fn set_medium_type(&mut self, medium: impl Into<String>) {
         self.dataset.insert_str(tags::MEDIUM_TYPE, Vr::Cs, medium);
     }
 
+    /// Medium Type (`(2000,0030)`), when present.
     pub fn medium_type(&self) -> Option<String> {
         self.dataset.try_get_str(tags::MEDIUM_TYPE)
     }
 
+    /// Sets the Film Destination (`(2000,0040)`).
     pub fn set_destination(&mut self, destination: impl Into<String>) {
         self.dataset
             .insert_str(tags::FILM_DESTINATION, Vr::Cs, destination);
     }
 
+    /// Film Destination (`(2000,0040)`), when present.
     pub fn destination(&self) -> Option<String> {
         self.dataset.try_get_str(tags::FILM_DESTINATION)
     }
@@ -234,6 +247,7 @@ impl FilmSession {
         self.dataset.try_get_str(tags::SOP_CLASS_UID)
     }
 
+    /// Sets the SOP Class UID (`(0008,0016)`).
     pub fn set_sop_class_uid(&mut self, uid: impl Into<String>) {
         self.dataset.insert_str(tags::SOP_CLASS_UID, Vr::Ui, uid);
     }
@@ -243,6 +257,7 @@ impl FilmSession {
         self.dataset.try_get_str(tags::SOP_INSTANCE_UID)
     }
 
+    /// Sets the SOP Instance UID (`(0008,0018)`).
     pub fn set_sop_instance_uid(&mut self, uid: impl Into<String>) {
         self.dataset.insert_str(tags::SOP_INSTANCE_UID, Vr::Ui, uid);
     }
@@ -263,7 +278,7 @@ impl Default for FilmSession {
     }
 }
 
-/// A film box (§12.4): one film's display format and print attributes.
+/// A film box: one film's display format and print attributes.
 ///
 /// The film box dataset carries only *references* to its Image Box SOP
 /// instances (`(2010,0510)`); the image boxes themselves are separate SOP
@@ -275,6 +290,7 @@ pub struct FilmBox {
 }
 
 impl FilmBox {
+    /// Creates an empty film box.
     pub fn new() -> Self {
         FilmBox {
             dataset: Dataset::new(),
@@ -282,6 +298,7 @@ impl FilmBox {
         }
     }
 
+    /// Wraps an existing dataset as a film box.
     pub fn from_dataset(dataset: Dataset) -> Self {
         FilmBox {
             dataset,
@@ -289,6 +306,7 @@ impl FilmBox {
         }
     }
 
+    /// The film box's dataset.
     pub fn dataset(&self) -> &Dataset {
         &self.dataset
     }
@@ -351,7 +369,7 @@ impl FilmBox {
         }
     }
 
-    /// Sets the display format string and validates it parses (§12.4).
+    /// Sets the display format string and validates it parses.
     pub fn set_image_display_format(&mut self, format: impl Into<String>) -> Result<(), Error> {
         let text = format.into();
         ImageDisplayFormat::parse(&text)?;
@@ -369,7 +387,7 @@ impl FilmBox {
             .and_then(|text| ImageDisplayFormat::parse(&text).ok())
     }
 
-    /// Sets the film size string and validates it parses (§12.4).
+    /// Sets the film size string and validates it parses.
     pub fn set_film_size(&mut self, size: impl Into<String>) -> Result<(), Error> {
         let text = size.into();
         if FilmSize::parse(&text).is_none() {
@@ -408,11 +426,13 @@ impl FilmBox {
             .unwrap_or_default()
     }
 
+    /// Sets Trim (`(2010,0140)`) as the CS value `YES` or `NO`.
     pub fn set_trim(&mut self, trim: bool) {
         self.dataset
             .insert_str(tags::TRIM, Vr::Cs, if trim { "YES" } else { "NO" });
     }
 
+    /// True when Trim (`(2010,0140)`) is `YES`.
     pub fn trim(&self) -> bool {
         self.dataset.try_get_str(tags::TRIM).as_deref() == Some("YES")
     }
@@ -425,6 +445,7 @@ impl FilmBox {
         self.dataset.insert_str(tags::SMOOTHING_TYPE, Vr::Cs, value);
     }
 
+    /// The film box's Smoothing Type (`(2010,0080)`), when present.
     pub fn smoothing_type(&self) -> Option<String> {
         self.dataset.try_get_str(tags::SMOOTHING_TYPE)
     }
@@ -436,6 +457,7 @@ impl FilmBox {
         self.dataset.insert_str(tags::BORDER_DENSITY, Vr::Cs, value);
     }
 
+    /// Border Density (`(2010,0100)`), when present.
     pub fn border_density(&self) -> Option<String> {
         self.dataset.try_get_str(tags::BORDER_DENSITY)
     }
@@ -448,6 +470,7 @@ impl FilmBox {
             .insert_str(tags::EMPTY_IMAGE_DENSITY, Vr::Cs, value);
     }
 
+    /// Empty Image Density (`(2010,0110)`), when present.
     pub fn empty_image_density(&self) -> Option<String> {
         self.dataset.try_get_str(tags::EMPTY_IMAGE_DENSITY)
     }
@@ -457,6 +480,7 @@ impl FilmBox {
         self.dataset.insert_value(tags::MIN_DENSITY, value);
     }
 
+    /// Min Density (`(2010,0120)`) in hundredths of optical density.
     pub fn min_density(&self) -> Option<u16> {
         self.dataset.try_get(tags::MIN_DENSITY)
     }
@@ -466,6 +490,7 @@ impl FilmBox {
         self.dataset.insert_value(tags::MAX_DENSITY, value);
     }
 
+    /// Max Density (`(2010,0130)`) in hundredths of optical density.
     pub fn max_density(&self) -> Option<u16> {
         self.dataset.try_get(tags::MAX_DENSITY)
     }
@@ -492,6 +517,7 @@ impl FilmBox {
         self.dataset.insert_value(tags::ILLUMINATION, value);
     }
 
+    /// Illumination (`(2010,015E)`), when present.
     pub fn illumination(&self) -> Option<u16> {
         self.dataset.try_get(tags::ILLUMINATION)
     }
@@ -502,6 +528,7 @@ impl FilmBox {
             .insert_value(tags::REFLECTED_AMBIENT_LIGHT, value);
     }
 
+    /// Reflected Ambient Light (`(2010,0160)`), when present.
     pub fn reflected_ambient_light(&self) -> Option<u16> {
         self.dataset.try_get(tags::REFLECTED_AMBIENT_LIGHT)
     }
@@ -512,11 +539,12 @@ impl FilmBox {
             .insert_str(tags::REQUESTED_RESOLUTION_ID, Vr::Cs, value);
     }
 
+    /// Requested Resolution ID (`(2020,0050)`), when present.
     pub fn requested_resolution_id(&self) -> Option<String> {
         self.dataset.try_get_str(tags::REQUESTED_RESOLUTION_ID)
     }
 
-    /// Lays out this film's image cells, inset by `margin` mm (§12.4).
+    /// Lays out this film's image cells, inset by `margin` mm.
     ///
     /// Returns an empty vector when the display format or film size is missing
     /// or unparseable, rather than guessing a grid. The grid is laid out on the
@@ -569,7 +597,7 @@ impl FilmBox {
     }
 
     /// Initialises the ReferencedImageBoxSequence with `count` Basic Grayscale
-    /// Image Box SOP instances numbered 1..=count (§12.4, `initialize`).
+    /// Image Box SOP instances numbered 1..=count (`initialize`).
     pub fn initialize_image_boxes(&mut self, count: u32) {
         self.image_boxes.clear();
         self.dataset
@@ -683,7 +711,7 @@ impl Default for FilmBox {
     }
 }
 
-/// An image box (§12.4): a cell's position, polarity and image payload.
+/// An image box: a cell's position, polarity and image payload.
 #[derive(Debug, Clone)]
 pub struct ImageBox {
     dataset: Dataset,
@@ -709,10 +737,12 @@ impl ImageBox {
         }
     }
 
+    /// Wraps an existing dataset as an image box.
     pub fn from_dataset(dataset: Dataset) -> Self {
         ImageBox { dataset }
     }
 
+    /// The image box's dataset.
     pub fn dataset(&self) -> &Dataset {
         &self.dataset
     }
@@ -722,6 +752,7 @@ impl ImageBox {
         self.dataset.try_get_str(tags::SOP_CLASS_UID)
     }
 
+    /// Sets the SOP Class UID (`(0008,0016)`).
     pub fn set_sop_class_uid(&mut self, uid: impl Into<String>) {
         self.dataset.insert_str(tags::SOP_CLASS_UID, Vr::Ui, uid);
     }
@@ -731,6 +762,7 @@ impl ImageBox {
         self.dataset.try_get_str(tags::SOP_INSTANCE_UID)
     }
 
+    /// Sets the SOP Instance UID (`(0008,0018)`).
     pub fn set_sop_instance_uid(&mut self, uid: impl Into<String>) {
         self.dataset.insert_str(tags::SOP_INSTANCE_UID, Vr::Ui, uid);
     }
@@ -745,7 +777,7 @@ impl ImageBox {
                 .is_some()
     }
 
-    /// Switches this box between Basic Grayscale and Basic Color (§12.4).
+    /// Switches this box between Basic Grayscale and Basic Color.
     pub fn set_color(&mut self, color: bool) {
         self.set_sop_class_uid(Self::sop_class_for(color));
     }
@@ -760,20 +792,23 @@ impl ImageBox {
         }
     }
 
+    /// Image Position (`(2020,0010)`), the 1-based cell index.
     pub fn position(&self) -> Option<u16> {
         self.dataset.try_get(tags::IMAGE_POSITION)
     }
 
+    /// Sets the Image Position (`(2020,0010)`).
     pub fn set_position(&mut self, position: u16) {
         self.dataset.insert_value(tags::IMAGE_POSITION, position);
     }
 
-    /// Polarity `NORMAL` (default) or `REVERSE` (§12.4).
+    /// Polarity `NORMAL` (default) or `REVERSE`.
     pub fn polarity(&self) -> bool {
         // true = reversed
         self.dataset.try_get_str(tags::POLARITY).as_deref() == Some("REVERSE")
     }
 
+    /// Sets Polarity (`(2020,0020)`) to `REVERSE` or `NORMAL`.
     pub fn set_polarity(&mut self, reverse: bool) {
         self.dataset.insert_str(
             tags::POLARITY,
@@ -782,11 +817,13 @@ impl ImageBox {
         );
     }
 
+    /// Sets the Magnification Type (`(2010,0060)`), overriding the film box value.
     pub fn set_magnification_type(&mut self, value: impl Into<String>) {
         self.dataset
             .insert_str(tags::MAGNIFICATION_TYPE, Vr::Cs, value);
     }
 
+    /// This box's Magnification Type (`(2010,0060)`), when present.
     pub fn magnification_type(&self) -> Option<String> {
         self.dataset.try_get_str(tags::MAGNIFICATION_TYPE)
     }
@@ -797,10 +834,12 @@ impl ImageBox {
         self.dataset.insert_str(tags::SMOOTHING_TYPE, Vr::Cs, value);
     }
 
+    /// This box's Smoothing Type (`(2010,0080)`), when present.
     pub fn smoothing_type(&self) -> Option<String> {
         self.dataset.try_get_str(tags::SMOOTHING_TYPE)
     }
 
+    /// Sets the Requested Image Size (`(2020,0030)`) in millimetres, as a DS.
     pub fn set_requested_image_size(&mut self, value: f64) {
         // Reuse the shared DS formatter: `f64::to_string` can exceed the 16-byte
         // DS limit or use a lower-case exponent (PR-C-07).
@@ -811,6 +850,7 @@ impl ImageBox {
         );
     }
 
+    /// Requested Image Size (`(2020,0030)`) in millimetres, when present.
     pub fn requested_image_size(&self) -> Option<f64> {
         self.dataset
             .try_get_str(tags::REQUESTED_IMAGE_SIZE)

@@ -1,10 +1,10 @@
-//! Character set handling (ENC-01..04; docs/architecture.md §4).
+//! Character set handling (ENC-01..04).
 //!
 //! Maps Specific Character Set terms to encodings, handles ISO 2022
 //! escape-sequence switching on decode, and per-segment fallback encoding
 //! with escape injection on encode.
 //!
-//! Known limit: ISO 2022 IR 159 (JIS X 0212, `ESC $ ( D`) has no encoding table
+//! Known limit: ISO 2022 IR 159 (JIS X 0212, `ESC $ (D`) has no encoding table
 //! in `encoding_rs`. Its bytes decode to replacement characters (`U+FFFD`)
 //! rather than being silently mis-decoded as ASCII.
 
@@ -14,7 +14,7 @@ use once_cell::sync::Lazy;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-/// The built-in term → encoding table (docs/architecture.md §4). ISO 2022 extended
+/// The built-in term → encoding table. ISO 2022 extended
 /// terms decode their base encoding; escape switching is handled by
 /// [`decode_multi_charset`].
 static BUILTINS: &[(&str, &str)] = &[
@@ -49,7 +49,7 @@ static BUILTINS: &[(&str, &str)] = &[
     ("ISO 2022 IR 148", "iso-8859-9"),
     ("ISO 2022 IR 149", "EUC-KR"),
     // JIS X 0212 has no `encoding_rs` table; this base only applies when the
-    // term governs untagged bytes (the `ESC $ ( D` escape decodes to U+FFFD).
+    // term governs untagged bytes (the `ESC $ (D` escape decodes to U+FFFD).
     ("ISO 2022 IR 159", "ISO-2022-JP"),
     ("ISO 2022 IR 166", "windows-874"),
     ("ISO 2022 GBK", "GBK"),
@@ -80,7 +80,7 @@ fn normalize_term(term: &str) -> String {
 }
 
 /// Calls `f` with the normalized term, using a small stack buffer for the
-/// common short ASCII case so a charset switch does not allocate (review §2.13).
+/// common short ASCII case so a charset switch does not allocate (review).
 fn with_normalized_term<R>(term: &str, f: impl FnOnce(&str) -> R) -> R {
     let mut buffer = [0u8; 32];
     let mut len = 0usize;
@@ -126,7 +126,7 @@ pub fn register_charset(term: &str, encoding_name: &str) -> Result<(), Error> {
 /// ponytail: every call takes the registry read lock. Parsing only pays this on
 /// a charset switch (the builder caches), so the cost is confined to the write
 /// path; a thread-local term→encoding cache would remove it if that ever shows up
-/// in a profile (review §2.13). The normalized term no longer allocates for short
+/// in a profile (review). The normalized term no longer allocates for short
 /// ASCII labels.
 pub fn charset_encoding(term: &str) -> &'static Encoding {
     ensure_registry();
@@ -229,7 +229,7 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
     // ISO-2022-JP is stateful). Stripping the escapes and decoding the bare JIS
     // bytes would yield ASCII garbage, so hand the whole run to the stateful
     // decoder, which handles the ESC $"B"/$@/$(B/(J/(I switches itself. A run
-    // that designates another graphic set (ESC - A for ISO 2022 IR 100, ...)
+    // that designates another graphic set (ESC - A for ISO 2022 IR 100,...)
     // cannot go to that decoder: it does not know the designator and would
     // decode the alternate's bytes as replacement characters, so those runs take
     // the per-segment path like every other multi-charset value.
@@ -263,7 +263,7 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
             out.push_str(&enc.decode(&input).0);
             return;
         }
-        // ISO 2022 IR 13: ESC ( I / ESC ) I put JIS X 0201 katakana in G0/G1.
+        // ISO 2022 IR 13: ESC (I / ESC) I put JIS X 0201 katakana in G0/G1.
         // The 7-bit GL codes 0x21-0x5F are the half-width katakana (63 positions,
         // Shift_JIS 0xA1-0xDF); Shift_JIS decodes them from that 8-bit form.
         //
@@ -287,7 +287,7 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
             return;
         }
         // ISO 2022 IR 149: 7-bit double bytes (the GL graphics 0x21-0x7E) after
-        // `ESC $ ) C` must be shifted to their EUC-KR 8-bit form. Bytes already
+        // `ESC $) C` must be shifted to their EUC-KR 8-bit form. Bytes already
         // in 8-bit form (mixed encodings) pass through unchanged, and spaces or
         // controls are never shifted (bit 7 applies to graphic bytes only).
         if korean && !slice.iter().any(|b| *b >= 0x80) {
@@ -387,10 +387,10 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
 }
 
 /// Whether every ISO 2022 designator in `bytes` is one the stateful
-/// ISO-2022-JP decoder handles by itself (ESC ( B/(J/(I, ESC $ @/B/(D).
+/// ISO-2022-JP decoder handles by itself (ESC (B/(J/(I, ESC $ @/B/(D).
 ///
 /// A run that designates another graphic set (ESC - A for ISO 2022 IR 100, ESC
-/// $ ) C for IR 149, ...) must go through the per-segment path instead.
+/// $) C for IR 149,...) must go through the per-segment path instead.
 fn jis_decoder_handles_designators(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
@@ -425,7 +425,7 @@ fn escape_sequence_len(bytes: &[u8], i: usize) -> Option<usize> {
         _ => return None,
     }
     match rest.get(1)? {
-        // 4-byte multibyte designators: ESC $ ( X, ESC $ ) X
+        // 4-byte multibyte designators: ESC $ (X, ESC $) X
         b'$' => match rest.get(2) {
             Some(b'(') | Some(b')') => {
                 if rest.len() >= 4 {
@@ -442,7 +442,7 @@ fn escape_sequence_len(bytes: &[u8], i: usize) -> Option<usize> {
                 }
             }
         },
-        // 3-byte designators: ESC ( X, ESC ) X, ESC - X
+        // 3-byte designators: ESC (X, ESC) X, ESC - X
         b'(' | b')' | b'-' => {
             if rest.len() >= 3 {
                 Some(3)
@@ -454,7 +454,7 @@ fn escape_sequence_len(bytes: &[u8], i: usize) -> Option<usize> {
     }
 }
 
-/// Maps an ISO 2022 designator to its encoding (spec §4 mapping table).
+/// Maps an ISO 2022 designator to its encoding (spec mapping table).
 fn encoding_for_escape(seq: &[u8]) -> Option<&'static Encoding> {
     if seq.first() != Some(&0x1B) {
         return None;
@@ -548,7 +548,7 @@ pub fn encode_multi_charset_with(
 }
 
 /// [`encode_multi_charset_with`] plus `strict_ascii`: when set, any non-7-bit
-/// byte produced by the *first* encoding is replaced with `?`, matching .NET
+/// byte produced by the *first* encoding is replaced with `?`, matching.NET
 /// `Encoding.ASCII` for an explicit ISO_IR 6 / ISO 2022 IR 6 declaration. The
 /// fallback alternates are untouched, so a JIS/GBK segment still round-trips.
 pub(crate) fn encode_multi_charset_with_strict(
@@ -783,7 +783,7 @@ pub(crate) fn is_strict_ascii_term(term: &str) -> bool {
     matches!(normalize_term(term).as_str(), "ISOIR6" | "ISO2022IR6")
 }
 
-/// The ISO 2022 escape prefix switching into `enc` (spec §4 table).
+/// The ISO 2022 escape prefix switching into `enc` (spec table).
 fn escape_for_encoding(enc: &'static Encoding) -> Option<&'static [u8]> {
     match enc.name() {
         "windows-1252" => Some(b"\x1B-A"),
@@ -798,7 +798,7 @@ fn escape_for_encoding(enc: &'static Encoding) -> Option<&'static [u8]> {
         "windows-874" => Some(b"\x1B-T"),
         // Shift_JIS only reaches this path as the ISO 2022 IR 13 alternative:
         // its non-ASCII half-width bytes are G1 katakana, so the designation is
-        // ESC ) I (PS3.5 §6.1.2.3 Note 3: IR 13 is the G1 element). ESC ( J
+        // ESC) I (PS3.5 Note 3: IR 13 is the G1 element). ESC (J
         // designates IR 14 romaji as G0 and must not carry katakana bytes.
         "Shift_JIS" => Some(b"\x1B)I"),
         // ISO-2022-JP emits its own switches, including any leading ASCII run.
@@ -819,7 +819,7 @@ mod tests {
     #[test]
     fn ir13_uses_the_katakana_designator() {
         // PS3.5 §6.1.2.3 Note 3: IR 13 is the G1 element (katakana), so the
-        // designation is ESC ) I; ESC ( J designates IR 14 romaji as G0.
+        // designation is ESC) I; ESC (J designates IR 14 romaji as G0.
         assert_eq!(
             iso2022_designator_for_term("ISO 2022 IR 13"),
             Some(&b"\x1B)I"[..]),
@@ -832,11 +832,11 @@ mod tests {
         let bytes = encode_multi_charset(text, latin1, &[katakana], false);
         assert!(
             bytes.windows(3).any(|w| w == b"\x1B)I"),
-            "expected the ESC ) I designation: {bytes:02X?}"
+            "expected the ESC) I designation: {bytes:02X?}"
         );
         assert!(
             !bytes.windows(3).any(|w| w == b"\x1B(J"),
-            "ESC ( J would label the katakana bytes as romaji: {bytes:02X?}"
+            "ESC (J would label the katakana bytes as romaji: {bytes:02X?}"
         );
         assert_eq!(
             decode_multi_charset(&bytes, latin1, false),
@@ -884,7 +884,7 @@ mod tests {
 
     #[test]
     fn decode_iso2022jp_keeps_escape_switching() {
-        // JIS X 0208 "あ" as ESC $ B 0x24 0x22, then ESC ( B back to ASCII.
+        // JIS X 0208 "あ" as ESC $ B 0x24 0x22, then ESC (B back to ASCII.
         let base = charset_encoding("ISO 2022 IR 87");
         let bytes = [0x1Bu8, 0x24, 0x42, 0x24, 0x22, 0x1B, 0x28, 0x42];
         let out = decode_multi_charset(&bytes, base, false);
@@ -944,7 +944,7 @@ mod tests {
 
     #[test]
     fn decode_iso2022kr_shifts_double_bytes_to_euc() {
-        // "가" = KS X 1001 0x30 0x21 (7-bit), wrapped in ESC $ ) C ... ESC ( B
+        // "가" = KS X 1001 0x30 0x21 (7-bit), wrapped in ESC $) C... ESC (B
         let base = charset_encoding("ISO 2022 IR 149");
         let bytes = [0x1Bu8, 0x24, 0x29, 0x43, 0x30, 0x21, 0x1B, 0x28, 0x42];
         let out = decode_multi_charset(&bytes, base, false);
@@ -957,7 +957,7 @@ mod tests {
     #[test]
     fn decode_iso2022kr_mixed_with_ascii() {
         let base = charset_encoding("ISO 2022 IR 149");
-        // "A" + ESC $ ) C 가(0x30 0x21) + ESC ( B + "B"
+        // "A" + ESC $) C 가(0x30 0x21) + ESC (B + "B"
         let bytes = [
             0x41, 0x1B, 0x24, 0x29, 0x43, 0x30, 0x21, 0x1B, 0x28, 0x42, 0x42,
         ];
@@ -1034,7 +1034,7 @@ mod tests {
 
     #[test]
     fn mixed_8bit_korean_and_delimiters_decode_per_fragment() {
-        // chrI2.dcm shape: ESC $ ) C 洪 ^ ESC $ ) C 홍; the 8-bit bytes must
+        // chrI2.dcm shape: ESC $) C 洪 ^ ESC $) C 홍; the 8-bit bytes must
         // pass through and the delimiter must reset to the base encoding
         let base = charset_encoding("ISO_IR 6");
         let bytes = [
@@ -1101,10 +1101,10 @@ mod tests {
     #[test]
     fn iso2022_ir13_katakana_designators_decode() {
         let first = charset_encoding("ISO_IR 6");
-        // ESC ) I designates JIS X 0201 katakana into G1; the 7-bit GL bytes
+        // ESC) I designates JIS X 0201 katakana into G1; the 7-bit GL bytes
         // 0x31 0x32 are ｱ ｲ, not the ASCII punctuation "12".
         assert_eq!(decode_multi_charset(b"\x1B)I\x31\x32", first, false), "ｱｲ");
-        // ESC ( I is the G0 designation of the same set.
+        // ESC (I is the G0 designation of the same set.
         assert_eq!(decode_multi_charset(b"\x1B(I\x31\x32", first, false), "ｱｲ");
         // A reset returns to the first encoding.
         assert_eq!(
@@ -1135,7 +1135,7 @@ mod tests {
 
     #[test]
     fn iso2022_ir159_does_not_decode_silently_as_ascii() {
-        // JIS X 0212 (ESC $ ( D) has no encoding_rs table. The designator must
+        // JIS X 0212 (ESC $ (D) has no encoding_rs table. The designator must
         // not be dropped and its bytes decoded as ASCII punctuation; a
         // replacement character is the honest result.
         let first = charset_encoding("ISO_IR 6");

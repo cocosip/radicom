@@ -1,6 +1,6 @@
 //! radicom — a DICOM processing library for Rust.
 //!
-//! Modeled on fo-dicom (Fellow Oak DICOM). See `docs/` for the design documents.
+//! Modeled on fo-dicom (Fellow Oak DICOM).
 //!
 //! Crate layout (workspace):
 //! - `radicom` (this crate): data model, file IO, pixel data facade, codec
@@ -70,6 +70,8 @@
 //! `radicom-dict`'s `dictionaries/ATTRIBUTION.md`, which every published copy of
 //! that crate carries.
 
+#![deny(missing_docs)]
+
 pub mod dump;
 pub mod encoding;
 pub mod error;
@@ -112,7 +114,7 @@ pub use model::vr::Vr;
 /// [`Uid::parse`] or any API taking an implementation of `Into<String>`.
 ///
 /// Tag constants are inherent associated constants on [`Tag`]
-/// (`Tag::PATIENT_NAME`, `Tag::ROWS`, ...) and need no import.
+/// (`Tag::PATIENT_NAME`, `Tag::ROWS`,...) and need no import.
 pub mod uids {
     pub use radicom_dict::generated::uids::consts::*;
 }

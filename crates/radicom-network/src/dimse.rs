@@ -1,4 +1,4 @@
-//! DIMSE command model and status codes (DIMSE-01; docs/architecture.md §11).
+//! DIMSE command model and status codes (DIMSE-01).
 //!
 //! Commands always travel as Implicit VR Little Endian datasets. This module
 //! builds and parses the command set; the dataset that follows a command is
@@ -15,36 +15,58 @@ use radicom::model::vr::Vr;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-/// Command set tags (§11.3).
+/// Command set tags.
 pub mod tag {
     use radicom::model::tag::Tag;
 
+    /// Command Group Length (`(0000,0000)`).
     pub const COMMAND_GROUP_LENGTH: Tag = Tag::COMMAND_GROUP_LENGTH;
+    /// Affected SOP Class UID (`(0000,0002)`).
     pub const AFFECTED_SOP_CLASS_UID: Tag = Tag::AFFECTED_SOP_CLASS_UID;
+    /// Requested SOP Class UID (`(0000,0003)`).
     pub const REQUESTED_SOP_CLASS_UID: Tag = Tag::REQUESTED_SOP_CLASS_UID;
+    /// Command Field (`(0000,0100)`).
     pub const COMMAND_FIELD: Tag = Tag::COMMAND_FIELD;
+    /// Message ID (`(0000,0110)`).
     pub const MESSAGE_ID: Tag = Tag::MESSAGE_ID;
+    /// Message ID Being Responded To (`(0000,0120)`).
     pub const MESSAGE_ID_BEING_RESPONDED_TO: Tag = Tag::MESSAGE_ID_BEING_RESPONDED_TO;
+    /// Move Destination (`(0000,0600)`).
     pub const MOVE_DESTINATION: Tag = Tag::MOVE_DESTINATION;
+    /// Priority (`(0000,0700)`).
     pub const PRIORITY: Tag = Tag::PRIORITY;
+    /// Command Data Set Type (`(0000,0800)`).
     pub const COMMAND_DATA_SET_TYPE: Tag = Tag::COMMAND_DATA_SET_TYPE;
+    /// Status (`(0000,0900)`).
     pub const STATUS: Tag = Tag::STATUS;
+    /// Error Comment (`(0000,0902)`).
     pub const ERROR_COMMENT: Tag = Tag::ERROR_COMMENT;
+    /// Affected SOP Instance UID (`(0000,1000)`).
     pub const AFFECTED_SOP_INSTANCE_UID: Tag = Tag::AFFECTED_SOP_INSTANCE_UID;
+    /// Requested SOP Instance UID (`(0000,1001)`).
     pub const REQUESTED_SOP_INSTANCE_UID: Tag = Tag::REQUESTED_SOP_INSTANCE_UID;
+    /// Event Type ID (`(0000,1002)`).
     pub const EVENT_TYPE_ID: Tag = Tag::EVENT_TYPE_ID;
+    /// Attribute Identifier List (`(0000,1005)`).
     pub const ATTRIBUTE_IDENTIFIER_LIST: Tag = Tag::ATTRIBUTE_IDENTIFIER_LIST;
+    /// Action Type ID (`(0000,1008)`).
     pub const ACTION_TYPE_ID: Tag = Tag::ACTION_TYPE_ID;
+    /// Number of Remaining Sub-operations (`(0000,1020)`).
     pub const NUMBER_OF_REMAINING_SUBOPERATIONS: Tag = Tag::NUMBER_OF_REMAINING_SUBOPERATIONS;
+    /// Number of Completed Sub-operations (`(0000,1021)`).
     pub const NUMBER_OF_COMPLETED_SUBOPERATIONS: Tag = Tag::NUMBER_OF_COMPLETED_SUBOPERATIONS;
+    /// Number of Failed Sub-operations (`(0000,1022)`).
     pub const NUMBER_OF_FAILED_SUBOPERATIONS: Tag = Tag::NUMBER_OF_FAILED_SUBOPERATIONS;
+    /// Number of Warning Sub-operations (`(0000,1023)`).
     pub const NUMBER_OF_WARNING_SUBOPERATIONS: Tag = Tag::NUMBER_OF_WARNING_SUBOPERATIONS;
+    /// Move Originator Application Entity Title (`(0000,1030)`).
     pub const MOVE_ORIGINATOR_APPLICATION_ENTITY_TITLE: Tag =
         Tag::MOVE_ORIGINATOR_APPLICATION_ENTITY_TITLE;
+    /// Move Originator Message ID (`(0000,1031)`).
     pub const MOVE_ORIGINATOR_MESSAGE_ID: Tag = Tag::MOVE_ORIGINATOR_MESSAGE_ID;
 }
 
-/// `(0000,0800)` value meaning "no dataset follows" (§11.2).
+/// `(0000,0800)` value meaning "no dataset follows".
 pub const NO_DATA_SET: u16 = 0x0101;
 
 /// Priority element values (PS3.7 Table E.1-1): `MEDIUM = 0`, `HIGH = 1`,
@@ -53,12 +75,16 @@ pub const NO_DATA_SET: u16 = 0x0101;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum Priority {
     #[default]
+    /// Medium priority (`0`), the default when no value is sent.
     Medium,
+    /// High priority (`1`).
     High,
+    /// Low priority (`2`).
     Low,
 }
 
 impl Priority {
+    /// The `(0000,0700)` element value for this priority.
     pub fn code(self) -> u16 {
         match self {
             Priority::Medium => 0,
@@ -78,35 +104,59 @@ impl Priority {
     }
 }
 
-/// The 22 command fields (§11.3), requests `bit15 = 0`, responses `bit15 = 1`.
+/// The 22 command fields, requests `bit15 = 0`, responses `bit15 = 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandField {
+    /// C-STORE request (`0x0001`).
     CStoreRq,
+    /// C-STORE response (`0x8001`).
     CStoreRsp,
+    /// C-GET request (`0x0010`).
     CGetRq,
+    /// C-GET response (`0x8010`).
     CGetRsp,
+    /// C-FIND request (`0x0020`).
     CFindRq,
+    /// C-FIND response (`0x8020`).
     CFindRsp,
+    /// C-MOVE request (`0x0021`).
     CMoveRq,
+    /// C-MOVE response (`0x8021`).
     CMoveRsp,
+    /// C-ECHO request (`0x0030`).
     CEchoRq,
+    /// C-ECHO response (`0x8030`).
     CEchoRsp,
+    /// C-CANCEL request (`0x0FFF`).
     CCancelRq,
+    /// N-EVENT-REPORT request (`0x0100`).
     NEventReportRq,
+    /// N-EVENT-REPORT response (`0x8100`).
     NEventReportRsp,
+    /// N-GET request (`0x0110`).
     NGetRq,
+    /// N-GET response (`0x8110`).
     NGetRsp,
+    /// N-SET request (`0x0120`).
     NSetRq,
+    /// N-SET response (`0x8120`).
     NSetRsp,
+    /// N-ACTION request (`0x0130`).
     NActionRq,
+    /// N-ACTION response (`0x8130`).
     NActionRsp,
+    /// N-CREATE request (`0x0140`).
     NCreateRq,
+    /// N-CREATE response (`0x8140`).
     NCreateRsp,
+    /// N-DELETE request (`0x0150`).
     NDeleteRq,
+    /// N-DELETE response (`0x8150`).
     NDeleteRsp,
 }
 
 impl CommandField {
+    /// The `(0000,0100)` value encoding this command.
     pub fn code(self) -> u16 {
         match self {
             CommandField::CStoreRq => 0x0001,
@@ -135,6 +185,7 @@ impl CommandField {
         }
     }
 
+    /// Parses a `(0000,0100)` value; `None` for an unknown command.
     pub fn from_code(code: u16) -> Option<Self> {
         Some(match code {
             0x0001 => CommandField::CStoreRq,
@@ -164,6 +215,7 @@ impl CommandField {
         })
     }
 
+    /// True when bit 15 is clear, i.e. this is a request rather than a response.
     pub fn is_request(self) -> bool {
         self.code() & 0x8000 == 0
     }
@@ -194,35 +246,50 @@ impl CommandField {
     }
 }
 
-/// A DIMSE command message: the typed view of a command dataset (§11.3).
+/// A DIMSE command message: the typed view of a command dataset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Command {
+    /// The `(0000,0100)` command field, always present.
     pub field: CommandField,
     /// `(0000,0002)` for requests, echoed back on responses.
     pub affected_sop_class_uid: Option<String>,
     /// `(0000,0003)`, N-services only.
     pub requested_sop_class_uid: Option<String>,
+    /// `(0000,0110)` Message ID; requests only, answered via `(0000,0120)`.
     pub message_id: u16,
-    /// `(0000,0120)`, responses only.
+    /// `(0000,0120)`; on a response, and on a C-CANCEL request.
     pub message_id_being_responded_to: Option<u16>,
     /// `(0000,0900)`, responses only.
     pub status: Option<u16>,
+    /// `(0000,0902)` Error Comment, truncated to the 64-byte LO limit.
     pub error_comment: Option<String>,
+    /// `(0000,0700)` Priority, written by the four storage/query requests only.
     pub priority: Priority,
     /// True when `(0000,0800)` says no dataset follows.
     pub no_dataset: bool,
+    /// `(0000,0600)` Move Destination, C-MOVE requests only.
     pub move_destination: Option<String>,
+    /// `(0000,1000)` Affected SOP Instance UID; N-services reuse it on responses.
     pub affected_sop_instance_uid: Option<String>,
+    /// `(0000,1001)` Requested SOP Instance UID, N-services only.
     pub requested_sop_instance_uid: Option<String>,
     /// `(0000,1005)` Attribute Identifier List, used by N-GET requests.
     pub attribute_identifier_list: Option<Vec<Tag>>,
+    /// `(0000,1002)` Event Type ID, N-EVENT-REPORT messages.
     pub event_type_id: Option<u16>,
+    /// `(0000,1008)` Action Type ID, N-ACTION messages.
     pub action_type_id: Option<u16>,
+    /// `(0000,1030)` Move Originator AE Title, C-STORE requests from a C-MOVE.
     pub move_originator_ae_title: Option<String>,
+    /// `(0000,1031)` Move Originator Message ID, C-STORE requests from a C-MOVE.
     pub move_originator_message_id: Option<u16>,
+    /// `(0000,1020)` sub-operations still to run, C-GET/C-MOVE responses.
     pub remaining_suboperations: Option<u16>,
+    /// `(0000,1021)` sub-operations completed, C-GET/C-MOVE responses.
     pub completed_suboperations: Option<u16>,
+    /// `(0000,1022)` sub-operations failed, C-GET/C-MOVE responses.
     pub failed_suboperations: Option<u16>,
+    /// `(0000,1023)` sub-operations with warnings, C-GET/C-MOVE responses.
     pub warning_suboperations: Option<u16>,
 }
 
@@ -293,7 +360,7 @@ impl Command {
         Some(out)
     }
 
-    /// Builds the command dataset in wire order (§11.1).
+    /// Builds the command dataset in wire order.
     ///
     /// `(0000,0000)` is not stored here: the writer inserts it when the command
     /// set is encoded, so it can never disagree with the encoded bytes.
@@ -356,7 +423,7 @@ impl Command {
         if let Some(tags) = &self.attribute_identifier_list {
             let mut bytes = Vec::with_capacity(tags.len() * 4);
             for tag in tags {
-                // The dataset buffer is host order in memory (docs §6); the writer
+                // The dataset buffer is host order in memory (docs); the writer
                 // encodes the wire order for the transfer syntax.
                 bytes.extend_from_slice(&tag.group().to_ne_bytes());
                 bytes.extend_from_slice(&tag.element().to_ne_bytes());
@@ -398,7 +465,7 @@ impl Command {
         ds
     }
 
-    /// Encodes this command set directly as Implicit VR Little Endian (§11.1).
+    /// Encodes this command set directly as Implicit VR Little Endian.
     ///
     /// Byte-for-byte what a generic writer produces for [`Command::to_dataset`]
     /// with group lengths kept, but without building the `Dataset` or one
@@ -527,7 +594,7 @@ impl Command {
         Ok(())
     }
 
-    /// Parses a command dataset (§11.2: always Implicit VR Little Endian).
+    /// Parses a command dataset (: always Implicit VR Little Endian).
     pub fn from_dataset(ds: &Dataset) -> Result<Self> {
         let code: u16 = ds
             .get(tag::COMMAND_FIELD)
@@ -660,7 +727,7 @@ fn insert_us(ds: &mut Dataset, tag: Tag, value: u16) -> &mut Dataset {
     ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
         tag,
         Vr::Us,
-        // host order in memory (docs §6), not the wire order
+        // host order in memory (docs), not the wire order
         Arc::new(MemoryBuffer::from(value.to_ne_bytes().to_vec())),
     )))
 }
@@ -703,7 +770,7 @@ fn write_text(out: &mut Vec<u8>, tag: Tag, vr: Vr, text: &str) -> Result<()> {
     write_command_element(out, tag, vr, text.as_bytes())
 }
 
-/// Truncates an error comment to the LO length limit of 64 bytes (§11.4).
+/// Truncates an error comment to the LO length limit of 64 bytes.
 pub fn truncate_lo(comment: &str) -> String {
     const LIMIT: usize = 64;
     if comment.len() <= LIMIT {
@@ -729,13 +796,18 @@ fn ascii_lossy(text: &str) -> String {
         .collect()
 }
 
-/// Classification of a status code (§11.3).
+/// Classification of a status code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusState {
+    /// `0x0000`: the operation completed successfully.
     Success,
+    /// `0xFF00`/`0xFF01`: more responses will follow.
     Pending,
+    /// `0xFE00`: the peer cancelled the operation.
     Cancel,
+    /// `0x0001`, `0x0107`, `0x0116` or the `Bxxx` family: completed with warnings.
     Warning,
+    /// Any other code: the operation failed.
     Failure,
 }
 
@@ -766,15 +838,19 @@ pub enum StatusServiceClass {
     MediaCreation,
 }
 
-/// A status code with its classification and optional comment (§11.3).
+/// A status code with its classification and optional comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
+    /// The numeric status code carried in `(0000,0900)`.
     pub code: u16,
+    /// The classification derived from `code`.
     pub state: StatusState,
+    /// Optional detail the handler supplied when it built the status.
     pub comment: Option<String>,
 }
 
 impl Status {
+    /// A status for `code`, with the classification derived from it.
     pub fn new(code: u16) -> Self {
         Status {
             code,
@@ -783,6 +859,7 @@ impl Status {
         }
     }
 
+    /// A status for `code` carrying `comment` as its detail.
     pub fn with_comment(code: u16, comment: impl Into<String>) -> Self {
         Status {
             code,
@@ -791,10 +868,12 @@ impl Status {
         }
     }
 
+    /// True when this is the success status (`0x0000`).
     pub fn is_success(&self) -> bool {
         self.state == StatusState::Success
     }
 
+    /// True when more responses are expected for this message.
     pub fn is_pending(&self) -> bool {
         self.state == StatusState::Pending
     }
@@ -968,7 +1047,7 @@ fn media_creation_description(code: u16) -> Option<&'static str> {
     })
 }
 
-/// Classifies a status code, resolving mask classes best-match (§11.3).
+/// Classifies a status code, resolving mask classes best-match.
 pub fn classify(code: u16) -> StatusState {
     // exact matches first
     if let Some(state) = exact_state(code) {
@@ -1001,7 +1080,7 @@ fn exact_state(code: u16) -> Option<StatusState> {
     })
 }
 
-/// The generic status codes (§11.3 / PS3.7 Annex C), usable as constants.
+/// The generic status codes (/ PS3.7 Annex C), usable as constants.
 ///
 /// A few numeric codes carry a service-class-specific name: `0xA900` is
 /// "Identifier does not match SOP Class" in Query/Retrieve and "Data Set does
@@ -1009,26 +1088,41 @@ fn exact_state(code: u16) -> Option<StatusState> {
 /// in both. Those shared values are kept as separate, correctly named constants
 /// rather than collapsed into an opaque alias.
 pub mod status {
+    /// Success (`0x0000`), the terminal success status (PS3.7 Annex C).
     pub const SUCCESS: u16 = 0x0000;
+    /// Cancel (`0xFE00`), the reply to C-CANCEL (PS3.7 Annex C).
     pub const CANCEL: u16 = 0xFE00;
+    /// Pending (`0xFF00`): the operation is still running (PS3.7 Annex C).
     pub const PENDING: u16 = 0xFF00;
+    /// Pending with warning (`0xFF01`): more responses follow (PS3.7 Annex C).
     pub const PENDING_WARNING: u16 = 0xFF01;
+    /// Processing failure (`0x0110`), a generic failure (PS3.7 Annex C).
     pub const PROCESSING_FAILURE: u16 = 0x0110;
+    /// "Refused: SOP Class Not Supported" (`0x0122`) (PS3.7 Annex C).
     pub const SOP_CLASS_NOT_SUPPORTED: u16 = 0x0122;
+    /// "Refused: Out of Resources" (`0xA700`), shared by all service classes.
     pub const OUT_OF_RESOURCES: u16 = 0xA700;
+    /// "Unable to process" (`0xC000`), the head of the `Cxxx` failure family.
     pub const UNABLE_TO_PROCESS: u16 = 0xC000;
     /// Query/Retrieve: "Identifier does not match SOP Class" (PS3.7 Annex C).
     pub const IDENTIFIER_DOES_NOT_MATCH_SOP_CLASS: u16 = 0xA900;
     // storage
+    /// Storage: "Refused: Out of Resources" (PS3.7 Annex C).
     pub const STORAGE_FAILURE: u16 = 0xA700;
+    /// Storage: "Refused: Out of Resources", the same value as `STORAGE_FAILURE`.
     pub const STORAGE_OUT_OF_RESOURCES: u16 = 0xA700;
     /// Storage: "Data Set does not match SOP Class" (PS3.7 Annex C).
     pub const STORAGE_DATA_SET_DOES_NOT_MATCH_SOP_CLASS: u16 = 0xA900;
     // query/retrieve
+    /// Query/Retrieve: "Refused: Out of Resources" (PS3.7 Annex C).
     pub const REFUSED_OUT_OF_RESOURCES: u16 = 0xA700;
+    /// Query/Retrieve: "Refused: SOP Class Not Supported" (PS3.7 Annex C).
     pub const REFUSED_SOP_CLASS_NOT_SUPPORTED: u16 = 0x0122;
+    /// Query/Retrieve: the operation was cancelled (PS3.7 Annex C).
     pub const CANCELLED: u16 = 0xFE00;
+    /// Query/Retrieve: "Move Destination unknown" (PS3.7 Annex C).
     pub const MOVE_DESTINATION_UNKNOWN: u16 = 0xA801;
+    /// Query/Retrieve: sub-operations completed with warnings (the `Bxxx` family).
     pub const SUBOPERATIONS_COMPLETED_WITH_WARNINGS: u16 = 0xB000;
     /// No sub-operation succeeded (PS3.4 C-GET/C-MOVE terminal failure).
     pub const UNABLE_TO_PERFORM_SUBOPERATIONS: u16 = 0xA702;
@@ -1037,24 +1131,43 @@ pub mod status {
     /// `OUT_OF_RESOURCES_2`, which named neither the service nor the meaning.
     pub const UNABLE_TO_CALCULATE_MATCH_COUNT: u16 = 0xA701;
     // Generic DIMSE-N / Q/R statuses (PS3.7 Annex C; fo-dicom DicomStatus table).
+    /// Warning (`0x0001`): the operation completed with a warning.
     pub const WARNING: u16 = 0x0001;
+    /// Attribute list error (`0x0107`), a warning (PS3.7 Annex C).
     pub const ATTRIBUTE_LIST_ERROR: u16 = 0x0107;
+    /// Attribute value out of range (`0x0116`), a warning (PS3.7 Annex C).
     pub const ATTRIBUTE_VALUE_OUT_OF_RANGE: u16 = 0x0116;
+    /// Invalid attribute value (`0x0106`) (PS3.7 Annex C).
     pub const INVALID_ATTRIBUTE_VALUE: u16 = 0x0106;
+    /// Duplicate SOP instance (`0x0111`) (PS3.7 Annex C).
     pub const DUPLICATE_SOP_INSTANCE: u16 = 0x0111;
+    /// No such object instance (`0x0112`) (PS3.7 Annex C).
     pub const NO_SUCH_OBJECT_INSTANCE: u16 = 0x0112;
+    /// No such event type (`0x0113`) (PS3.7 Annex C).
     pub const NO_SUCH_EVENT_TYPE: u16 = 0x0113;
+    /// No such argument (`0x0114`) (PS3.7 Annex C).
     pub const NO_SUCH_ARGUMENT: u16 = 0x0114;
+    /// Invalid argument value (`0x0115`) (PS3.7 Annex C).
     pub const INVALID_ARGUMENT_VALUE: u16 = 0x0115;
+    /// Invalid object instance (`0x0117`) (PS3.7 Annex C).
     pub const INVALID_OBJECT_INSTANCE: u16 = 0x0117;
+    /// No such SOP class (`0x0118`) (PS3.7 Annex C).
     pub const NO_SUCH_SOP_CLASS: u16 = 0x0118;
+    /// Class-instance conflict (`0x0119`) (PS3.7 Annex C).
     pub const CLASS_INSTANCE_CONFLICT: u16 = 0x0119;
+    /// Missing attribute (`0x0120`) (PS3.7 Annex C).
     pub const MISSING_ATTRIBUTE: u16 = 0x0120;
+    /// Missing attribute value (`0x0121`) (PS3.7 Annex C).
     pub const MISSING_ATTRIBUTE_VALUE: u16 = 0x0121;
+    /// No such action type (`0x0123`) (PS3.7 Annex C).
     pub const NO_SUCH_ACTION_TYPE: u16 = 0x0123;
+    /// Duplicate invocation (`0x0210`) (PS3.7 Annex C).
     pub const DUPLICATE_INVOCATION: u16 = 0x0210;
+    /// Unrecognized operation (`0x0211`) (PS3.7 Annex C).
     pub const UNRECOGNIZED_OPERATION: u16 = 0x0211;
+    /// Mistyped argument (`0x0212`) (PS3.7 Annex C).
     pub const MISTYPED_ARGUMENT: u16 = 0x0212;
+    /// Resource limitation (`0x0213`) (PS3.7 Annex C).
     pub const RESOURCE_LIMITATION: u16 = 0x0213;
 }
 

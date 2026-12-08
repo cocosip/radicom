@@ -1,11 +1,11 @@
-//! PS3.15 de-identification engine (ANON-01; docs/architecture.md §12).
+//! PS3.15 de-identification engine (ANON-01).
 //!
 //! Applies a `SecurityProfile` to a dataset: walk every element, resolve the
 //! action for its tag under the chosen option, and mutate. UIDs are rewritten
 //! consistently through a map that lives on the `Anonymizer` (fo-dicom's
 //! `ReplacedUIDs`), so the same old UID maps to the same new one across every
 //! dataset and file anonymized by that instance; a file's media-storage SOP
-//! instance UID is kept in sync with the dataset's SOP instance UID (§12.5).
+//! instance UID is kept in sync with the dataset's SOP instance UID.
 
 use crate::anonymizer::profile::{Action, SecurityProfile};
 use crate::error::Error;
@@ -32,12 +32,12 @@ const SOP_INSTANCE_UID: Tag = Tag::SOP_INSTANCE_UID;
 /// (0002,0003) MediaStorageSOPInstanceUID.
 const MEDIA_STORAGE_SOP_INSTANCE_UID: Tag = Tag::MEDIA_STORAGE_SOP_INSTANCE_UID;
 
-/// Anonymizer that applies a profile under one option set (§12.5).
+/// Anonymizer that applies a profile under one option set.
 #[derive(Debug)]
 pub struct Anonymizer {
     profile: SecurityProfile,
     /// The composed PS3.15 option set; the Basic Profile is the baseline and any
-    /// further enabled option overrides it per attribute (§12.5).
+    /// further enabled option overrides it per attribute.
     options: AnonOptions,
     patient_name: Option<String>,
     patient_id: Option<String>,
@@ -51,7 +51,7 @@ pub struct Anonymizer {
 
 impl Clone for Anonymizer {
     /// A clone is an independent instance with a fresh, empty UID map, matching
-    /// the documented "two instances never share it" guarantee (§12.5).
+    /// the documented "two instances never share it" guarantee.
     fn clone(&self) -> Self {
         Anonymizer {
             profile: self.profile.clone(),
@@ -90,14 +90,14 @@ impl Anonymizer {
         }
     }
 
-    /// Replaces PatientName / PatientID with the given values when set (§12.5).
+    /// Replaces PatientName / PatientID with the given values when set.
     pub fn with_patient(mut self, name: impl Into<String>, id: impl Into<String>) -> Self {
         self.patient_name = Some(name.into());
         self.patient_id = Some(id.into());
         self
     }
 
-    /// The original → replacement UID map accumulated so far (§12.5, fo-dicom
+    /// The original → replacement UID map accumulated so far (fo-dicom
     /// `ReplacedUIDs`). Two instances never share it.
     ///
     /// Owns a copy; [`Self::replaced_uids_arc`] is the zero-copy form.
@@ -105,8 +105,7 @@ impl Anonymizer {
         (*self.replaced_uids_arc()).clone()
     }
 
-    /// The current original → replacement UID map, as a shared snapshot
-    /// (§12.5).
+    /// The current original → replacement UID map, as a shared snapshot.
     ///
     /// Zero-copy: the snapshot is one `Arc` reference bump, and stays valid and
     /// unchanged when later replacements update the anonymizer's map. Hold it
@@ -116,7 +115,7 @@ impl Anonymizer {
         Arc::clone(&lock(&self.replaced))
     }
 
-    /// Anonymizes a dataset in place (§12.5).
+    /// Anonymizes a dataset in place.
     ///
     /// With [`AnonOptions::NONE`] no action runs, so nothing is anonymized and
     /// the de-identification declarations are not written either: a dataset
@@ -187,14 +186,14 @@ impl Anonymizer {
         Ok(())
     }
 
-    /// Clones and anonymizes a dataset (§12.5).
+    /// Clones and anonymizes a dataset.
     pub fn anonymize(&self, dataset: &Dataset) -> Result<Dataset, Error> {
         let mut clone = dataset.clone();
         self.anonymize_in_place(&mut clone)?;
         Ok(clone)
     }
 
-    /// Clones and anonymizes a file (§12.5).
+    /// Clones and anonymizes a file.
     pub fn anonymize_file(&self, file: &DicomFile) -> Result<DicomFile, Error> {
         let mut clone = file.clone();
         self.anonymize_file_in_place(&mut clone)?;
@@ -202,7 +201,7 @@ impl Anonymizer {
     }
 
     /// The recursive walk: apply each element's action, recurse into sequences
-    /// unless the action is K (§12.5).
+    /// unless the action is K.
     ///
     /// Only the tags are collected up front — the items themselves stay in the
     /// dataset, so a 32 MB pixel buffer or a whole SR subtree is never cloned
@@ -288,7 +287,7 @@ impl Anonymizer {
                 }
             }
 
-            // Per-tag patient overrides (§12.5): fo-dicom applies them to every
+            // Per-tag patient overrides: fo-dicom applies them to every
             // item, whether or not the profile matched the tag. Removing the tag
             // still wins because `to_remove` is applied after the walk.
             self.apply_patient_override(dataset, &tag);
@@ -300,7 +299,7 @@ impl Anonymizer {
         Ok(())
     }
 
-    /// Applies the per-tag patient overrides (§12.5).
+    /// Applies the per-tag patient overrides.
     ///
     /// fo-dicom runs these checks outside the profile-action switch, so a custom
     /// profile that does not list PatientName/PatientID still gets the requested
@@ -317,7 +316,7 @@ impl Anonymizer {
         }
     }
 
-    /// Rewrites a UID element to a consistent replacement (§12.5).
+    /// Rewrites a UID element to a consistent replacement.
     ///
     /// UI is multi-valued (PS3.5 §6.4; VM 1-n, e.g. `(0008,0058)`
     /// FailedSOPInstanceUIDList), so each component is an independent UID and
@@ -358,7 +357,7 @@ impl Anonymizer {
         dataset.insert_str(tag.clone(), Vr::Ui, new_uid);
     }
 
-    /// Blanks an element to a value suitable for its VR (§12.5, fo-dicom
+    /// Blanks an element to a value suitable for its VR (fo-dicom
     /// `BlankItem`). `non_zero` requests a dummy (D) rather than zero-length (Z).
     fn blank(&self, dataset: &mut Dataset, tag: &Tag, vr: Vr, non_zero: bool) -> Result<(), Error> {
         let tag = tag.clone();
@@ -947,7 +946,7 @@ mod tests {
         let clone = original.clone();
         assert!(
             clone.replaced_uids().is_empty(),
-            "a cloned anonymizer must not inherit the original's UID map (§12.5)"
+            "a cloned anonymizer must not inherit the original's UID map)"
         );
     }
 

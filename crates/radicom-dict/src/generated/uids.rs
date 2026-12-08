@@ -9,14 +9,20 @@
 /// One registered UID row; `type_code` maps to `UidType` per the header.
 #[derive(Debug, Clone, Copy)]
 pub struct RawUid {
+    /// The UID string.
     pub uid: &'static str,
+    /// PS3.6 keyword.
     pub keyword: &'static str,
+    /// PS3.6 UID name.
     pub name: &'static str,
+    /// UID type code (see the module header).
     pub type_code: u8,
+    /// `true` when the registry marks the UID retired.
     pub retired: bool,
 }
 
 #[rustfmt::skip]
+/// Every registered UID row, in registry order.
 pub static UIDS: &[RawUid] = &[
         RawUid { uid: "1.2.840.10008.1.1", keyword: "Verification", name: "Verification SOP Class", type_code: 1, retired: false },
         RawUid { uid: "1.2.840.10008.1.2", keyword: "ImplicitVRLittleEndian", name: "Implicit VR Little Endian: Default Transfer Syntax for DICOM", type_code: 0, retired: false },
@@ -1952,1932 +1958,3860 @@ pub static UIDS: &[RawUid] = &[
 /// keyword; `_N` suffixes disambiguate keyword collisions).
 #[rustfmt::skip]
 pub mod consts {
+    /// Verification SOP Class (1.2.840.10008.1.1)
     pub const VERIFICATION: &str = "1.2.840.10008.1.1";
+    /// Implicit VR Little Endian: Default Transfer Syntax for DICOM (1.2.840.10008.1.2)
     pub const IMPLICIT_VR_LITTLE_ENDIAN: &str = "1.2.840.10008.1.2";
+    /// Explicit VR Little Endian (1.2.840.10008.1.2.1)
     pub const EXPLICIT_VR_LITTLE_ENDIAN: &str = "1.2.840.10008.1.2.1";
+    /// Encapsulated Uncompressed Explicit VR Little Endian (1.2.840.10008.1.2.1.98)
     pub const ENCAPSULATED_UNCOMPRESSED_EXPLICIT_VR_LITTLE_ENDIAN: &str = "1.2.840.10008.1.2.1.98";
+    /// Deflated Explicit VR Little Endian (1.2.840.10008.1.2.1.99)
     pub const DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN: &str = "1.2.840.10008.1.2.1.99";
+    /// Explicit VR Big Endian (Retired) (1.2.840.10008.1.2.2)
     pub const EXPLICIT_VR_BIG_ENDIAN_RETIRED: &str = "1.2.840.10008.1.2.2";
+    /// JPEG Baseline (Process 1): Default Transfer Syntax for Lossy JPEG 8 Bit Image Compression (1.2.840.10008.1.2.4.50)
     pub const JPEG_BASELINE8_BIT: &str = "1.2.840.10008.1.2.4.50";
+    /// JPEG Extended (Process 2 & 4): Default Transfer Syntax for Lossy JPEG 12 Bit Image Compression (Process 4 only) (1.2.840.10008.1.2.4.51)
     pub const JPEG_EXTENDED12_BIT: &str = "1.2.840.10008.1.2.4.51";
+    /// JPEG Extended (Process 3 & 5) (Retired) (1.2.840.10008.1.2.4.52)
     pub const JPEG_EXTENDED35_RETIRED: &str = "1.2.840.10008.1.2.4.52";
+    /// JPEG Spectral Selection, Non-Hierarchical (Process 6 & 8) (Retired) (1.2.840.10008.1.2.4.53)
     pub const JPEG_SPECTRAL_SELECTION_NON_HIERARCHICAL68_RETIRED: &str = "1.2.840.10008.1.2.4.53";
+    /// JPEG Spectral Selection, Non-Hierarchical (Process 7 & 9) (Retired) (1.2.840.10008.1.2.4.54)
     pub const JPEG_SPECTRAL_SELECTION_NON_HIERARCHICAL79_RETIRED: &str = "1.2.840.10008.1.2.4.54";
+    /// JPEG Full Progression, Non-Hierarchical (Process 10 & 12) (Retired) (1.2.840.10008.1.2.4.55)
     pub const JPEG_FULL_PROGRESSION_NON_HIERARCHICAL1012_RETIRED: &str = "1.2.840.10008.1.2.4.55";
+    /// JPEG Full Progression, Non-Hierarchical (Process 11 & 13) (Retired) (1.2.840.10008.1.2.4.56)
     pub const JPEG_FULL_PROGRESSION_NON_HIERARCHICAL1113_RETIRED: &str = "1.2.840.10008.1.2.4.56";
+    /// JPEG Lossless, Non-Hierarchical (Process 14) (1.2.840.10008.1.2.4.57)
     pub const JPEG_LOSSLESS: &str = "1.2.840.10008.1.2.4.57";
+    /// JPEG Lossless, Non-Hierarchical (Process 15) (Retired) (1.2.840.10008.1.2.4.58)
     pub const JPEG_LOSSLESS_NON_HIERARCHICAL15_RETIRED: &str = "1.2.840.10008.1.2.4.58";
+    /// JPEG Extended, Hierarchical (Process 16 & 18) (Retired) (1.2.840.10008.1.2.4.59)
     pub const JPEG_EXTENDED_HIERARCHICAL1618_RETIRED: &str = "1.2.840.10008.1.2.4.59";
+    /// JPEG Extended, Hierarchical (Process 17 & 19) (Retired) (1.2.840.10008.1.2.4.60)
     pub const JPEG_EXTENDED_HIERARCHICAL1719_RETIRED: &str = "1.2.840.10008.1.2.4.60";
+    /// JPEG Spectral Selection, Hierarchical (Process 20 & 22) (Retired) (1.2.840.10008.1.2.4.61)
     pub const JPEG_SPECTRAL_SELECTION_HIERARCHICAL2022_RETIRED: &str = "1.2.840.10008.1.2.4.61";
+    /// JPEG Spectral Selection, Hierarchical (Process 21 & 23) (Retired) (1.2.840.10008.1.2.4.62)
     pub const JPEG_SPECTRAL_SELECTION_HIERARCHICAL2123_RETIRED: &str = "1.2.840.10008.1.2.4.62";
+    /// JPEG Full Progression, Hierarchical (Process 24 & 26) (Retired) (1.2.840.10008.1.2.4.63)
     pub const JPEG_FULL_PROGRESSION_HIERARCHICAL2426_RETIRED: &str = "1.2.840.10008.1.2.4.63";
+    /// JPEG Full Progression, Hierarchical (Process 25 & 27) (Retired) (1.2.840.10008.1.2.4.64)
     pub const JPEG_FULL_PROGRESSION_HIERARCHICAL2527_RETIRED: &str = "1.2.840.10008.1.2.4.64";
+    /// JPEG Lossless, Hierarchical (Process 28) (Retired) (1.2.840.10008.1.2.4.65)
     pub const JPEG_LOSSLESS_HIERARCHICAL28_RETIRED: &str = "1.2.840.10008.1.2.4.65";
+    /// JPEG Lossless, Hierarchical (Process 29) (Retired) (1.2.840.10008.1.2.4.66)
     pub const JPEG_LOSSLESS_HIERARCHICAL29_RETIRED: &str = "1.2.840.10008.1.2.4.66";
+    /// JPEG Lossless, Non-Hierarchical, First-Order Prediction (Process 14 \[Selection Value 1\]): Default Transfer Syntax for Lossless JPEG Image Compression (1.2.840.10008.1.2.4.70)
     pub const JPEG_LOSSLESS_SV1: &str = "1.2.840.10008.1.2.4.70";
+    /// JPEG-LS Lossless Image Compression (1.2.840.10008.1.2.4.80)
     pub const JPEGLS_LOSSLESS: &str = "1.2.840.10008.1.2.4.80";
+    /// JPEG-LS Lossy (Near-Lossless) Image Compression (1.2.840.10008.1.2.4.81)
     pub const JPEGLS_NEAR_LOSSLESS: &str = "1.2.840.10008.1.2.4.81";
+    /// JPEG 2000 Image Compression (Lossless Only) (1.2.840.10008.1.2.4.90)
     pub const JPEG2000_LOSSLESS: &str = "1.2.840.10008.1.2.4.90";
+    /// JPEG 2000 Image Compression (1.2.840.10008.1.2.4.91)
     pub const JPEG2000: &str = "1.2.840.10008.1.2.4.91";
+    /// JPEG 2000 Part 2 Multi-component Image Compression (Lossless Only) (1.2.840.10008.1.2.4.92)
     pub const JPEG2000_MC_LOSSLESS: &str = "1.2.840.10008.1.2.4.92";
+    /// JPEG 2000 Part 2 Multi-component Image Compression (1.2.840.10008.1.2.4.93)
     pub const JPEG2000_MC: &str = "1.2.840.10008.1.2.4.93";
+    /// JPIP Referenced (1.2.840.10008.1.2.4.94)
     pub const JPIP_REFERENCED: &str = "1.2.840.10008.1.2.4.94";
+    /// JPIP Referenced Deflate (1.2.840.10008.1.2.4.95)
     pub const JPIP_REFERENCED_DEFLATE: &str = "1.2.840.10008.1.2.4.95";
+    /// MPEG2 Main Profile / Main Level (1.2.840.10008.1.2.4.100)
     pub const MPEG2_MPML: &str = "1.2.840.10008.1.2.4.100";
+    /// Fragmentable MPEG2 Main Profile / Main Level (1.2.840.10008.1.2.4.100.1)
     pub const MPEG2_MPMLF: &str = "1.2.840.10008.1.2.4.100.1";
+    /// MPEG2 Main Profile / High Level (1.2.840.10008.1.2.4.101)
     pub const MPEG2_MPHL: &str = "1.2.840.10008.1.2.4.101";
+    /// Fragmentable MPEG2 Main Profile / High Level (1.2.840.10008.1.2.4.101.1)
     pub const MPEG2_MPHLF: &str = "1.2.840.10008.1.2.4.101.1";
+    /// MPEG-4 AVC/H.264 High Profile / Level 4.1 (1.2.840.10008.1.2.4.102)
     pub const MPEG4_HP41: &str = "1.2.840.10008.1.2.4.102";
+    /// Fragmentable MPEG-4 AVC/H.264 High Profile / Level 4.1 (1.2.840.10008.1.2.4.102.1)
     pub const MPEG4_HP41_F: &str = "1.2.840.10008.1.2.4.102.1";
+    /// MPEG-4 AVC/H.264 BD-compatible High Profile / Level 4.1 (1.2.840.10008.1.2.4.103)
     pub const MPEG4_HP41_BD: &str = "1.2.840.10008.1.2.4.103";
+    /// Fragmentable MPEG-4 AVC/H.264 BD-compatible High Profile / Level 4.1 (1.2.840.10008.1.2.4.103.1)
     pub const MPEG4_HP41_BDF: &str = "1.2.840.10008.1.2.4.103.1";
+    /// MPEG-4 AVC/H.264 High Profile / Level 4.2 For 2D Video (1.2.840.10008.1.2.4.104)
     pub const MPEG4_HP422_D: &str = "1.2.840.10008.1.2.4.104";
+    /// Fragmentable MPEG-4 AVC/H.264 High Profile / Level 4.2 For 2D Video (1.2.840.10008.1.2.4.104.1)
     pub const MPEG4_HP422_DF: &str = "1.2.840.10008.1.2.4.104.1";
+    /// MPEG-4 AVC/H.264 High Profile / Level 4.2 For 3D Video (1.2.840.10008.1.2.4.105)
     pub const MPEG4_HP423_D: &str = "1.2.840.10008.1.2.4.105";
+    /// Fragmentable MPEG-4 AVC/H.264 High Profile / Level 4.2 For 3D Video (1.2.840.10008.1.2.4.105.1)
     pub const MPEG4_HP423_DF: &str = "1.2.840.10008.1.2.4.105.1";
+    /// MPEG-4 AVC/H.264 Stereo High Profile / Level 4.2 (1.2.840.10008.1.2.4.106)
     pub const MPEG4_HP42_STEREO: &str = "1.2.840.10008.1.2.4.106";
+    /// Fragmentable MPEG-4 AVC/H.264 Stereo High Profile / Level 4.2 (1.2.840.10008.1.2.4.106.1)
     pub const MPEG4_HP42_STEREOF: &str = "1.2.840.10008.1.2.4.106.1";
+    /// HEVC/H.265 Main Profile / Level 5.1 (1.2.840.10008.1.2.4.107)
     pub const HEVCMP51: &str = "1.2.840.10008.1.2.4.107";
+    /// HEVC/H.265 Main 10 Profile / Level 5.1 (1.2.840.10008.1.2.4.108)
     pub const HEVCM10_P51: &str = "1.2.840.10008.1.2.4.108";
+    /// JPEG XL Lossless (1.2.840.10008.1.2.4.110)
     pub const JPEGXL_LOSSLESS: &str = "1.2.840.10008.1.2.4.110";
+    /// JPEG XL JPEG Recompression (1.2.840.10008.1.2.4.111)
     pub const JPEGXLJPEG_RECOMPRESSION: &str = "1.2.840.10008.1.2.4.111";
+    /// JPEG XL (1.2.840.10008.1.2.4.112)
     pub const JPEGXL: &str = "1.2.840.10008.1.2.4.112";
+    /// High-Throughput JPEG 2000 Image Compression (Lossless Only) (1.2.840.10008.1.2.4.201)
     pub const HTJ2_K_LOSSLESS: &str = "1.2.840.10008.1.2.4.201";
+    /// High-Throughput JPEG 2000 with RPCL Options Image Compression (Lossless Only) (1.2.840.10008.1.2.4.202)
     pub const HTJ2_K_LOSSLESS_RPCL: &str = "1.2.840.10008.1.2.4.202";
+    /// High-Throughput JPEG 2000 Image Compression (1.2.840.10008.1.2.4.203)
     pub const HTJ2_K: &str = "1.2.840.10008.1.2.4.203";
+    /// JPIP HTJ2K Referenced (1.2.840.10008.1.2.4.204)
     pub const JPIPHTJ2_K_REFERENCED: &str = "1.2.840.10008.1.2.4.204";
+    /// JPIP HTJ2K Referenced Deflate (1.2.840.10008.1.2.4.205)
     pub const JPIPHTJ2_K_REFERENCED_DEFLATE: &str = "1.2.840.10008.1.2.4.205";
+    /// RLE Lossless (1.2.840.10008.1.2.5)
     pub const RLE_LOSSLESS: &str = "1.2.840.10008.1.2.5";
+    /// RFC 2557 MIME encapsulation (Retired) (1.2.840.10008.1.2.6.1)
     pub const RFC2557_MIME_ENCAPSULATION_RETIRED: &str = "1.2.840.10008.1.2.6.1";
+    /// XML Encoding (Retired) (1.2.840.10008.1.2.6.2)
     pub const XML_ENCODING_RETIRED: &str = "1.2.840.10008.1.2.6.2";
+    /// SMPTE ST 2110-20 Uncompressed Progressive Active Video (1.2.840.10008.1.2.7.1)
     pub const SMPTEST211020_UNCOMPRESSED_PROGRESSIVE_ACTIVE_VIDEO: &str = "1.2.840.10008.1.2.7.1";
+    /// SMPTE ST 2110-20 Uncompressed Interlaced Active Video (1.2.840.10008.1.2.7.2)
     pub const SMPTEST211020_UNCOMPRESSED_INTERLACED_ACTIVE_VIDEO: &str = "1.2.840.10008.1.2.7.2";
+    /// SMPTE ST 2110-30 PCM Digital Audio (1.2.840.10008.1.2.7.3)
     pub const SMPTEST211030_PCM_DIGITAL_AUDIO: &str = "1.2.840.10008.1.2.7.3";
+    /// Deflated Image Frame Compression (1.2.840.10008.1.2.8.1)
     pub const DEFLATED_IMAGE_FRAME_COMPRESSION: &str = "1.2.840.10008.1.2.8.1";
+    /// Media Storage Directory Storage (1.2.840.10008.1.3.10)
     pub const MEDIA_STORAGE_DIRECTORY_STORAGE: &str = "1.2.840.10008.1.3.10";
+    /// Hot Iron Color Palette SOP Instance (1.2.840.10008.1.5.1)
     pub const HOT_IRON_PALETTE: &str = "1.2.840.10008.1.5.1";
+    /// PET Color Palette SOP Instance (1.2.840.10008.1.5.2)
     pub const PET_PALETTE: &str = "1.2.840.10008.1.5.2";
+    /// Hot Metal Blue Color Palette SOP Instance (1.2.840.10008.1.5.3)
     pub const HOT_METAL_BLUE_PALETTE: &str = "1.2.840.10008.1.5.3";
+    /// PET 20 Step Color Palette SOP Instance (1.2.840.10008.1.5.4)
     pub const PET20_STEP_PALETTE: &str = "1.2.840.10008.1.5.4";
+    /// Spring Color Palette SOP Instance (1.2.840.10008.1.5.5)
     pub const SPRING_PALETTE: &str = "1.2.840.10008.1.5.5";
+    /// Summer Color Palette SOP Instance (1.2.840.10008.1.5.6)
     pub const SUMMER_PALETTE: &str = "1.2.840.10008.1.5.6";
+    /// Fall Color Palette SOP Instance (1.2.840.10008.1.5.7)
     pub const FALL_PALETTE: &str = "1.2.840.10008.1.5.7";
+    /// Winter Color Palette SOP Instance (1.2.840.10008.1.5.8)
     pub const WINTER_PALETTE: &str = "1.2.840.10008.1.5.8";
+    /// Basic Study Content Notification SOP Class (Retired) (1.2.840.10008.1.9)
     pub const BASIC_STUDY_CONTENT_NOTIFICATION_RETIRED: &str = "1.2.840.10008.1.9";
+    /// Papyrus 3 Implicit VR Little Endian (Retired) (1.2.840.10008.1.20)
     pub const PAPYRUS3_IMPLICIT_VR_LITTLE_ENDIAN_RETIRED: &str = "1.2.840.10008.1.20";
+    /// Storage Commitment Push Model SOP Class (1.2.840.10008.1.20.1)
     pub const STORAGE_COMMITMENT_PUSH_MODEL: &str = "1.2.840.10008.1.20.1";
+    /// Storage Commitment Push Model SOP Instance (1.2.840.10008.1.20.1.1)
     pub const STORAGE_COMMITMENT_PUSH_MODEL_INSTANCE: &str = "1.2.840.10008.1.20.1.1";
+    /// Storage Commitment Pull Model SOP Class (Retired) (1.2.840.10008.1.20.2)
     pub const STORAGE_COMMITMENT_PULL_MODEL_RETIRED: &str = "1.2.840.10008.1.20.2";
+    /// Storage Commitment Pull Model SOP Instance (Retired) (1.2.840.10008.1.20.2.1)
     pub const STORAGE_COMMITMENT_PULL_MODEL_INSTANCE_RETIRED: &str = "1.2.840.10008.1.20.2.1";
+    /// Procedural Event Logging SOP Class (1.2.840.10008.1.40)
     pub const PROCEDURAL_EVENT_LOGGING: &str = "1.2.840.10008.1.40";
+    /// Procedural Event Logging SOP Instance (1.2.840.10008.1.40.1)
     pub const PROCEDURAL_EVENT_LOGGING_INSTANCE: &str = "1.2.840.10008.1.40.1";
+    /// Substance Administration Logging SOP Class (1.2.840.10008.1.42)
     pub const SUBSTANCE_ADMINISTRATION_LOGGING: &str = "1.2.840.10008.1.42";
+    /// Substance Administration Logging SOP Instance (1.2.840.10008.1.42.1)
     pub const SUBSTANCE_ADMINISTRATION_LOGGING_INSTANCE: &str = "1.2.840.10008.1.42.1";
+    /// DICOM UID Registry (1.2.840.10008.2.6.1)
     pub const DCMUID: &str = "1.2.840.10008.2.6.1";
+    /// DICOM Controlled Terminology (1.2.840.10008.2.16.4)
     pub const DCM: &str = "1.2.840.10008.2.16.4";
+    /// Adult Mouse Anatomy Ontology (1.2.840.10008.2.16.5)
     pub const MA: &str = "1.2.840.10008.2.16.5";
+    /// Uberon Ontology (1.2.840.10008.2.16.6)
     pub const UBERON: &str = "1.2.840.10008.2.16.6";
+    /// Integrated Taxonomic Information System (ITIS) Taxonomic Serial Number (TSN) (1.2.840.10008.2.16.7)
     pub const ITIS_TSN: &str = "1.2.840.10008.2.16.7";
+    /// Mouse Genome Initiative (MGI) (1.2.840.10008.2.16.8)
     pub const MGI: &str = "1.2.840.10008.2.16.8";
+    /// PubChem Compound CID (1.2.840.10008.2.16.9)
     pub const PUBCHEM_CID: &str = "1.2.840.10008.2.16.9";
+    /// Dublin Core (1.2.840.10008.2.16.10)
     pub const DC: &str = "1.2.840.10008.2.16.10";
+    /// New York University Melanoma Clinical Cooperative Group (1.2.840.10008.2.16.11)
     pub const NYUMCCG: &str = "1.2.840.10008.2.16.11";
+    /// Mayo Clinic Non-radiological Images Specific Body Structure Anatomical Surface Region Guide (1.2.840.10008.2.16.12)
     pub const MAYONRISBSASRG: &str = "1.2.840.10008.2.16.12";
+    /// Image Biomarker Standardisation Initiative (1.2.840.10008.2.16.13)
     pub const IBSI: &str = "1.2.840.10008.2.16.13";
+    /// Radiomics Ontology (1.2.840.10008.2.16.14)
     pub const RO: &str = "1.2.840.10008.2.16.14";
+    /// RadElement (1.2.840.10008.2.16.15)
     pub const RADELEMENT: &str = "1.2.840.10008.2.16.15";
+    /// ICD-11 (1.2.840.10008.2.16.16)
     pub const I11: &str = "1.2.840.10008.2.16.16";
+    /// Unified numbering system (UNS) for metals and alloys (1.2.840.10008.2.16.17)
     pub const UNS: &str = "1.2.840.10008.2.16.17";
+    /// Research Resource Identification (1.2.840.10008.2.16.18)
     pub const RRID: &str = "1.2.840.10008.2.16.18";
+    /// DICOM Application Context Name (1.2.840.10008.3.1.1.1)
     pub const DICOM_APPLICATION_CONTEXT: &str = "1.2.840.10008.3.1.1.1";
+    /// Detached Patient Management SOP Class (Retired) (1.2.840.10008.3.1.2.1.1)
     pub const DETACHED_PATIENT_MANAGEMENT_RETIRED: &str = "1.2.840.10008.3.1.2.1.1";
+    /// Detached Patient Management Meta SOP Class (Retired) (1.2.840.10008.3.1.2.1.4)
     pub const DETACHED_PATIENT_MANAGEMENT_META_RETIRED: &str = "1.2.840.10008.3.1.2.1.4";
+    /// Detached Visit Management SOP Class (Retired) (1.2.840.10008.3.1.2.2.1)
     pub const DETACHED_VISIT_MANAGEMENT_RETIRED: &str = "1.2.840.10008.3.1.2.2.1";
+    /// Detached Study Management SOP Class (Retired) (1.2.840.10008.3.1.2.3.1)
     pub const DETACHED_STUDY_MANAGEMENT_RETIRED: &str = "1.2.840.10008.3.1.2.3.1";
+    /// Study Component Management SOP Class (Retired) (1.2.840.10008.3.1.2.3.2)
     pub const STUDY_COMPONENT_MANAGEMENT_RETIRED: &str = "1.2.840.10008.3.1.2.3.2";
+    /// Modality Performed Procedure Step SOP Class (1.2.840.10008.3.1.2.3.3)
     pub const MODALITY_PERFORMED_PROCEDURE_STEP: &str = "1.2.840.10008.3.1.2.3.3";
+    /// Modality Performed Procedure Step Retrieve SOP Class (1.2.840.10008.3.1.2.3.4)
     pub const MODALITY_PERFORMED_PROCEDURE_STEP_RETRIEVE: &str = "1.2.840.10008.3.1.2.3.4";
+    /// Modality Performed Procedure Step Notification SOP Class (1.2.840.10008.3.1.2.3.5)
     pub const MODALITY_PERFORMED_PROCEDURE_STEP_NOTIFICATION: &str = "1.2.840.10008.3.1.2.3.5";
+    /// Detached Results Management SOP Class (Retired) (1.2.840.10008.3.1.2.5.1)
     pub const DETACHED_RESULTS_MANAGEMENT_RETIRED: &str = "1.2.840.10008.3.1.2.5.1";
+    /// Detached Results Management Meta SOP Class (Retired) (1.2.840.10008.3.1.2.5.4)
     pub const DETACHED_RESULTS_MANAGEMENT_META_RETIRED: &str = "1.2.840.10008.3.1.2.5.4";
+    /// Detached Study Management Meta SOP Class (Retired) (1.2.840.10008.3.1.2.5.5)
     pub const DETACHED_STUDY_MANAGEMENT_META_RETIRED: &str = "1.2.840.10008.3.1.2.5.5";
+    /// Detached Interpretation Management SOP Class (Retired) (1.2.840.10008.3.1.2.6.1)
     pub const DETACHED_INTERPRETATION_MANAGEMENT_RETIRED: &str = "1.2.840.10008.3.1.2.6.1";
+    /// Storage Service Class (1.2.840.10008.4.2)
     pub const STORAGE: &str = "1.2.840.10008.4.2";
+    /// Basic Film Session SOP Class (1.2.840.10008.5.1.1.1)
     pub const BASIC_FILM_SESSION: &str = "1.2.840.10008.5.1.1.1";
+    /// Basic Film Box SOP Class (1.2.840.10008.5.1.1.2)
     pub const BASIC_FILM_BOX: &str = "1.2.840.10008.5.1.1.2";
+    /// Basic Grayscale Image Box SOP Class (1.2.840.10008.5.1.1.4)
     pub const BASIC_GRAYSCALE_IMAGE_BOX: &str = "1.2.840.10008.5.1.1.4";
+    /// Basic Color Image Box SOP Class (1.2.840.10008.5.1.1.4.1)
     pub const BASIC_COLOR_IMAGE_BOX: &str = "1.2.840.10008.5.1.1.4.1";
+    /// Referenced Image Box SOP Class (Retired) (1.2.840.10008.5.1.1.4.2)
     pub const REFERENCED_IMAGE_BOX_RETIRED: &str = "1.2.840.10008.5.1.1.4.2";
+    /// Basic Grayscale Print Management Meta SOP Class (1.2.840.10008.5.1.1.9)
     pub const BASIC_GRAYSCALE_PRINT_MANAGEMENT_META: &str = "1.2.840.10008.5.1.1.9";
+    /// Referenced Grayscale Print Management Meta SOP Class (Retired) (1.2.840.10008.5.1.1.9.1)
     pub const REFERENCED_GRAYSCALE_PRINT_MANAGEMENT_META_RETIRED: &str = "1.2.840.10008.5.1.1.9.1";
+    /// Print Job SOP Class (1.2.840.10008.5.1.1.14)
     pub const PRINT_JOB: &str = "1.2.840.10008.5.1.1.14";
+    /// Basic Annotation Box SOP Class (1.2.840.10008.5.1.1.15)
     pub const BASIC_ANNOTATION_BOX: &str = "1.2.840.10008.5.1.1.15";
+    /// Printer SOP Class (1.2.840.10008.5.1.1.16)
     pub const PRINTER: &str = "1.2.840.10008.5.1.1.16";
+    /// Printer Configuration Retrieval SOP Class (1.2.840.10008.5.1.1.16.376)
     pub const PRINTER_CONFIGURATION_RETRIEVAL: &str = "1.2.840.10008.5.1.1.16.376";
+    /// Printer SOP Instance (1.2.840.10008.5.1.1.17)
     pub const PRINTER_INSTANCE: &str = "1.2.840.10008.5.1.1.17";
+    /// Printer Configuration Retrieval SOP Instance (1.2.840.10008.5.1.1.17.376)
     pub const PRINTER_CONFIGURATION_RETRIEVAL_INSTANCE: &str = "1.2.840.10008.5.1.1.17.376";
+    /// Basic Color Print Management Meta SOP Class (1.2.840.10008.5.1.1.18)
     pub const BASIC_COLOR_PRINT_MANAGEMENT_META: &str = "1.2.840.10008.5.1.1.18";
+    /// Referenced Color Print Management Meta SOP Class (Retired) (1.2.840.10008.5.1.1.18.1)
     pub const REFERENCED_COLOR_PRINT_MANAGEMENT_META_RETIRED: &str = "1.2.840.10008.5.1.1.18.1";
+    /// VOI LUT Box SOP Class (1.2.840.10008.5.1.1.22)
     pub const VOILUT_BOX: &str = "1.2.840.10008.5.1.1.22";
+    /// Presentation LUT SOP Class (1.2.840.10008.5.1.1.23)
     pub const PRESENTATION_LUT: &str = "1.2.840.10008.5.1.1.23";
+    /// Image Overlay Box SOP Class (Retired) (1.2.840.10008.5.1.1.24)
     pub const IMAGE_OVERLAY_BOX_RETIRED: &str = "1.2.840.10008.5.1.1.24";
+    /// Basic Print Image Overlay Box SOP Class (Retired) (1.2.840.10008.5.1.1.24.1)
     pub const BASIC_PRINT_IMAGE_OVERLAY_BOX_RETIRED: &str = "1.2.840.10008.5.1.1.24.1";
+    /// Print Queue SOP Instance (Retired) (1.2.840.10008.5.1.1.25)
     pub const PRINT_QUEUE_INSTANCE_RETIRED: &str = "1.2.840.10008.5.1.1.25";
+    /// Print Queue Management SOP Class (Retired) (1.2.840.10008.5.1.1.26)
     pub const PRINT_QUEUE_MANAGEMENT_RETIRED: &str = "1.2.840.10008.5.1.1.26";
+    /// Stored Print Storage SOP Class (Retired) (1.2.840.10008.5.1.1.27)
     pub const STORED_PRINT_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.1.27";
+    /// Hardcopy Grayscale Image Storage SOP Class (Retired) (1.2.840.10008.5.1.1.29)
     pub const HARDCOPY_GRAYSCALE_IMAGE_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.1.29";
+    /// Hardcopy Color Image Storage SOP Class (Retired) (1.2.840.10008.5.1.1.30)
     pub const HARDCOPY_COLOR_IMAGE_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.1.30";
+    /// Pull Print Request SOP Class (Retired) (1.2.840.10008.5.1.1.31)
     pub const PULL_PRINT_REQUEST_RETIRED: &str = "1.2.840.10008.5.1.1.31";
+    /// Pull Stored Print Management Meta SOP Class (Retired) (1.2.840.10008.5.1.1.32)
     pub const PULL_STORED_PRINT_MANAGEMENT_META_RETIRED: &str = "1.2.840.10008.5.1.1.32";
+    /// Media Creation Management SOP Class UID (1.2.840.10008.5.1.1.33)
     pub const MEDIA_CREATION_MANAGEMENT: &str = "1.2.840.10008.5.1.1.33";
+    /// Display System SOP Class (1.2.840.10008.5.1.1.40)
     pub const DISPLAY_SYSTEM: &str = "1.2.840.10008.5.1.1.40";
+    /// Display System SOP Instance (1.2.840.10008.5.1.1.40.1)
     pub const DISPLAY_SYSTEM_INSTANCE: &str = "1.2.840.10008.5.1.1.40.1";
+    /// Computed Radiography Image Storage (1.2.840.10008.5.1.4.1.1.1)
     pub const COMPUTED_RADIOGRAPHY_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.1";
+    /// Digital X-Ray Image Storage - For Presentation (1.2.840.10008.5.1.4.1.1.1.1)
     pub const DIGITAL_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION: &str = "1.2.840.10008.5.1.4.1.1.1.1";
+    /// Digital X-Ray Image Storage - For Processing (1.2.840.10008.5.1.4.1.1.1.1.1)
     pub const DIGITAL_X_RAY_IMAGE_STORAGE_FOR_PROCESSING: &str = "1.2.840.10008.5.1.4.1.1.1.1.1";
+    /// Digital Mammography X-Ray Image Storage - For Presentation (1.2.840.10008.5.1.4.1.1.1.2)
     pub const DIGITAL_MAMMOGRAPHY_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION: &str = "1.2.840.10008.5.1.4.1.1.1.2";
+    /// Digital Mammography X-Ray Image Storage - For Processing (1.2.840.10008.5.1.4.1.1.1.2.1)
     pub const DIGITAL_MAMMOGRAPHY_X_RAY_IMAGE_STORAGE_FOR_PROCESSING: &str = "1.2.840.10008.5.1.4.1.1.1.2.1";
+    /// Digital Intra-Oral X-Ray Image Storage - For Presentation (1.2.840.10008.5.1.4.1.1.1.3)
     pub const DIGITAL_INTRA_ORAL_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION: &str = "1.2.840.10008.5.1.4.1.1.1.3";
+    /// Digital Intra-Oral X-Ray Image Storage - For Processing (1.2.840.10008.5.1.4.1.1.1.3.1)
     pub const DIGITAL_INTRA_ORAL_X_RAY_IMAGE_STORAGE_FOR_PROCESSING: &str = "1.2.840.10008.5.1.4.1.1.1.3.1";
+    /// CT Image Storage (1.2.840.10008.5.1.4.1.1.2)
     pub const CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+    /// Enhanced CT Image Storage (1.2.840.10008.5.1.4.1.1.2.1)
     pub const ENHANCED_CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2.1";
+    /// Legacy Converted Enhanced CT Image Storage (1.2.840.10008.5.1.4.1.1.2.2)
     pub const LEGACY_CONVERTED_ENHANCED_CT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2.2";
+    /// Ultrasound Multi-frame Image Storage (Retired) (1.2.840.10008.5.1.4.1.1.3)
     pub const ULTRASOUND_MULTI_FRAME_IMAGE_STORAGE_RETIRED_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.3";
+    /// Ultrasound Multi-frame Image Storage (1.2.840.10008.5.1.4.1.1.3.1)
     pub const ULTRASOUND_MULTI_FRAME_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.3.1";
+    /// MR Image Storage (1.2.840.10008.5.1.4.1.1.4)
     pub const MR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4";
+    /// Enhanced MR Image Storage (1.2.840.10008.5.1.4.1.1.4.1)
     pub const ENHANCED_MR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4.1";
+    /// MR Spectroscopy Storage (1.2.840.10008.5.1.4.1.1.4.2)
     pub const MR_SPECTROSCOPY_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4.2";
+    /// Enhanced MR Color Image Storage (1.2.840.10008.5.1.4.1.1.4.3)
     pub const ENHANCED_MR_COLOR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4.3";
+    /// Legacy Converted Enhanced MR Image Storage (1.2.840.10008.5.1.4.1.1.4.4)
     pub const LEGACY_CONVERTED_ENHANCED_MR_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.4.4";
+    /// Nuclear Medicine Image Storage (Retired) (1.2.840.10008.5.1.4.1.1.5)
     pub const NUCLEAR_MEDICINE_IMAGE_STORAGE_RETIRED_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.5";
+    /// Ultrasound Image Storage (Retired) (1.2.840.10008.5.1.4.1.1.6)
     pub const ULTRASOUND_IMAGE_STORAGE_RETIRED_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.6";
+    /// Ultrasound Image Storage (1.2.840.10008.5.1.4.1.1.6.1)
     pub const ULTRASOUND_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.6.1";
+    /// Enhanced US Volume Storage (1.2.840.10008.5.1.4.1.1.6.2)
     pub const ENHANCED_US_VOLUME_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.6.2";
+    /// Photoacoustic Image Storage  (1.2.840.10008.5.1.4.1.1.6.3)
     pub const PHOTOACOUSTIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.6.3";
+    /// Secondary Capture Image Storage (1.2.840.10008.5.1.4.1.1.7)
     pub const SECONDARY_CAPTURE_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.7";
+    /// Multi-frame Single Bit Secondary Capture Image Storage (1.2.840.10008.5.1.4.1.1.7.1)
     pub const MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.7.1";
+    /// Multi-frame Grayscale Byte Secondary Capture Image Storage (1.2.840.10008.5.1.4.1.1.7.2)
     pub const MULTI_FRAME_GRAYSCALE_BYTE_SECONDARY_CAPTURE_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.7.2";
+    /// Multi-frame Grayscale Word Secondary Capture Image Storage (1.2.840.10008.5.1.4.1.1.7.3)
     pub const MULTI_FRAME_GRAYSCALE_WORD_SECONDARY_CAPTURE_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.7.3";
+    /// Multi-frame True Color Secondary Capture Image Storage (1.2.840.10008.5.1.4.1.1.7.4)
     pub const MULTI_FRAME_TRUE_COLOR_SECONDARY_CAPTURE_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.7.4";
+    /// Standalone Overlay Storage (Retired) (1.2.840.10008.5.1.4.1.1.8)
     pub const STANDALONE_OVERLAY_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.8";
+    /// Standalone Curve Storage (Retired) (1.2.840.10008.5.1.4.1.1.9)
     pub const STANDALONE_CURVE_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.9";
+    /// Waveform Storage - Trial (Retired) (1.2.840.10008.5.1.4.1.1.9.1)
     pub const WAVEFORM_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.9.1";
+    /// 12-lead ECG Waveform Storage (1.2.840.10008.5.1.4.1.1.9.1.1)
     pub const TWELVE_LEAD_ECG_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.1.1";
+    /// General ECG Waveform Storage (1.2.840.10008.5.1.4.1.1.9.1.2)
     pub const GENERAL_ECG_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.1.2";
+    /// Ambulatory ECG Waveform Storage (1.2.840.10008.5.1.4.1.1.9.1.3)
     pub const AMBULATORY_ECG_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.1.3";
+    /// General 32-bit ECG Waveform Storage (1.2.840.10008.5.1.4.1.1.9.1.4)
     pub const GENERAL32BIT_ECG_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.1.4";
+    /// Hemodynamic Waveform Storage (1.2.840.10008.5.1.4.1.1.9.2.1)
     pub const HEMODYNAMIC_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.2.1";
+    /// Cardiac Electrophysiology Waveform Storage (1.2.840.10008.5.1.4.1.1.9.3.1)
     pub const CARDIAC_ELECTROPHYSIOLOGY_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.3.1";
+    /// Basic Voice Audio Waveform Storage (1.2.840.10008.5.1.4.1.1.9.4.1)
     pub const BASIC_VOICE_AUDIO_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.4.1";
+    /// General Audio Waveform Storage (1.2.840.10008.5.1.4.1.1.9.4.2)
     pub const GENERAL_AUDIO_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.4.2";
+    /// Arterial Pulse Waveform Storage (1.2.840.10008.5.1.4.1.1.9.5.1)
     pub const ARTERIAL_PULSE_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.5.1";
+    /// Respiratory Waveform Storage (1.2.840.10008.5.1.4.1.1.9.6.1)
     pub const RESPIRATORY_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.6.1";
+    /// Multi-channel Respiratory Waveform Storage (1.2.840.10008.5.1.4.1.1.9.6.2)
     pub const MULTICHANNEL_RESPIRATORY_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.6.2";
+    /// Routine Scalp Electroencephalogram Waveform Storage (1.2.840.10008.5.1.4.1.1.9.7.1)
     pub const ROUTINE_SCALP_ELECTROENCEPHALOGRAM_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.7.1";
+    /// Electromyogram Waveform Storage (1.2.840.10008.5.1.4.1.1.9.7.2)
     pub const ELECTROMYOGRAM_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.7.2";
+    /// Electrooculogram Waveform Storage (1.2.840.10008.5.1.4.1.1.9.7.3)
     pub const ELECTROOCULOGRAM_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.7.3";
+    /// Sleep Electroencephalogram Waveform Storage (1.2.840.10008.5.1.4.1.1.9.7.4)
     pub const SLEEP_ELECTROENCEPHALOGRAM_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.7.4";
+    /// Body Position Waveform Storage (1.2.840.10008.5.1.4.1.1.9.8.1)
     pub const BODY_POSITION_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.8.1";
+    /// Waveform Presentation State Storage (1.2.840.10008.5.1.4.1.1.9.100.1)
     pub const WAVEFORM_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.100.1";
+    /// Waveform Acquisition Presentation State Storage (1.2.840.10008.5.1.4.1.1.9.100.2)
     pub const WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.9.100.2";
+    /// Standalone Modality LUT Storage (Retired) (1.2.840.10008.5.1.4.1.1.10)
     pub const STANDALONE_MODALITY_LUT_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.10";
+    /// Standalone VOI LUT Storage (Retired) (1.2.840.10008.5.1.4.1.1.11)
     pub const STANDALONE_VOILUT_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.11";
+    /// Grayscale Softcopy Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.1)
     pub const GRAYSCALE_SOFTCOPY_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.1";
+    /// Color Softcopy Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.2)
     pub const COLOR_SOFTCOPY_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.2";
+    /// Pseudo-Color Softcopy Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.3)
     pub const PSEUDO_COLOR_SOFTCOPY_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.3";
+    /// Blending Softcopy Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.4)
     pub const BLENDING_SOFTCOPY_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.4";
+    /// XA/XRF Grayscale Softcopy Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.5)
     pub const XAXRF_GRAYSCALE_SOFTCOPY_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.5";
+    /// Grayscale Planar MPR Volumetric Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.6)
     pub const GRAYSCALE_PLANAR_MPR_VOLUMETRIC_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.6";
+    /// Compositing Planar MPR Volumetric Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.7)
     pub const COMPOSITING_PLANAR_MPR_VOLUMETRIC_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.7";
+    /// Advanced Blending Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.8)
     pub const ADVANCED_BLENDING_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.8";
+    /// Volume Rendering Volumetric Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.9)
     pub const VOLUME_RENDERING_VOLUMETRIC_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.9";
+    /// Segmented Volume Rendering Volumetric Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.10)
     pub const SEGMENTED_VOLUME_RENDERING_VOLUMETRIC_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.10";
+    /// Multiple Volume Rendering Volumetric Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.11)
     pub const MULTIPLE_VOLUME_RENDERING_VOLUMETRIC_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.11";
+    /// Variable Modality LUT Softcopy Presentation State Storage (1.2.840.10008.5.1.4.1.1.11.12)
     pub const VARIABLE_MODALITY_LUT_SOFTCOPY_PRESENTATION_STATE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.11.12";
+    /// X-Ray Angiographic Image Storage (1.2.840.10008.5.1.4.1.1.12.1)
     pub const X_RAY_ANGIOGRAPHIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.12.1";
+    /// Enhanced XA Image Storage (1.2.840.10008.5.1.4.1.1.12.1.1)
     pub const ENHANCED_XA_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.12.1.1";
+    /// X-Ray Radiofluoroscopic Image Storage (1.2.840.10008.5.1.4.1.1.12.2)
     pub const X_RAY_RADIOFLUOROSCOPIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.12.2";
+    /// Enhanced XRF Image Storage (1.2.840.10008.5.1.4.1.1.12.2.1)
     pub const ENHANCED_XRF_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.12.2.1";
+    /// X-Ray Angiographic Bi-Plane Image Storage (Retired) (1.2.840.10008.5.1.4.1.1.12.3)
     pub const X_RAY_ANGIOGRAPHIC_BI_PLANE_IMAGE_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.12.3";
+    /// X-Ray 3D Angiographic Image Storage (1.2.840.10008.5.1.4.1.1.13.1.1)
     pub const X_RAY3_D_ANGIOGRAPHIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.13.1.1";
+    /// X-Ray 3D Craniofacial Image Storage (1.2.840.10008.5.1.4.1.1.13.1.2)
     pub const X_RAY3_D_CRANIOFACIAL_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.13.1.2";
+    /// Breast Tomosynthesis Image Storage (1.2.840.10008.5.1.4.1.1.13.1.3)
     pub const BREAST_TOMOSYNTHESIS_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.13.1.3";
+    /// Breast Projection X-Ray Image Storage - For Presentation (1.2.840.10008.5.1.4.1.1.13.1.4)
     pub const BREAST_PROJECTION_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION: &str = "1.2.840.10008.5.1.4.1.1.13.1.4";
+    /// Breast Projection X-Ray Image Storage - For Processing (1.2.840.10008.5.1.4.1.1.13.1.5)
     pub const BREAST_PROJECTION_X_RAY_IMAGE_STORAGE_FOR_PROCESSING: &str = "1.2.840.10008.5.1.4.1.1.13.1.5";
+    /// Intravascular Optical Coherence Tomography Image Storage - For Presentation (1.2.840.10008.5.1.4.1.1.14.1)
     pub const INTRAVASCULAR_OPTICAL_COHERENCE_TOMOGRAPHY_IMAGE_STORAGE_FOR_PRESENTATION: &str = "1.2.840.10008.5.1.4.1.1.14.1";
+    /// Intravascular Optical Coherence Tomography Image Storage - For Processing (1.2.840.10008.5.1.4.1.1.14.2)
     pub const INTRAVASCULAR_OPTICAL_COHERENCE_TOMOGRAPHY_IMAGE_STORAGE_FOR_PROCESSING: &str = "1.2.840.10008.5.1.4.1.1.14.2";
+    /// Nuclear Medicine Image Storage (1.2.840.10008.5.1.4.1.1.20)
     pub const NUCLEAR_MEDICINE_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.20";
+    /// Parametric Map Storage (1.2.840.10008.5.1.4.1.1.30)
     pub const PARAMETRIC_MAP_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.30";
+    /// Raw Data Storage (1.2.840.10008.5.1.4.1.1.66)
     pub const RAW_DATA_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66";
+    /// Spatial Registration Storage (1.2.840.10008.5.1.4.1.1.66.1)
     pub const SPATIAL_REGISTRATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.1";
+    /// Spatial Fiducials Storage (1.2.840.10008.5.1.4.1.1.66.2)
     pub const SPATIAL_FIDUCIALS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.2";
+    /// Deformable Spatial Registration Storage (1.2.840.10008.5.1.4.1.1.66.3)
     pub const DEFORMABLE_SPATIAL_REGISTRATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.3";
+    /// Segmentation Storage (1.2.840.10008.5.1.4.1.1.66.4)
     pub const SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.4";
+    /// Surface Segmentation Storage (1.2.840.10008.5.1.4.1.1.66.5)
     pub const SURFACE_SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.5";
+    /// Tractography Results Storage (1.2.840.10008.5.1.4.1.1.66.6)
     pub const TRACTOGRAPHY_RESULTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.6";
+    /// Label Map Segmentation Storage (1.2.840.10008.5.1.4.1.1.66.7)
     pub const LABEL_MAP_SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.7";
+    /// Height Map Segmentation Storage (1.2.840.10008.5.1.4.1.1.66.8)
     pub const HEIGHT_MAP_SEGMENTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.66.8";
+    /// Real World Value Mapping Storage (1.2.840.10008.5.1.4.1.1.67)
     pub const REAL_WORLD_VALUE_MAPPING_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.67";
+    /// Surface Scan Mesh Storage (1.2.840.10008.5.1.4.1.1.68.1)
     pub const SURFACE_SCAN_MESH_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.68.1";
+    /// Surface Scan Point Cloud Storage (1.2.840.10008.5.1.4.1.1.68.2)
     pub const SURFACE_SCAN_POINT_CLOUD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.68.2";
+    /// VL Image Storage - Trial (Retired) (1.2.840.10008.5.1.4.1.1.77.1)
     pub const VL_IMAGE_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.77.1";
+    /// VL Multi-frame Image Storage - Trial (Retired) (1.2.840.10008.5.1.4.1.1.77.2)
     pub const VL_MULTI_FRAME_IMAGE_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.77.2";
+    /// VL Endoscopic Image Storage (1.2.840.10008.5.1.4.1.1.77.1.1)
     pub const VL_ENDOSCOPIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.1";
+    /// Video Endoscopic Image Storage (1.2.840.10008.5.1.4.1.1.77.1.1.1)
     pub const VIDEO_ENDOSCOPIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.1.1";
+    /// VL Microscopic Image Storage (1.2.840.10008.5.1.4.1.1.77.1.2)
     pub const VL_MICROSCOPIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.2";
+    /// Video Microscopic Image Storage (1.2.840.10008.5.1.4.1.1.77.1.2.1)
     pub const VIDEO_MICROSCOPIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.2.1";
+    /// VL Slide-Coordinates Microscopic Image Storage (1.2.840.10008.5.1.4.1.1.77.1.3)
     pub const VL_SLIDE_COORDINATES_MICROSCOPIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.3";
+    /// VL Photographic Image Storage (1.2.840.10008.5.1.4.1.1.77.1.4)
     pub const VL_PHOTOGRAPHIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.4";
+    /// Video Photographic Image Storage (1.2.840.10008.5.1.4.1.1.77.1.4.1)
     pub const VIDEO_PHOTOGRAPHIC_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.4.1";
+    /// Ophthalmic Photography 8 Bit Image Storage (1.2.840.10008.5.1.4.1.1.77.1.5.1)
     pub const OPHTHALMIC_PHOTOGRAPHY8_BIT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.1";
+    /// Ophthalmic Photography 16 Bit Image Storage (1.2.840.10008.5.1.4.1.1.77.1.5.2)
     pub const OPHTHALMIC_PHOTOGRAPHY16_BIT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.2";
+    /// Stereometric Relationship Storage (1.2.840.10008.5.1.4.1.1.77.1.5.3)
     pub const STEREOMETRIC_RELATIONSHIP_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.3";
+    /// Ophthalmic Tomography Image Storage (1.2.840.10008.5.1.4.1.1.77.1.5.4)
     pub const OPHTHALMIC_TOMOGRAPHY_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.4";
+    /// Wide Field Ophthalmic Photography Stereographic Projection Image Storage (1.2.840.10008.5.1.4.1.1.77.1.5.5)
     pub const WIDE_FIELD_OPHTHALMIC_PHOTOGRAPHY_STEREOGRAPHIC_PROJECTION_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.5";
+    /// Wide Field Ophthalmic Photography 3D Coordinates Image Storage (1.2.840.10008.5.1.4.1.1.77.1.5.6)
     pub const WIDE_FIELD_OPHTHALMIC_PHOTOGRAPHY3_D_COORDINATES_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.6";
+    /// Ophthalmic Optical Coherence Tomography En Face Image Storage (1.2.840.10008.5.1.4.1.1.77.1.5.7)
     pub const OPHTHALMIC_OPTICAL_COHERENCE_TOMOGRAPHY_EN_FACE_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.7";
+    /// Ophthalmic Optical Coherence Tomography B-scan Volume Analysis Storage (1.2.840.10008.5.1.4.1.1.77.1.5.8)
     pub const OPHTHALMIC_OPTICAL_COHERENCE_TOMOGRAPHY_BSCAN_VOLUME_ANALYSIS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.5.8";
+    /// VL Whole Slide Microscopy Image Storage (1.2.840.10008.5.1.4.1.1.77.1.6)
     pub const VL_WHOLE_SLIDE_MICROSCOPY_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.6";
+    /// Dermoscopic Photography Image Storage (1.2.840.10008.5.1.4.1.1.77.1.7)
     pub const DERMOSCOPIC_PHOTOGRAPHY_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.7";
+    /// Confocal Microscopy Image Storage (1.2.840.10008.5.1.4.1.1.77.1.8)
     pub const CONFOCAL_MICROSCOPY_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.8";
+    /// Confocal Microscopy Tiled Pyramidal Image Storage (1.2.840.10008.5.1.4.1.1.77.1.9)
     pub const CONFOCAL_MICROSCOPY_TILED_PYRAMIDAL_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.77.1.9";
+    /// Lensometry Measurements Storage (1.2.840.10008.5.1.4.1.1.78.1)
     pub const LENSOMETRY_MEASUREMENTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.1";
+    /// Autorefraction Measurements Storage (1.2.840.10008.5.1.4.1.1.78.2)
     pub const AUTOREFRACTION_MEASUREMENTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.2";
+    /// Keratometry Measurements Storage (1.2.840.10008.5.1.4.1.1.78.3)
     pub const KERATOMETRY_MEASUREMENTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.3";
+    /// Subjective Refraction Measurements Storage (1.2.840.10008.5.1.4.1.1.78.4)
     pub const SUBJECTIVE_REFRACTION_MEASUREMENTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.4";
+    /// Visual Acuity Measurements Storage (1.2.840.10008.5.1.4.1.1.78.5)
     pub const VISUAL_ACUITY_MEASUREMENTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.5";
+    /// Spectacle Prescription Report Storage (1.2.840.10008.5.1.4.1.1.78.6)
     pub const SPECTACLE_PRESCRIPTION_REPORT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.6";
+    /// Ophthalmic Axial Measurements Storage (1.2.840.10008.5.1.4.1.1.78.7)
     pub const OPHTHALMIC_AXIAL_MEASUREMENTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.7";
+    /// Intraocular Lens Calculations Storage (1.2.840.10008.5.1.4.1.1.78.8)
     pub const INTRAOCULAR_LENS_CALCULATIONS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.78.8";
+    /// Macular Grid Thickness and Volume Report Storage (1.2.840.10008.5.1.4.1.1.79.1)
     pub const MACULAR_GRID_THICKNESS_AND_VOLUME_REPORT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.79.1";
+    /// Ophthalmic Visual Field Static Perimetry Measurements Storage (1.2.840.10008.5.1.4.1.1.80.1)
     pub const OPHTHALMIC_VISUAL_FIELD_STATIC_PERIMETRY_MEASUREMENTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.80.1";
+    /// Ophthalmic Thickness Map Storage (1.2.840.10008.5.1.4.1.1.81.1)
     pub const OPHTHALMIC_THICKNESS_MAP_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.81.1";
+    /// Corneal Topography Map Storage (1.2.840.10008.5.1.4.1.1.82.1)
     pub const CORNEAL_TOPOGRAPHY_MAP_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.82.1";
+    /// Text SR Storage - Trial (Retired) (1.2.840.10008.5.1.4.1.1.88.1)
     pub const TEXT_SR_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.88.1";
+    /// Audio SR Storage - Trial (Retired) (1.2.840.10008.5.1.4.1.1.88.2)
     pub const AUDIO_SR_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.88.2";
+    /// Detail SR Storage - Trial (Retired) (1.2.840.10008.5.1.4.1.1.88.3)
     pub const DETAIL_SR_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.88.3";
+    /// Comprehensive SR Storage - Trial (Retired) (1.2.840.10008.5.1.4.1.1.88.4)
     pub const COMPREHENSIVE_SR_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.88.4";
+    /// Basic Text SR Storage (1.2.840.10008.5.1.4.1.1.88.11)
     pub const BASIC_TEXT_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.11";
+    /// Enhanced SR Storage (1.2.840.10008.5.1.4.1.1.88.22)
     pub const ENHANCED_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.22";
+    /// Comprehensive SR Storage (1.2.840.10008.5.1.4.1.1.88.33)
     pub const COMPREHENSIVE_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.33";
+    /// Comprehensive 3D SR Storage (1.2.840.10008.5.1.4.1.1.88.34)
     pub const COMPREHENSIVE3_DSR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.34";
+    /// Extensible SR Storage (1.2.840.10008.5.1.4.1.1.88.35)
     pub const EXTENSIBLE_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.35";
+    /// Procedure Log Storage (1.2.840.10008.5.1.4.1.1.88.40)
     pub const PROCEDURE_LOG_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.40";
+    /// Mammography CAD SR Storage (1.2.840.10008.5.1.4.1.1.88.50)
     pub const MAMMOGRAPHY_CADSR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.50";
+    /// Key Object Selection Document Storage (1.2.840.10008.5.1.4.1.1.88.59)
     pub const KEY_OBJECT_SELECTION_DOCUMENT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.59";
+    /// Chest CAD SR Storage (1.2.840.10008.5.1.4.1.1.88.65)
     pub const CHEST_CADSR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.65";
+    /// X-Ray Radiation Dose SR Storage (1.2.840.10008.5.1.4.1.1.88.67)
     pub const X_RAY_RADIATION_DOSE_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.67";
+    /// Radiopharmaceutical Radiation Dose SR Storage (1.2.840.10008.5.1.4.1.1.88.68)
     pub const RADIOPHARMACEUTICAL_RADIATION_DOSE_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.68";
+    /// Colon CAD SR Storage (1.2.840.10008.5.1.4.1.1.88.69)
     pub const COLON_CADSR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.69";
+    /// Implantation Plan SR Storage (1.2.840.10008.5.1.4.1.1.88.70)
     pub const IMPLANTATION_PLAN_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.70";
+    /// Acquisition Context SR Storage (1.2.840.10008.5.1.4.1.1.88.71)
     pub const ACQUISITION_CONTEXT_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.71";
+    /// Simplified Adult Echo SR Storage (1.2.840.10008.5.1.4.1.1.88.72)
     pub const SIMPLIFIED_ADULT_ECHO_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.72";
+    /// Patient Radiation Dose SR Storage (1.2.840.10008.5.1.4.1.1.88.73)
     pub const PATIENT_RADIATION_DOSE_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.73";
+    /// Planned Imaging Agent Administration SR Storage (1.2.840.10008.5.1.4.1.1.88.74)
     pub const PLANNED_IMAGING_AGENT_ADMINISTRATION_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.74";
+    /// Performed Imaging Agent Administration SR Storage (1.2.840.10008.5.1.4.1.1.88.75)
     pub const PERFORMED_IMAGING_AGENT_ADMINISTRATION_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.75";
+    /// Enhanced X-Ray Radiation Dose SR Storage (1.2.840.10008.5.1.4.1.1.88.76)
     pub const ENHANCED_X_RAY_RADIATION_DOSE_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.76";
+    /// Waveform Annotation SR Storage (1.2.840.10008.5.1.4.1.1.88.77)
     pub const WAVEFORM_ANNOTATION_SR_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.88.77";
+    /// Content Assessment Results Storage (1.2.840.10008.5.1.4.1.1.90.1)
     pub const CONTENT_ASSESSMENT_RESULTS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.90.1";
+    /// Microscopy Bulk Simple Annotations Storage (1.2.840.10008.5.1.4.1.1.91.1)
     pub const MICROSCOPY_BULK_SIMPLE_ANNOTATIONS_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.91.1";
+    /// Encapsulated PDF Storage (1.2.840.10008.5.1.4.1.1.104.1)
     pub const ENCAPSULATED_PDF_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.1";
+    /// Encapsulated CDA Storage (1.2.840.10008.5.1.4.1.1.104.2)
     pub const ENCAPSULATED_CDA_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.2";
+    /// Encapsulated STL Storage (1.2.840.10008.5.1.4.1.1.104.3)
     pub const ENCAPSULATED_STL_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.3";
+    /// Encapsulated OBJ Storage (1.2.840.10008.5.1.4.1.1.104.4)
     pub const ENCAPSULATED_OBJ_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.4";
+    /// Encapsulated MTL Storage (1.2.840.10008.5.1.4.1.1.104.5)
     pub const ENCAPSULATED_MTL_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.104.5";
+    /// Positron Emission Tomography Image Storage (1.2.840.10008.5.1.4.1.1.128)
     pub const POSITRON_EMISSION_TOMOGRAPHY_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.128";
+    /// Legacy Converted Enhanced PET Image Storage (1.2.840.10008.5.1.4.1.1.128.1)
     pub const LEGACY_CONVERTED_ENHANCED_PET_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.128.1";
+    /// Standalone PET Curve Storage (Retired) (1.2.840.10008.5.1.4.1.1.129)
     pub const STANDALONE_PET_CURVE_STORAGE_RETIRED: &str = "1.2.840.10008.5.1.4.1.1.129";
+    /// Enhanced PET Image Storage (1.2.840.10008.5.1.4.1.1.130)
     pub const ENHANCED_PET_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.130";
+    /// Basic Structured Display Storage (1.2.840.10008.5.1.4.1.1.131)
     pub const BASIC_STRUCTURED_DISPLAY_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.131";
+    /// CT Defined Procedure Protocol Storage (1.2.840.10008.5.1.4.1.1.200.1)
     pub const CT_DEFINED_PROCEDURE_PROTOCOL_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.200.1";
+    /// CT Performed Procedure Protocol Storage (1.2.840.10008.5.1.4.1.1.200.2)
     pub const CT_PERFORMED_PROCEDURE_PROTOCOL_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.200.2";
+    /// Protocol Approval Storage (1.2.840.10008.5.1.4.1.1.200.3)
     pub const PROTOCOL_APPROVAL_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.200.3";
+    /// Protocol Approval Information Model - FIND (1.2.840.10008.5.1.4.1.1.200.4)
     pub const PROTOCOL_APPROVAL_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.1.1.200.4";
+    /// Protocol Approval Information Model - MOVE (1.2.840.10008.5.1.4.1.1.200.5)
     pub const PROTOCOL_APPROVAL_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.1.1.200.5";
+    /// Protocol Approval Information Model - GET (1.2.840.10008.5.1.4.1.1.200.6)
     pub const PROTOCOL_APPROVAL_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.1.1.200.6";
+    /// XA Defined Procedure Protocol Storage (1.2.840.10008.5.1.4.1.1.200.7)
     pub const XA_DEFINED_PROCEDURE_PROTOCOL_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.200.7";
+    /// XA Performed Procedure Protocol Storage (1.2.840.10008.5.1.4.1.1.200.8)
     pub const XA_PERFORMED_PROCEDURE_PROTOCOL_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.200.8";
+    /// Inventory Storage (1.2.840.10008.5.1.4.1.1.201.1)
     pub const INVENTORY_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.201.1";
+    /// Inventory - FIND (1.2.840.10008.5.1.4.1.1.201.2)
     pub const INVENTORY_FIND: &str = "1.2.840.10008.5.1.4.1.1.201.2";
+    /// Inventory - MOVE (1.2.840.10008.5.1.4.1.1.201.3)
     pub const INVENTORY_MOVE: &str = "1.2.840.10008.5.1.4.1.1.201.3";
+    /// Inventory - GET (1.2.840.10008.5.1.4.1.1.201.4)
     pub const INVENTORY_GET: &str = "1.2.840.10008.5.1.4.1.1.201.4";
+    /// Inventory Creation (1.2.840.10008.5.1.4.1.1.201.5)
     pub const INVENTORY_CREATION: &str = "1.2.840.10008.5.1.4.1.1.201.5";
+    /// Repository Query (1.2.840.10008.5.1.4.1.1.201.6)
     pub const REPOSITORY_QUERY: &str = "1.2.840.10008.5.1.4.1.1.201.6";
+    /// Storage Management SOP Instance (1.2.840.10008.5.1.4.1.1.201.1.1)
     pub const STORAGE_MANAGEMENT_INSTANCE: &str = "1.2.840.10008.5.1.4.1.1.201.1.1";
+    /// RT Image Storage (1.2.840.10008.5.1.4.1.1.481.1)
     pub const RT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.1";
+    /// RT Dose Storage (1.2.840.10008.5.1.4.1.1.481.2)
     pub const RT_DOSE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.2";
+    /// RT Structure Set Storage (1.2.840.10008.5.1.4.1.1.481.3)
     pub const RT_STRUCTURE_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.3";
+    /// RT Beams Treatment Record Storage (1.2.840.10008.5.1.4.1.1.481.4)
     pub const RT_BEAMS_TREATMENT_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.4";
+    /// RT Plan Storage (1.2.840.10008.5.1.4.1.1.481.5)
     pub const RT_PLAN_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.5";
+    /// RT Brachy Treatment Record Storage (1.2.840.10008.5.1.4.1.1.481.6)
     pub const RT_BRACHY_TREATMENT_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.6";
+    /// RT Treatment Summary Record Storage (1.2.840.10008.5.1.4.1.1.481.7)
     pub const RT_TREATMENT_SUMMARY_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.7";
+    /// RT Ion Plan Storage (1.2.840.10008.5.1.4.1.1.481.8)
     pub const RT_ION_PLAN_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.8";
+    /// RT Ion Beams Treatment Record Storage (1.2.840.10008.5.1.4.1.1.481.9)
     pub const RT_ION_BEAMS_TREATMENT_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.9";
+    /// RT Physician Intent Storage (1.2.840.10008.5.1.4.1.1.481.10)
     pub const RT_PHYSICIAN_INTENT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.10";
+    /// RT Segment Annotation Storage (1.2.840.10008.5.1.4.1.1.481.11)
     pub const RT_SEGMENT_ANNOTATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.11";
+    /// RT Radiation Set Storage (1.2.840.10008.5.1.4.1.1.481.12)
     pub const RT_RADIATION_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.12";
+    /// C-Arm Photon-Electron Radiation Storage (1.2.840.10008.5.1.4.1.1.481.13)
     pub const C_ARM_PHOTON_ELECTRON_RADIATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.13";
+    /// Tomotherapeutic Radiation Storage (1.2.840.10008.5.1.4.1.1.481.14)
     pub const TOMOTHERAPEUTIC_RADIATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.14";
+    /// Robotic-Arm Radiation Storage (1.2.840.10008.5.1.4.1.1.481.15)
     pub const ROBOTIC_ARM_RADIATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.15";
+    /// RT Radiation Record Set Storage (1.2.840.10008.5.1.4.1.1.481.16)
     pub const RT_RADIATION_RECORD_SET_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.16";
+    /// RT Radiation Salvage Record Storage (1.2.840.10008.5.1.4.1.1.481.17)
     pub const RT_RADIATION_SALVAGE_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.17";
+    /// Tomotherapeutic Radiation Record Storage (1.2.840.10008.5.1.4.1.1.481.18)
     pub const TOMOTHERAPEUTIC_RADIATION_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.18";
+    /// C-Arm Photon-Electron Radiation Record Storage (1.2.840.10008.5.1.4.1.1.481.19)
     pub const C_ARM_PHOTON_ELECTRON_RADIATION_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.19";
+    /// Robotic Radiation Record Storage (1.2.840.10008.5.1.4.1.1.481.20)
     pub const ROBOTIC_RADIATION_RECORD_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.20";
+    /// RT Radiation Set Delivery Instruction Storage (1.2.840.10008.5.1.4.1.1.481.21)
     pub const RT_RADIATION_SET_DELIVERY_INSTRUCTION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.21";
+    /// RT Treatment Preparation Storage (1.2.840.10008.5.1.4.1.1.481.22)
     pub const RT_TREATMENT_PREPARATION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.22";
+    /// Enhanced RT Image Storage (1.2.840.10008.5.1.4.1.1.481.23)
     pub const ENHANCED_RT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.23";
+    /// Enhanced Continuous RT Image Storage (1.2.840.10008.5.1.4.1.1.481.24)
     pub const ENHANCED_CONTINUOUS_RT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.24";
+    /// RT Patient Position Acquisition Instruction Storage (1.2.840.10008.5.1.4.1.1.481.25)
     pub const RT_PATIENT_POSITION_ACQUISITION_INSTRUCTION_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.481.25";
+    /// DICOS CT Image Storage (1.2.840.10008.5.1.4.1.1.501.1)
     pub const DICOSCT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.501.1";
+    /// DICOS Digital X-Ray Image Storage - For Presentation (1.2.840.10008.5.1.4.1.1.501.2.1)
     pub const DICOS_DIGITAL_X_RAY_IMAGE_STORAGE_FOR_PRESENTATION: &str = "1.2.840.10008.5.1.4.1.1.501.2.1";
+    /// DICOS Digital X-Ray Image Storage - For Processing (1.2.840.10008.5.1.4.1.1.501.2.2)
     pub const DICOS_DIGITAL_X_RAY_IMAGE_STORAGE_FOR_PROCESSING: &str = "1.2.840.10008.5.1.4.1.1.501.2.2";
+    /// DICOS Threat Detection Report Storage (1.2.840.10008.5.1.4.1.1.501.3)
     pub const DICOS_THREAT_DETECTION_REPORT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.501.3";
+    /// DICOS 2D AIT Storage (1.2.840.10008.5.1.4.1.1.501.4)
     pub const DICOS2_DAIT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.501.4";
+    /// DICOS 3D AIT Storage (1.2.840.10008.5.1.4.1.1.501.5)
     pub const DICOS3_DAIT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.501.5";
+    /// DICOS Quadrupole Resonance (QR) Storage (1.2.840.10008.5.1.4.1.1.501.6)
     pub const DICOS_QUADRUPOLE_RESONANCE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.501.6";
+    /// Eddy Current Image Storage (1.2.840.10008.5.1.4.1.1.601.1)
     pub const EDDY_CURRENT_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.601.1";
+    /// Eddy Current Multi-frame Image Storage (1.2.840.10008.5.1.4.1.1.601.2)
     pub const EDDY_CURRENT_MULTI_FRAME_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.601.2";
+    /// Thermography Image Storage (1.2.840.10008.5.1.4.1.1.601.3)
     pub const THERMOGRAPHY_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.601.3";
+    /// Thermography Multi-frame Image Storage (1.2.840.10008.5.1.4.1.1.601.4)
     pub const THERMOGRAPHY_MULTI_FRAME_IMAGE_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.601.4";
+    /// Ultrasound Waveform Storage (1.2.840.10008.5.1.4.1.1.601.5)
     pub const ULTRASOUND_WAVEFORM_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.601.5";
+    /// Patient Root Query/Retrieve Information Model - FIND (1.2.840.10008.5.1.4.1.2.1.1)
     pub const PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.1.2.1.1";
+    /// Patient Root Query/Retrieve Information Model - MOVE (1.2.840.10008.5.1.4.1.2.1.2)
     pub const PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.1.2.1.2";
+    /// Patient Root Query/Retrieve Information Model - GET (1.2.840.10008.5.1.4.1.2.1.3)
     pub const PATIENT_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.1.2.1.3";
+    /// Study Root Query/Retrieve Information Model - FIND (1.2.840.10008.5.1.4.1.2.2.1)
     pub const STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.1.2.2.1";
+    /// Study Root Query/Retrieve Information Model - MOVE (1.2.840.10008.5.1.4.1.2.2.2)
     pub const STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
+    /// Study Root Query/Retrieve Information Model - GET (1.2.840.10008.5.1.4.1.2.2.3)
     pub const STUDY_ROOT_QUERY_RETRIEVE_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.1.2.2.3";
+    /// Patient/Study Only Query/Retrieve Information Model - FIND (Retired) (1.2.840.10008.5.1.4.1.2.3.1)
     pub const PATIENT_STUDY_ONLY_QUERY_RETRIEVE_INFORMATION_MODEL_FIND_RETIRED: &str = "1.2.840.10008.5.1.4.1.2.3.1";
+    /// Patient/Study Only Query/Retrieve Information Model - MOVE (Retired) (1.2.840.10008.5.1.4.1.2.3.2)
     pub const PATIENT_STUDY_ONLY_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE_RETIRED: &str = "1.2.840.10008.5.1.4.1.2.3.2";
+    /// Patient/Study Only Query/Retrieve Information Model - GET (Retired) (1.2.840.10008.5.1.4.1.2.3.3)
     pub const PATIENT_STUDY_ONLY_QUERY_RETRIEVE_INFORMATION_MODEL_GET_RETIRED: &str = "1.2.840.10008.5.1.4.1.2.3.3";
+    /// Composite Instance Root Retrieve - MOVE (1.2.840.10008.5.1.4.1.2.4.2)
     pub const COMPOSITE_INSTANCE_ROOT_RETRIEVE_MOVE: &str = "1.2.840.10008.5.1.4.1.2.4.2";
+    /// Composite Instance Root Retrieve - GET (1.2.840.10008.5.1.4.1.2.4.3)
     pub const COMPOSITE_INSTANCE_ROOT_RETRIEVE_GET: &str = "1.2.840.10008.5.1.4.1.2.4.3";
+    /// Composite Instance Retrieve Without Bulk Data - GET (1.2.840.10008.5.1.4.1.2.5.3)
     pub const COMPOSITE_INSTANCE_RETRIEVE_WITHOUT_BULK_DATA_GET: &str = "1.2.840.10008.5.1.4.1.2.5.3";
+    /// Defined Procedure Protocol Information Model - FIND (1.2.840.10008.5.1.4.20.1)
     pub const DEFINED_PROCEDURE_PROTOCOL_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.20.1";
+    /// Defined Procedure Protocol Information Model - MOVE (1.2.840.10008.5.1.4.20.2)
     pub const DEFINED_PROCEDURE_PROTOCOL_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.20.2";
+    /// Defined Procedure Protocol Information Model - GET (1.2.840.10008.5.1.4.20.3)
     pub const DEFINED_PROCEDURE_PROTOCOL_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.20.3";
+    /// Modality Worklist Information Model - FIND (1.2.840.10008.5.1.4.31)
     pub const MODALITY_WORKLIST_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.31";
+    /// General Purpose Worklist Management Meta SOP Class (Retired) (1.2.840.10008.5.1.4.32)
     pub const GENERAL_PURPOSE_WORKLIST_MANAGEMENT_META_RETIRED: &str = "1.2.840.10008.5.1.4.32";
+    /// General Purpose Worklist Information Model - FIND (Retired) (1.2.840.10008.5.1.4.32.1)
     pub const GENERAL_PURPOSE_WORKLIST_INFORMATION_MODEL_FIND_RETIRED: &str = "1.2.840.10008.5.1.4.32.1";
+    /// General Purpose Scheduled Procedure Step SOP Class (Retired) (1.2.840.10008.5.1.4.32.2)
     pub const GENERAL_PURPOSE_SCHEDULED_PROCEDURE_STEP_RETIRED: &str = "1.2.840.10008.5.1.4.32.2";
+    /// General Purpose Performed Procedure Step SOP Class (Retired) (1.2.840.10008.5.1.4.32.3)
     pub const GENERAL_PURPOSE_PERFORMED_PROCEDURE_STEP_RETIRED: &str = "1.2.840.10008.5.1.4.32.3";
+    /// Instance Availability Notification SOP Class (1.2.840.10008.5.1.4.33)
     pub const INSTANCE_AVAILABILITY_NOTIFICATION: &str = "1.2.840.10008.5.1.4.33";
+    /// RT Beams Delivery Instruction Storage - Trial (Retired) (1.2.840.10008.5.1.4.34.1)
     pub const RT_BEAMS_DELIVERY_INSTRUCTION_STORAGE_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.1";
+    /// RT Conventional Machine Verification - Trial (Retired) (1.2.840.10008.5.1.4.34.2)
     pub const RT_CONVENTIONAL_MACHINE_VERIFICATION_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.2";
+    /// RT Ion Machine Verification - Trial (Retired) (1.2.840.10008.5.1.4.34.3)
     pub const RT_ION_MACHINE_VERIFICATION_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.3";
+    /// Unified Worklist and Procedure Step Service Class - Trial (Retired) (1.2.840.10008.5.1.4.34.4)
     pub const UNIFIED_WORKLIST_AND_PROCEDURE_STEP_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.4";
+    /// Unified Procedure Step - Push SOP Class - Trial (Retired) (1.2.840.10008.5.1.4.34.4.1)
     pub const UNIFIED_PROCEDURE_STEP_PUSH_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.4.1";
+    /// Unified Procedure Step - Watch SOP Class - Trial (Retired) (1.2.840.10008.5.1.4.34.4.2)
     pub const UNIFIED_PROCEDURE_STEP_WATCH_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.4.2";
+    /// Unified Procedure Step - Pull SOP Class - Trial (Retired) (1.2.840.10008.5.1.4.34.4.3)
     pub const UNIFIED_PROCEDURE_STEP_PULL_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.4.3";
+    /// Unified Procedure Step - Event SOP Class - Trial (Retired) (1.2.840.10008.5.1.4.34.4.4)
     pub const UNIFIED_PROCEDURE_STEP_EVENT_TRIAL_RETIRED: &str = "1.2.840.10008.5.1.4.34.4.4";
+    /// UPS Global Subscription SOP Instance (1.2.840.10008.5.1.4.34.5)
     pub const UPS_GLOBAL_SUBSCRIPTION_INSTANCE: &str = "1.2.840.10008.5.1.4.34.5";
+    /// UPS Filtered Global Subscription SOP Instance (1.2.840.10008.5.1.4.34.5.1)
     pub const UPS_FILTERED_GLOBAL_SUBSCRIPTION_INSTANCE: &str = "1.2.840.10008.5.1.4.34.5.1";
+    /// Unified Worklist and Procedure Step Service Class (1.2.840.10008.5.1.4.34.6)
     pub const UNIFIED_WORKLIST_AND_PROCEDURE_STEP: &str = "1.2.840.10008.5.1.4.34.6";
+    /// Unified Procedure Step - Push SOP Class (1.2.840.10008.5.1.4.34.6.1)
     pub const UNIFIED_PROCEDURE_STEP_PUSH: &str = "1.2.840.10008.5.1.4.34.6.1";
+    /// Unified Procedure Step - Watch SOP Class (1.2.840.10008.5.1.4.34.6.2)
     pub const UNIFIED_PROCEDURE_STEP_WATCH: &str = "1.2.840.10008.5.1.4.34.6.2";
+    /// Unified Procedure Step - Pull SOP Class (1.2.840.10008.5.1.4.34.6.3)
     pub const UNIFIED_PROCEDURE_STEP_PULL: &str = "1.2.840.10008.5.1.4.34.6.3";
+    /// Unified Procedure Step - Event SOP Class (1.2.840.10008.5.1.4.34.6.4)
     pub const UNIFIED_PROCEDURE_STEP_EVENT: &str = "1.2.840.10008.5.1.4.34.6.4";
+    /// Unified Procedure Step - Query SOP Class (1.2.840.10008.5.1.4.34.6.5)
     pub const UNIFIED_PROCEDURE_STEP_QUERY: &str = "1.2.840.10008.5.1.4.34.6.5";
+    /// RT Beams Delivery Instruction Storage (1.2.840.10008.5.1.4.34.7)
     pub const RT_BEAMS_DELIVERY_INSTRUCTION_STORAGE: &str = "1.2.840.10008.5.1.4.34.7";
+    /// RT Conventional Machine Verification (1.2.840.10008.5.1.4.34.8)
     pub const RT_CONVENTIONAL_MACHINE_VERIFICATION: &str = "1.2.840.10008.5.1.4.34.8";
+    /// RT Ion Machine Verification (1.2.840.10008.5.1.4.34.9)
     pub const RT_ION_MACHINE_VERIFICATION: &str = "1.2.840.10008.5.1.4.34.9";
+    /// RT Brachy Application Setup Delivery Instruction Storage (1.2.840.10008.5.1.4.34.10)
     pub const RT_BRACHY_APPLICATION_SETUP_DELIVERY_INSTRUCTION_STORAGE: &str = "1.2.840.10008.5.1.4.34.10";
+    /// General Relevant Patient Information Query (1.2.840.10008.5.1.4.37.1)
     pub const GENERAL_RELEVANT_PATIENT_INFORMATION_QUERY: &str = "1.2.840.10008.5.1.4.37.1";
+    /// Breast Imaging Relevant Patient Information Query (1.2.840.10008.5.1.4.37.2)
     pub const BREAST_IMAGING_RELEVANT_PATIENT_INFORMATION_QUERY: &str = "1.2.840.10008.5.1.4.37.2";
+    /// Cardiac Relevant Patient Information Query (1.2.840.10008.5.1.4.37.3)
     pub const CARDIAC_RELEVANT_PATIENT_INFORMATION_QUERY: &str = "1.2.840.10008.5.1.4.37.3";
+    /// Hanging Protocol Storage (1.2.840.10008.5.1.4.38.1)
     pub const HANGING_PROTOCOL_STORAGE: &str = "1.2.840.10008.5.1.4.38.1";
+    /// Hanging Protocol Information Model - FIND (1.2.840.10008.5.1.4.38.2)
     pub const HANGING_PROTOCOL_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.38.2";
+    /// Hanging Protocol Information Model - MOVE (1.2.840.10008.5.1.4.38.3)
     pub const HANGING_PROTOCOL_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.38.3";
+    /// Hanging Protocol Information Model - GET (1.2.840.10008.5.1.4.38.4)
     pub const HANGING_PROTOCOL_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.38.4";
+    /// Color Palette Storage (1.2.840.10008.5.1.4.39.1)
     pub const COLOR_PALETTE_STORAGE: &str = "1.2.840.10008.5.1.4.39.1";
+    /// Color Palette Query/Retrieve Information Model - FIND (1.2.840.10008.5.1.4.39.2)
     pub const COLOR_PALETTE_QUERY_RETRIEVE_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.39.2";
+    /// Color Palette Query/Retrieve Information Model - MOVE (1.2.840.10008.5.1.4.39.3)
     pub const COLOR_PALETTE_QUERY_RETRIEVE_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.39.3";
+    /// Color Palette Query/Retrieve Information Model - GET (1.2.840.10008.5.1.4.39.4)
     pub const COLOR_PALETTE_QUERY_RETRIEVE_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.39.4";
+    /// Product Characteristics Query SOP Class (1.2.840.10008.5.1.4.41)
     pub const PRODUCT_CHARACTERISTICS_QUERY: &str = "1.2.840.10008.5.1.4.41";
+    /// Substance Approval Query SOP Class (1.2.840.10008.5.1.4.42)
     pub const SUBSTANCE_APPROVAL_QUERY: &str = "1.2.840.10008.5.1.4.42";
+    /// Generic Implant Template Storage (1.2.840.10008.5.1.4.43.1)
     pub const GENERIC_IMPLANT_TEMPLATE_STORAGE: &str = "1.2.840.10008.5.1.4.43.1";
+    /// Generic Implant Template Information Model - FIND (1.2.840.10008.5.1.4.43.2)
     pub const GENERIC_IMPLANT_TEMPLATE_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.43.2";
+    /// Generic Implant Template Information Model - MOVE (1.2.840.10008.5.1.4.43.3)
     pub const GENERIC_IMPLANT_TEMPLATE_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.43.3";
+    /// Generic Implant Template Information Model - GET (1.2.840.10008.5.1.4.43.4)
     pub const GENERIC_IMPLANT_TEMPLATE_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.43.4";
+    /// Implant Assembly Template Storage (1.2.840.10008.5.1.4.44.1)
     pub const IMPLANT_ASSEMBLY_TEMPLATE_STORAGE: &str = "1.2.840.10008.5.1.4.44.1";
+    /// Implant Assembly Template Information Model - FIND (1.2.840.10008.5.1.4.44.2)
     pub const IMPLANT_ASSEMBLY_TEMPLATE_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.44.2";
+    /// Implant Assembly Template Information Model - MOVE (1.2.840.10008.5.1.4.44.3)
     pub const IMPLANT_ASSEMBLY_TEMPLATE_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.44.3";
+    /// Implant Assembly Template Information Model - GET (1.2.840.10008.5.1.4.44.4)
     pub const IMPLANT_ASSEMBLY_TEMPLATE_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.44.4";
+    /// Implant Template Group Storage (1.2.840.10008.5.1.4.45.1)
     pub const IMPLANT_TEMPLATE_GROUP_STORAGE: &str = "1.2.840.10008.5.1.4.45.1";
+    /// Implant Template Group Information Model - FIND (1.2.840.10008.5.1.4.45.2)
     pub const IMPLANT_TEMPLATE_GROUP_INFORMATION_MODEL_FIND: &str = "1.2.840.10008.5.1.4.45.2";
+    /// Implant Template Group Information Model - MOVE (1.2.840.10008.5.1.4.45.3)
     pub const IMPLANT_TEMPLATE_GROUP_INFORMATION_MODEL_MOVE: &str = "1.2.840.10008.5.1.4.45.3";
+    /// Implant Template Group Information Model - GET (1.2.840.10008.5.1.4.45.4)
     pub const IMPLANT_TEMPLATE_GROUP_INFORMATION_MODEL_GET: &str = "1.2.840.10008.5.1.4.45.4";
+    /// Native DICOM Model (1.2.840.10008.7.1.1)
     pub const NATIVE_DICOM_MODEL: &str = "1.2.840.10008.7.1.1";
+    /// Abstract Multi-Dimensional Image Model (1.2.840.10008.7.1.2)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL: &str = "1.2.840.10008.7.1.2";
+    /// DICOM Content Mapping Resource (1.2.840.10008.8.1.1)
     pub const DICOM_CONTENT_MAPPING_RESOURCE: &str = "1.2.840.10008.8.1.1";
+    /// Video Endoscopic Image Real-Time Communication (1.2.840.10008.10.1)
     pub const VIDEO_ENDOSCOPIC_IMAGE_REAL_TIME_COMMUNICATION: &str = "1.2.840.10008.10.1";
+    /// Video Photographic Image Real-Time Communication (1.2.840.10008.10.2)
     pub const VIDEO_PHOTOGRAPHIC_IMAGE_REAL_TIME_COMMUNICATION: &str = "1.2.840.10008.10.2";
+    /// Audio Waveform Real-Time Communication (1.2.840.10008.10.3)
     pub const AUDIO_WAVEFORM_REAL_TIME_COMMUNICATION: &str = "1.2.840.10008.10.3";
+    /// Rendition Selection Document Real-Time Communication (1.2.840.10008.10.4)
     pub const RENDITION_SELECTION_DOCUMENT_REAL_TIME_COMMUNICATION: &str = "1.2.840.10008.10.4";
+    /// dicomDeviceName (1.2.840.10008.15.0.3.1)
     pub const DICOM_DEVICE_NAME: &str = "1.2.840.10008.15.0.3.1";
+    /// dicomDescription (1.2.840.10008.15.0.3.2)
     pub const DICOM_DESCRIPTION: &str = "1.2.840.10008.15.0.3.2";
+    /// dicomManufacturer (1.2.840.10008.15.0.3.3)
     pub const DICOM_MANUFACTURER: &str = "1.2.840.10008.15.0.3.3";
+    /// dicomManufacturerModelName (1.2.840.10008.15.0.3.4)
     pub const DICOM_MANUFACTURER_MODEL_NAME: &str = "1.2.840.10008.15.0.3.4";
+    /// dicomSoftwareVersion (1.2.840.10008.15.0.3.5)
     pub const DICOM_SOFTWARE_VERSION: &str = "1.2.840.10008.15.0.3.5";
+    /// dicomVendorData (1.2.840.10008.15.0.3.6)
     pub const DICOM_VENDOR_DATA: &str = "1.2.840.10008.15.0.3.6";
+    /// dicomAETitle (1.2.840.10008.15.0.3.7)
     pub const DICOM_AE_TITLE: &str = "1.2.840.10008.15.0.3.7";
+    /// dicomNetworkConnectionReference (1.2.840.10008.15.0.3.8)
     pub const DICOM_NETWORK_CONNECTION_REFERENCE: &str = "1.2.840.10008.15.0.3.8";
+    /// dicomApplicationCluster (1.2.840.10008.15.0.3.9)
     pub const DICOM_APPLICATION_CLUSTER: &str = "1.2.840.10008.15.0.3.9";
+    /// dicomAssociationInitiator (1.2.840.10008.15.0.3.10)
     pub const DICOM_ASSOCIATION_INITIATOR: &str = "1.2.840.10008.15.0.3.10";
+    /// dicomAssociationAcceptor (1.2.840.10008.15.0.3.11)
     pub const DICOM_ASSOCIATION_ACCEPTOR: &str = "1.2.840.10008.15.0.3.11";
+    /// dicomHostname (1.2.840.10008.15.0.3.12)
     pub const DICOM_HOSTNAME: &str = "1.2.840.10008.15.0.3.12";
+    /// dicomPort (1.2.840.10008.15.0.3.13)
     pub const DICOM_PORT: &str = "1.2.840.10008.15.0.3.13";
+    /// dicomSOPClass (1.2.840.10008.15.0.3.14)
     pub const DICOM_SOP_CLASS: &str = "1.2.840.10008.15.0.3.14";
+    /// dicomTransferRole (1.2.840.10008.15.0.3.15)
     pub const DICOM_TRANSFER_ROLE: &str = "1.2.840.10008.15.0.3.15";
+    /// dicomTransferSyntax (1.2.840.10008.15.0.3.16)
     pub const DICOM_TRANSFER_SYNTAX: &str = "1.2.840.10008.15.0.3.16";
+    /// dicomPrimaryDeviceType (1.2.840.10008.15.0.3.17)
     pub const DICOM_PRIMARY_DEVICE_TYPE: &str = "1.2.840.10008.15.0.3.17";
+    /// dicomRelatedDeviceReference (1.2.840.10008.15.0.3.18)
     pub const DICOM_RELATED_DEVICE_REFERENCE: &str = "1.2.840.10008.15.0.3.18";
+    /// dicomPreferredCalledAETitle (1.2.840.10008.15.0.3.19)
     pub const DICOM_PREFERRED_CALLED_AE_TITLE: &str = "1.2.840.10008.15.0.3.19";
+    /// dicomTLSCyphersuite (1.2.840.10008.15.0.3.20)
     pub const DICOM_TLS_CYPHERSUITE: &str = "1.2.840.10008.15.0.3.20";
+    /// dicomAuthorizedNodeCertificateReference (1.2.840.10008.15.0.3.21)
     pub const DICOM_AUTHORIZED_NODE_CERTIFICATE_REFERENCE: &str = "1.2.840.10008.15.0.3.21";
+    /// dicomThisNodeCertificateReference (1.2.840.10008.15.0.3.22)
     pub const DICOM_THIS_NODE_CERTIFICATE_REFERENCE: &str = "1.2.840.10008.15.0.3.22";
+    /// dicomInstalled (1.2.840.10008.15.0.3.23)
     pub const DICOM_INSTALLED: &str = "1.2.840.10008.15.0.3.23";
+    /// dicomStationName (1.2.840.10008.15.0.3.24)
     pub const DICOM_STATION_NAME: &str = "1.2.840.10008.15.0.3.24";
+    /// dicomDeviceSerialNumber (1.2.840.10008.15.0.3.25)
     pub const DICOM_DEVICE_SERIAL_NUMBER: &str = "1.2.840.10008.15.0.3.25";
+    /// dicomInstitutionName (1.2.840.10008.15.0.3.26)
     pub const DICOM_INSTITUTION_NAME: &str = "1.2.840.10008.15.0.3.26";
+    /// dicomInstitutionAddress (1.2.840.10008.15.0.3.27)
     pub const DICOM_INSTITUTION_ADDRESS: &str = "1.2.840.10008.15.0.3.27";
+    /// dicomInstitutionDepartmentName (1.2.840.10008.15.0.3.28)
     pub const DICOM_INSTITUTION_DEPARTMENT_NAME: &str = "1.2.840.10008.15.0.3.28";
+    /// dicomIssuerOfPatientID (1.2.840.10008.15.0.3.29)
     pub const DICOM_ISSUER_OF_PATIENT_ID: &str = "1.2.840.10008.15.0.3.29";
+    /// dicomPreferredCallingAETitle (1.2.840.10008.15.0.3.30)
     pub const DICOM_PREFERRED_CALLING_AE_TITLE: &str = "1.2.840.10008.15.0.3.30";
+    /// dicomSupportedCharacterSet (1.2.840.10008.15.0.3.31)
     pub const DICOM_SUPPORTED_CHARACTER_SET: &str = "1.2.840.10008.15.0.3.31";
+    /// dicomConfigurationRoot (1.2.840.10008.15.0.4.1)
     pub const DICOM_CONFIGURATION_ROOT: &str = "1.2.840.10008.15.0.4.1";
+    /// dicomDevicesRoot (1.2.840.10008.15.0.4.2)
     pub const DICOM_DEVICES_ROOT: &str = "1.2.840.10008.15.0.4.2";
+    /// dicomUniqueAETitlesRegistryRoot (1.2.840.10008.15.0.4.3)
     pub const DICOM_UNIQUE_AE_TITLES_REGISTRY_ROOT: &str = "1.2.840.10008.15.0.4.3";
+    /// dicomDevice (1.2.840.10008.15.0.4.4)
     pub const DICOM_DEVICE: &str = "1.2.840.10008.15.0.4.4";
+    /// dicomNetworkAE (1.2.840.10008.15.0.4.5)
     pub const DICOM_NETWORK_AE: &str = "1.2.840.10008.15.0.4.5";
+    /// dicomNetworkConnection (1.2.840.10008.15.0.4.6)
     pub const DICOM_NETWORK_CONNECTION: &str = "1.2.840.10008.15.0.4.6";
+    /// dicomUniqueAETitle (1.2.840.10008.15.0.4.7)
     pub const DICOM_UNIQUE_AE_TITLE: &str = "1.2.840.10008.15.0.4.7";
+    /// dicomTransferCapability (1.2.840.10008.15.0.4.8)
     pub const DICOM_TRANSFER_CAPABILITY: &str = "1.2.840.10008.15.0.4.8";
+    /// Universal Coordinated Time (1.2.840.10008.15.1.1)
     pub const UTC: &str = "1.2.840.10008.15.1.1";
+    /// Anatomic Modifier (2) (1.2.840.10008.6.1.1)
     pub const ANATOMIC_MODIFIER2: &str = "1.2.840.10008.6.1.1";
+    /// Anatomic Region (4) (1.2.840.10008.6.1.2)
     pub const ANATOMIC_REGION4: &str = "1.2.840.10008.6.1.2";
+    /// Transducer Approach (5) (1.2.840.10008.6.1.3)
     pub const TRANSDUCER_APPROACH5: &str = "1.2.840.10008.6.1.3";
+    /// Transducer Orientation (6) (1.2.840.10008.6.1.4)
     pub const TRANSDUCER_ORIENTATION6: &str = "1.2.840.10008.6.1.4";
+    /// Ultrasound Beam Path (7) (1.2.840.10008.6.1.5)
     pub const ULTRASOUND_BEAM_PATH7: &str = "1.2.840.10008.6.1.5";
+    /// Angiographic Interventional Device (8) (1.2.840.10008.6.1.6)
     pub const ANGIOGRAPHIC_INTERVENTIONAL_DEVICE8: &str = "1.2.840.10008.6.1.6";
+    /// Image Guided Therapeutic Procedure (9) (1.2.840.10008.6.1.7)
     pub const IMAGE_GUIDED_THERAPEUTIC_PROCEDURE9: &str = "1.2.840.10008.6.1.7";
+    /// Interventional Drug (10) (1.2.840.10008.6.1.8)
     pub const INTERVENTIONAL_DRUG10: &str = "1.2.840.10008.6.1.8";
+    /// Administration Route (11) (1.2.840.10008.6.1.9)
     pub const ADMINISTRATION_ROUTE11: &str = "1.2.840.10008.6.1.9";
+    /// Imaging Contrast Agent (12) (1.2.840.10008.6.1.10)
     pub const IMAGING_CONTRAST_AGENT12: &str = "1.2.840.10008.6.1.10";
+    /// Imaging Contrast Agent Ingredient (13) (1.2.840.10008.6.1.11)
     pub const IMAGING_CONTRAST_AGENT_INGREDIENT13: &str = "1.2.840.10008.6.1.11";
+    /// Radiopharmaceutical Isotope (18) (1.2.840.10008.6.1.12)
     pub const RADIOPHARMACEUTICAL_ISOTOPE18: &str = "1.2.840.10008.6.1.12";
+    /// Patient Orientation (19) (1.2.840.10008.6.1.13)
     pub const PATIENT_ORIENTATION19: &str = "1.2.840.10008.6.1.13";
+    /// Patient Orientation Modifier (20) (1.2.840.10008.6.1.14)
     pub const PATIENT_ORIENTATION_MODIFIER20: &str = "1.2.840.10008.6.1.14";
+    /// Patient Equipment Relationship (21) (1.2.840.10008.6.1.15)
     pub const PATIENT_EQUIPMENT_RELATIONSHIP21: &str = "1.2.840.10008.6.1.15";
+    /// Cranio-Caudad Angulation (23) (1.2.840.10008.6.1.16)
     pub const CRANIO_CAUDAD_ANGULATION23: &str = "1.2.840.10008.6.1.16";
+    /// Radiopharmaceutical (25) (1.2.840.10008.6.1.17)
     pub const RADIOPHARMACEUTICAL25: &str = "1.2.840.10008.6.1.17";
+    /// Nuclear Medicine Projection (26) (1.2.840.10008.6.1.18)
     pub const NUCLEAR_MEDICINE_PROJECTION26: &str = "1.2.840.10008.6.1.18";
+    /// Acquisition Modality (29) (1.2.840.10008.6.1.19)
     pub const ACQUISITION_MODALITY29: &str = "1.2.840.10008.6.1.19";
+    /// DICOM Device (30) (1.2.840.10008.6.1.20)
     pub const DICOM_DEVICE30: &str = "1.2.840.10008.6.1.20";
+    /// Abstract Prior (31) (1.2.840.10008.6.1.21)
     pub const ABSTRACT_PRIOR31: &str = "1.2.840.10008.6.1.21";
+    /// Numeric Value Qualifier (42) (1.2.840.10008.6.1.22)
     pub const NUMERIC_VALUE_QUALIFIER42: &str = "1.2.840.10008.6.1.22";
+    /// Measurement Unit (82) (1.2.840.10008.6.1.23)
     pub const MEASUREMENT_UNIT82: &str = "1.2.840.10008.6.1.23";
+    /// Real World Value Mapping Unit (83) (1.2.840.10008.6.1.24)
     pub const REAL_WORLD_VALUE_MAPPING_UNIT83: &str = "1.2.840.10008.6.1.24";
+    /// Significance Level (220) (1.2.840.10008.6.1.25)
     pub const SIGNIFICANCE_LEVEL220: &str = "1.2.840.10008.6.1.25";
+    /// Measurement Range Concept (221) (1.2.840.10008.6.1.26)
     pub const MEASUREMENT_RANGE_CONCEPT221: &str = "1.2.840.10008.6.1.26";
+    /// Normality (222) (1.2.840.10008.6.1.27)
     pub const NORMALITY222: &str = "1.2.840.10008.6.1.27";
+    /// Normal Range Value (223) (1.2.840.10008.6.1.28)
     pub const NORMAL_RANGE_VALUE223: &str = "1.2.840.10008.6.1.28";
+    /// Selection Method (224) (1.2.840.10008.6.1.29)
     pub const SELECTION_METHOD224: &str = "1.2.840.10008.6.1.29";
+    /// Measurement Uncertainty Concept (225) (1.2.840.10008.6.1.30)
     pub const MEASUREMENT_UNCERTAINTY_CONCEPT225: &str = "1.2.840.10008.6.1.30";
+    /// Population Statistical Descriptor (226) (1.2.840.10008.6.1.31)
     pub const POPULATION_STATISTICAL_DESCRIPTOR226: &str = "1.2.840.10008.6.1.31";
+    /// Sample Statistical Descriptor (227) (1.2.840.10008.6.1.32)
     pub const SAMPLE_STATISTICAL_DESCRIPTOR227: &str = "1.2.840.10008.6.1.32";
+    /// Equation or Table (228) (1.2.840.10008.6.1.33)
     pub const EQUATION_OR_TABLE228: &str = "1.2.840.10008.6.1.33";
+    /// Yes-No (230) (1.2.840.10008.6.1.34)
     pub const YES_NO230: &str = "1.2.840.10008.6.1.34";
+    /// Present-Absent (240) (1.2.840.10008.6.1.35)
     pub const PRESENT_ABSENT240: &str = "1.2.840.10008.6.1.35";
+    /// Normal-Abnormal (242) (1.2.840.10008.6.1.36)
     pub const NORMAL_ABNORMAL242: &str = "1.2.840.10008.6.1.36";
+    /// Laterality (244) (1.2.840.10008.6.1.37)
     pub const LATERALITY244: &str = "1.2.840.10008.6.1.37";
+    /// Positive-Negative (250) (1.2.840.10008.6.1.38)
     pub const POSITIVE_NEGATIVE250: &str = "1.2.840.10008.6.1.38";
+    /// Complication Severity (251) (1.2.840.10008.6.1.39)
     pub const COMPLICATION_SEVERITY251: &str = "1.2.840.10008.6.1.39";
+    /// Observer Type (270) (1.2.840.10008.6.1.40)
     pub const OBSERVER_TYPE270: &str = "1.2.840.10008.6.1.40";
+    /// Observation Subject Class (271) (1.2.840.10008.6.1.41)
     pub const OBSERVATION_SUBJECT_CLASS271: &str = "1.2.840.10008.6.1.41";
+    /// Audio Channel Source (3000) (1.2.840.10008.6.1.42)
     pub const AUDIO_CHANNEL_SOURCE3000: &str = "1.2.840.10008.6.1.42";
+    /// ECG Lead (3001) (1.2.840.10008.6.1.43)
     pub const ECG_LEAD3001: &str = "1.2.840.10008.6.1.43";
+    /// Hemodynamic Waveform Source (3003) (1.2.840.10008.6.1.44)
     pub const HEMODYNAMIC_WAVEFORM_SOURCE3003: &str = "1.2.840.10008.6.1.44";
+    /// Cardiovascular Anatomic Structure (3010) (1.2.840.10008.6.1.45)
     pub const CARDIOVASCULAR_ANATOMIC_STRUCTURE3010: &str = "1.2.840.10008.6.1.45";
+    /// Electrophysiology Anatomic Location (3011) (1.2.840.10008.6.1.46)
     pub const ELECTROPHYSIOLOGY_ANATOMIC_LOCATION3011: &str = "1.2.840.10008.6.1.46";
+    /// Coronary Artery Segment (3014) (1.2.840.10008.6.1.47)
     pub const CORONARY_ARTERY_SEGMENT3014: &str = "1.2.840.10008.6.1.47";
+    /// Coronary Artery (3015) (1.2.840.10008.6.1.48)
     pub const CORONARY_ARTERY3015: &str = "1.2.840.10008.6.1.48";
+    /// Cardiovascular Anatomic Structure Modifier (3019) (1.2.840.10008.6.1.49)
     pub const CARDIOVASCULAR_ANATOMIC_STRUCTURE_MODIFIER3019: &str = "1.2.840.10008.6.1.49";
+    /// Cardiology Measurement Unit (Retired) (3082) (1.2.840.10008.6.1.50)
     pub const CARDIOLOGY_MEASUREMENT_UNIT3082_RETIRED: &str = "1.2.840.10008.6.1.50";
+    /// Time Synchronization Channel Type (3090) (1.2.840.10008.6.1.51)
     pub const TIME_SYNCHRONIZATION_CHANNEL_TYPE3090: &str = "1.2.840.10008.6.1.51";
+    /// Cardiac Procedural State Value (3101) (1.2.840.10008.6.1.52)
     pub const CARDIAC_PROCEDURAL_STATE_VALUE3101: &str = "1.2.840.10008.6.1.52";
+    /// Electrophysiology Measurement Function/Technique (3240) (1.2.840.10008.6.1.53)
     pub const ELECTROPHYSIOLOGY_MEASUREMENT_FUNCTION_TECHNIQUE3240: &str = "1.2.840.10008.6.1.53";
+    /// Hemodynamic Measurement Technique (3241) (1.2.840.10008.6.1.54)
     pub const HEMODYNAMIC_MEASUREMENT_TECHNIQUE3241: &str = "1.2.840.10008.6.1.54";
+    /// Catheterization Procedure Phase (3250) (1.2.840.10008.6.1.55)
     pub const CATHETERIZATION_PROCEDURE_PHASE3250: &str = "1.2.840.10008.6.1.55";
+    /// Electrophysiology Procedure Phase (3254) (1.2.840.10008.6.1.56)
     pub const ELECTROPHYSIOLOGY_PROCEDURE_PHASE3254: &str = "1.2.840.10008.6.1.56";
+    /// Stress Protocol (3261) (1.2.840.10008.6.1.57)
     pub const STRESS_PROTOCOL3261: &str = "1.2.840.10008.6.1.57";
+    /// ECG Patient State Value (3262) (1.2.840.10008.6.1.58)
     pub const ECG_PATIENT_STATE_VALUE3262: &str = "1.2.840.10008.6.1.58";
+    /// Electrode Placement Value (3263) (1.2.840.10008.6.1.59)
     pub const ELECTRODE_PLACEMENT_VALUE3263: &str = "1.2.840.10008.6.1.59";
+    /// XYZ Electrode Placement Values (Retired) (3264) (1.2.840.10008.6.1.60)
     pub const XYZ_ELECTRODE_PLACEMENT_VALUES3264_RETIRED: &str = "1.2.840.10008.6.1.60";
+    /// Hemodynamic Physiological Challenge (3271) (1.2.840.10008.6.1.61)
     pub const HEMODYNAMIC_PHYSIOLOGICAL_CHALLENGE3271: &str = "1.2.840.10008.6.1.61";
+    /// ECG Annotation (3335) (1.2.840.10008.6.1.62)
     pub const ECG_ANNOTATION3335: &str = "1.2.840.10008.6.1.62";
+    /// Hemodynamic Annotation (3337) (1.2.840.10008.6.1.63)
     pub const HEMODYNAMIC_ANNOTATION3337: &str = "1.2.840.10008.6.1.63";
+    /// Electrophysiology Annotation (3339) (1.2.840.10008.6.1.64)
     pub const ELECTROPHYSIOLOGY_ANNOTATION3339: &str = "1.2.840.10008.6.1.64";
+    /// Procedure Log Title (3400) (1.2.840.10008.6.1.65)
     pub const PROCEDURE_LOG_TITLE3400: &str = "1.2.840.10008.6.1.65";
+    /// Log Note Type (3401) (1.2.840.10008.6.1.66)
     pub const LOG_NOTE_TYPE3401: &str = "1.2.840.10008.6.1.66";
+    /// Patient Status and Event (3402) (1.2.840.10008.6.1.67)
     pub const PATIENT_STATUS_AND_EVENT3402: &str = "1.2.840.10008.6.1.67";
+    /// Percutaneous Entry (3403) (1.2.840.10008.6.1.68)
     pub const PERCUTANEOUS_ENTRY3403: &str = "1.2.840.10008.6.1.68";
+    /// Staff Action (3404) (1.2.840.10008.6.1.69)
     pub const STAFF_ACTION3404: &str = "1.2.840.10008.6.1.69";
+    /// Procedure Action Value (3405) (1.2.840.10008.6.1.70)
     pub const PROCEDURE_ACTION_VALUE3405: &str = "1.2.840.10008.6.1.70";
+    /// Non-coronary Transcatheter Intervention (3406) (1.2.840.10008.6.1.71)
     pub const NON_CORONARY_TRANSCATHETER_INTERVENTION3406: &str = "1.2.840.10008.6.1.71";
+    /// Object Reference Purpose (3407) (1.2.840.10008.6.1.72)
     pub const OBJECT_REFERENCE_PURPOSE3407: &str = "1.2.840.10008.6.1.72";
+    /// Consumable Action (3408) (1.2.840.10008.6.1.73)
     pub const CONSUMABLE_ACTION3408: &str = "1.2.840.10008.6.1.73";
+    /// Drug/Contrast Administration (3409) (1.2.840.10008.6.1.74)
     pub const DRUG_CONTRAST_ADMINISTRATION3409: &str = "1.2.840.10008.6.1.74";
+    /// Drug/Contrast Numeric Parameter (3410) (1.2.840.10008.6.1.75)
     pub const DRUG_CONTRAST_NUMERIC_PARAMETER3410: &str = "1.2.840.10008.6.1.75";
+    /// Intracoronary Device (3411) (1.2.840.10008.6.1.76)
     pub const INTRACORONARY_DEVICE3411: &str = "1.2.840.10008.6.1.76";
+    /// Intervention Action/Status (3412) (1.2.840.10008.6.1.77)
     pub const INTERVENTION_ACTION_STATUS3412: &str = "1.2.840.10008.6.1.77";
+    /// Adverse Outcome (3413) (1.2.840.10008.6.1.78)
     pub const ADVERSE_OUTCOME3413: &str = "1.2.840.10008.6.1.78";
+    /// Procedure Urgency (3414) (1.2.840.10008.6.1.79)
     pub const PROCEDURE_URGENCY3414: &str = "1.2.840.10008.6.1.79";
+    /// Cardiac Rhythm (3415) (1.2.840.10008.6.1.80)
     pub const CARDIAC_RHYTHM3415: &str = "1.2.840.10008.6.1.80";
+    /// Respiration Rhythm (3416) (1.2.840.10008.6.1.81)
     pub const RESPIRATION_RHYTHM3416: &str = "1.2.840.10008.6.1.81";
+    /// Lesion Risk (3418) (1.2.840.10008.6.1.82)
     pub const LESION_RISK3418: &str = "1.2.840.10008.6.1.82";
+    /// Finding Title (3419) (1.2.840.10008.6.1.83)
     pub const FINDING_TITLE3419: &str = "1.2.840.10008.6.1.83";
+    /// Procedure Action (3421) (1.2.840.10008.6.1.84)
     pub const PROCEDURE_ACTION3421: &str = "1.2.840.10008.6.1.84";
+    /// Device Use Action (3422) (1.2.840.10008.6.1.85)
     pub const DEVICE_USE_ACTION3422: &str = "1.2.840.10008.6.1.85";
+    /// Numeric Device Characteristic (3423) (1.2.840.10008.6.1.86)
     pub const NUMERIC_DEVICE_CHARACTERISTIC3423: &str = "1.2.840.10008.6.1.86";
+    /// Intervention Parameter (3425) (1.2.840.10008.6.1.87)
     pub const INTERVENTION_PARAMETER3425: &str = "1.2.840.10008.6.1.87";
+    /// Consumables Parameter (3426) (1.2.840.10008.6.1.88)
     pub const CONSUMABLES_PARAMETER3426: &str = "1.2.840.10008.6.1.88";
+    /// Equipment Event (3427) (1.2.840.10008.6.1.89)
     pub const EQUIPMENT_EVENT3427: &str = "1.2.840.10008.6.1.89";
+    /// Cardiovascular Imaging Procedure (3428) (1.2.840.10008.6.1.90)
     pub const CARDIOVASCULAR_IMAGING_PROCEDURE3428: &str = "1.2.840.10008.6.1.90";
+    /// Catheterization Device (3429) (1.2.840.10008.6.1.91)
     pub const CATHETERIZATION_DEVICE3429: &str = "1.2.840.10008.6.1.91";
+    /// DateTime Qualifier (3430) (1.2.840.10008.6.1.92)
     pub const DATE_TIME_QUALIFIER3430: &str = "1.2.840.10008.6.1.92";
+    /// Peripheral Pulse Location (3440) (1.2.840.10008.6.1.93)
     pub const PERIPHERAL_PULSE_LOCATION3440: &str = "1.2.840.10008.6.1.93";
+    /// Patient Assessment (3441) (1.2.840.10008.6.1.94)
     pub const PATIENT_ASSESSMENT3441: &str = "1.2.840.10008.6.1.94";
+    /// Peripheral Pulse Method (3442) (1.2.840.10008.6.1.95)
     pub const PERIPHERAL_PULSE_METHOD3442: &str = "1.2.840.10008.6.1.95";
+    /// Skin Condition (3446) (1.2.840.10008.6.1.96)
     pub const SKIN_CONDITION3446: &str = "1.2.840.10008.6.1.96";
+    /// Airway Assessment (3448) (1.2.840.10008.6.1.97)
     pub const AIRWAY_ASSESSMENT3448: &str = "1.2.840.10008.6.1.97";
+    /// Calibration Object (3451) (1.2.840.10008.6.1.98)
     pub const CALIBRATION_OBJECT3451: &str = "1.2.840.10008.6.1.98";
+    /// Calibration Method (3452) (1.2.840.10008.6.1.99)
     pub const CALIBRATION_METHOD3452: &str = "1.2.840.10008.6.1.99";
+    /// Cardiac Volume Method (3453) (1.2.840.10008.6.1.100)
     pub const CARDIAC_VOLUME_METHOD3453: &str = "1.2.840.10008.6.1.100";
+    /// Index Method (3455) (1.2.840.10008.6.1.101)
     pub const INDEX_METHOD3455: &str = "1.2.840.10008.6.1.101";
+    /// Sub-segment Method (3456) (1.2.840.10008.6.1.102)
     pub const SUB_SEGMENT_METHOD3456: &str = "1.2.840.10008.6.1.102";
+    /// Contour Realignment (3458) (1.2.840.10008.6.1.103)
     pub const CONTOUR_REALIGNMENT3458: &str = "1.2.840.10008.6.1.103";
+    /// Circumferential Extent (3460) (1.2.840.10008.6.1.104)
     pub const CIRCUMFERENTIAL_EXTENT3460: &str = "1.2.840.10008.6.1.104";
+    /// Regional Extent (3461) (1.2.840.10008.6.1.105)
     pub const REGIONAL_EXTENT3461: &str = "1.2.840.10008.6.1.105";
+    /// Chamber Identification (3462) (1.2.840.10008.6.1.106)
     pub const CHAMBER_IDENTIFICATION3462: &str = "1.2.840.10008.6.1.106";
+    /// QA Reference Method (3465) (1.2.840.10008.6.1.107)
     pub const QA_REFERENCE_METHOD3465: &str = "1.2.840.10008.6.1.107";
+    /// Plane Identification (3466) (1.2.840.10008.6.1.108)
     pub const PLANE_IDENTIFICATION3466: &str = "1.2.840.10008.6.1.108";
+    /// Ejection Fraction (3467) (1.2.840.10008.6.1.109)
     pub const EJECTION_FRACTION3467: &str = "1.2.840.10008.6.1.109";
+    /// ED Volume (3468) (1.2.840.10008.6.1.110)
     pub const ED_VOLUME3468: &str = "1.2.840.10008.6.1.110";
+    /// ES Volume (3469) (1.2.840.10008.6.1.111)
     pub const ES_VOLUME3469: &str = "1.2.840.10008.6.1.111";
+    /// Vessel Lumen Cross-sectional Area Calculation Method (3470) (1.2.840.10008.6.1.112)
     pub const VESSEL_LUMEN_CROSS_SECTIONAL_AREA_CALCULATION_METHOD3470: &str = "1.2.840.10008.6.1.112";
+    /// Estimated Volume (3471) (1.2.840.10008.6.1.113)
     pub const ESTIMATED_VOLUME3471: &str = "1.2.840.10008.6.1.113";
+    /// Cardiac Contraction Phase (3472) (1.2.840.10008.6.1.114)
     pub const CARDIAC_CONTRACTION_PHASE3472: &str = "1.2.840.10008.6.1.114";
+    /// IVUS Procedure Phase (3480) (1.2.840.10008.6.1.115)
     pub const IVUS_PROCEDURE_PHASE3480: &str = "1.2.840.10008.6.1.115";
+    /// IVUS Distance Measurement (3481) (1.2.840.10008.6.1.116)
     pub const IVUS_DISTANCE_MEASUREMENT3481: &str = "1.2.840.10008.6.1.116";
+    /// IVUS Area Measurement (3482) (1.2.840.10008.6.1.117)
     pub const IVUS_AREA_MEASUREMENT3482: &str = "1.2.840.10008.6.1.117";
+    /// IVUS Longitudinal Measurement (3483) (1.2.840.10008.6.1.118)
     pub const IVUS_LONGITUDINAL_MEASUREMENT3483: &str = "1.2.840.10008.6.1.118";
+    /// IVUS Index/Ratio (3484) (1.2.840.10008.6.1.119)
     pub const IVUS_INDEX_RATIO3484: &str = "1.2.840.10008.6.1.119";
+    /// IVUS Volume Measurement (3485) (1.2.840.10008.6.1.120)
     pub const IVUS_VOLUME_MEASUREMENT3485: &str = "1.2.840.10008.6.1.120";
+    /// Vascular Measurement Site (3486) (1.2.840.10008.6.1.121)
     pub const VASCULAR_MEASUREMENT_SITE3486: &str = "1.2.840.10008.6.1.121";
+    /// Intravascular Volumetric Region (3487) (1.2.840.10008.6.1.122)
     pub const INTRAVASCULAR_VOLUMETRIC_REGION3487: &str = "1.2.840.10008.6.1.122";
+    /// Min/Max/Mean (3488) (1.2.840.10008.6.1.123)
     pub const MIN_MAX_MEAN3488: &str = "1.2.840.10008.6.1.123";
+    /// Calcium Distribution (3489) (1.2.840.10008.6.1.124)
     pub const CALCIUM_DISTRIBUTION3489: &str = "1.2.840.10008.6.1.124";
+    /// IVUS Lesion Morphology (3491) (1.2.840.10008.6.1.125)
     pub const IVUS_LESION_MORPHOLOGY3491: &str = "1.2.840.10008.6.1.125";
+    /// Vascular Dissection Classification (3492) (1.2.840.10008.6.1.126)
     pub const VASCULAR_DISSECTION_CLASSIFICATION3492: &str = "1.2.840.10008.6.1.126";
+    /// IVUS Relative Stenosis Severity (3493) (1.2.840.10008.6.1.127)
     pub const IVUS_RELATIVE_STENOSIS_SEVERITY3493: &str = "1.2.840.10008.6.1.127";
+    /// IVUS Non Morphological Finding (3494) (1.2.840.10008.6.1.128)
     pub const IVUS_NON_MORPHOLOGICAL_FINDING3494: &str = "1.2.840.10008.6.1.128";
+    /// IVUS Plaque Composition (3495) (1.2.840.10008.6.1.129)
     pub const IVUS_PLAQUE_COMPOSITION3495: &str = "1.2.840.10008.6.1.129";
+    /// IVUS Fiducial Point (3496) (1.2.840.10008.6.1.130)
     pub const IVUS_FIDUCIAL_POINT3496: &str = "1.2.840.10008.6.1.130";
+    /// IVUS Arterial Morphology (3497) (1.2.840.10008.6.1.131)
     pub const IVUS_ARTERIAL_MORPHOLOGY3497: &str = "1.2.840.10008.6.1.131";
+    /// Pressure Unit (3500) (1.2.840.10008.6.1.132)
     pub const PRESSURE_UNIT3500: &str = "1.2.840.10008.6.1.132";
+    /// Hemodynamic Resistance Unit (3502) (1.2.840.10008.6.1.133)
     pub const HEMODYNAMIC_RESISTANCE_UNIT3502: &str = "1.2.840.10008.6.1.133";
+    /// Indexed Hemodynamic Resistance Unit (3503) (1.2.840.10008.6.1.134)
     pub const INDEXED_HEMODYNAMIC_RESISTANCE_UNIT3503: &str = "1.2.840.10008.6.1.134";
+    /// Catheter Size Unit (3510) (1.2.840.10008.6.1.135)
     pub const CATHETER_SIZE_UNIT3510: &str = "1.2.840.10008.6.1.135";
+    /// Specimen Collection (3515) (1.2.840.10008.6.1.136)
     pub const SPECIMEN_COLLECTION3515: &str = "1.2.840.10008.6.1.136";
+    /// Blood Source Type (3520) (1.2.840.10008.6.1.137)
     pub const BLOOD_SOURCE_TYPE3520: &str = "1.2.840.10008.6.1.137";
+    /// Blood Gas Pressure (3524) (1.2.840.10008.6.1.138)
     pub const BLOOD_GAS_PRESSURE3524: &str = "1.2.840.10008.6.1.138";
+    /// Blood Gas Content (3525) (1.2.840.10008.6.1.139)
     pub const BLOOD_GAS_CONTENT3525: &str = "1.2.840.10008.6.1.139";
+    /// Blood Gas Saturation (3526) (1.2.840.10008.6.1.140)
     pub const BLOOD_GAS_SATURATION3526: &str = "1.2.840.10008.6.1.140";
+    /// Blood Base Excess (3527) (1.2.840.10008.6.1.141)
     pub const BLOOD_BASE_EXCESS3527: &str = "1.2.840.10008.6.1.141";
+    /// Blood pH (3528) (1.2.840.10008.6.1.142)
     pub const BLOOD_PH3528: &str = "1.2.840.10008.6.1.142";
+    /// Arterial / Venous Content (3529) (1.2.840.10008.6.1.143)
     pub const ARTERIAL_VENOUS_CONTENT3529: &str = "1.2.840.10008.6.1.143";
+    /// Oxygen Administration Action (3530) (1.2.840.10008.6.1.144)
     pub const OXYGEN_ADMINISTRATION_ACTION3530: &str = "1.2.840.10008.6.1.144";
+    /// Oxygen Administration (3531) (1.2.840.10008.6.1.145)
     pub const OXYGEN_ADMINISTRATION3531: &str = "1.2.840.10008.6.1.145";
+    /// Circulatory Support Action (3550) (1.2.840.10008.6.1.146)
     pub const CIRCULATORY_SUPPORT_ACTION3550: &str = "1.2.840.10008.6.1.146";
+    /// Ventilation Action (3551) (1.2.840.10008.6.1.147)
     pub const VENTILATION_ACTION3551: &str = "1.2.840.10008.6.1.147";
+    /// Pacing Action (3552) (1.2.840.10008.6.1.148)
     pub const PACING_ACTION3552: &str = "1.2.840.10008.6.1.148";
+    /// Circulatory Support (3553) (1.2.840.10008.6.1.149)
     pub const CIRCULATORY_SUPPORT3553: &str = "1.2.840.10008.6.1.149";
+    /// Ventilation (3554) (1.2.840.10008.6.1.150)
     pub const VENTILATION3554: &str = "1.2.840.10008.6.1.150";
+    /// Pacing (3555) (1.2.840.10008.6.1.151)
     pub const PACING3555: &str = "1.2.840.10008.6.1.151";
+    /// Blood Pressure Method (3560) (1.2.840.10008.6.1.152)
     pub const BLOOD_PRESSURE_METHOD3560: &str = "1.2.840.10008.6.1.152";
+    /// Relative Time (3600) (1.2.840.10008.6.1.153)
     pub const RELATIVE_TIME3600: &str = "1.2.840.10008.6.1.153";
+    /// Hemodynamic Patient State (3602) (1.2.840.10008.6.1.154)
     pub const HEMODYNAMIC_PATIENT_STATE3602: &str = "1.2.840.10008.6.1.154";
+    /// Arterial Lesion Location (3604) (1.2.840.10008.6.1.155)
     pub const ARTERIAL_LESION_LOCATION3604: &str = "1.2.840.10008.6.1.155";
+    /// Arterial Source Location (3606) (1.2.840.10008.6.1.156)
     pub const ARTERIAL_SOURCE_LOCATION3606: &str = "1.2.840.10008.6.1.156";
+    /// Venous Source Location (3607) (1.2.840.10008.6.1.157)
     pub const VENOUS_SOURCE_LOCATION3607: &str = "1.2.840.10008.6.1.157";
+    /// Atrial Source Location (3608) (1.2.840.10008.6.1.158)
     pub const ATRIAL_SOURCE_LOCATION3608: &str = "1.2.840.10008.6.1.158";
+    /// Ventricular Source Location (3609) (1.2.840.10008.6.1.159)
     pub const VENTRICULAR_SOURCE_LOCATION3609: &str = "1.2.840.10008.6.1.159";
+    /// Gradient Source Location (3610) (1.2.840.10008.6.1.160)
     pub const GRADIENT_SOURCE_LOCATION3610: &str = "1.2.840.10008.6.1.160";
+    /// Pressure Measurement (3611) (1.2.840.10008.6.1.161)
     pub const PRESSURE_MEASUREMENT3611: &str = "1.2.840.10008.6.1.161";
+    /// Blood Velocity Measurement (3612) (1.2.840.10008.6.1.162)
     pub const BLOOD_VELOCITY_MEASUREMENT3612: &str = "1.2.840.10008.6.1.162";
+    /// Hemodynamic Time Measurement (3613) (1.2.840.10008.6.1.163)
     pub const HEMODYNAMIC_TIME_MEASUREMENT3613: &str = "1.2.840.10008.6.1.163";
+    /// Non-mitral Valve Area (3614) (1.2.840.10008.6.1.164)
     pub const NON_MITRAL_VALVE_AREA3614: &str = "1.2.840.10008.6.1.164";
+    /// Valve Area (3615) (1.2.840.10008.6.1.165)
     pub const VALVE_AREA3615: &str = "1.2.840.10008.6.1.165";
+    /// Hemodynamic Period Measurement (3616) (1.2.840.10008.6.1.166)
     pub const HEMODYNAMIC_PERIOD_MEASUREMENT3616: &str = "1.2.840.10008.6.1.166";
+    /// Valve Flow (3617) (1.2.840.10008.6.1.167)
     pub const VALVE_FLOW3617: &str = "1.2.840.10008.6.1.167";
+    /// Hemodynamic Flow (3618) (1.2.840.10008.6.1.168)
     pub const HEMODYNAMIC_FLOW3618: &str = "1.2.840.10008.6.1.168";
+    /// Hemodynamic Resistance Measurement (3619) (1.2.840.10008.6.1.169)
     pub const HEMODYNAMIC_RESISTANCE_MEASUREMENT3619: &str = "1.2.840.10008.6.1.169";
+    /// Hemodynamic Ratio (3620) (1.2.840.10008.6.1.170)
     pub const HEMODYNAMIC_RATIO3620: &str = "1.2.840.10008.6.1.170";
+    /// Fractional Flow Reserve (3621) (1.2.840.10008.6.1.171)
     pub const FRACTIONAL_FLOW_RESERVE3621: &str = "1.2.840.10008.6.1.171";
+    /// Measurement Type (3627) (1.2.840.10008.6.1.172)
     pub const MEASUREMENT_TYPE3627: &str = "1.2.840.10008.6.1.172";
+    /// Cardiac Output Method (3628) (1.2.840.10008.6.1.173)
     pub const CARDIAC_OUTPUT_METHOD3628: &str = "1.2.840.10008.6.1.173";
+    /// Procedure Intent (3629) (1.2.840.10008.6.1.174)
     pub const PROCEDURE_INTENT3629: &str = "1.2.840.10008.6.1.174";
+    /// Cardiovascular Anatomic Location (3630) (1.2.840.10008.6.1.175)
     pub const CARDIOVASCULAR_ANATOMIC_LOCATION3630: &str = "1.2.840.10008.6.1.175";
+    /// Hypertension (3640) (1.2.840.10008.6.1.176)
     pub const HYPERTENSION3640: &str = "1.2.840.10008.6.1.176";
+    /// Hemodynamic Assessment (3641) (1.2.840.10008.6.1.177)
     pub const HEMODYNAMIC_ASSESSMENT3641: &str = "1.2.840.10008.6.1.177";
+    /// Degree Finding (3642) (1.2.840.10008.6.1.178)
     pub const DEGREE_FINDING3642: &str = "1.2.840.10008.6.1.178";
+    /// Hemodynamic Measurement Phase (3651) (1.2.840.10008.6.1.179)
     pub const HEMODYNAMIC_MEASUREMENT_PHASE3651: &str = "1.2.840.10008.6.1.179";
+    /// Body Surface Area Equation (3663) (1.2.840.10008.6.1.180)
     pub const BODY_SURFACE_AREA_EQUATION3663: &str = "1.2.840.10008.6.1.180";
+    /// Oxygen Consumption Equation/Table (3664) (1.2.840.10008.6.1.181)
     pub const OXYGEN_CONSUMPTION_EQUATION_TABLE3664: &str = "1.2.840.10008.6.1.181";
+    /// P50 Equation (3666) (1.2.840.10008.6.1.182)
     pub const P50_EQUATION3666: &str = "1.2.840.10008.6.1.182";
+    /// Framingham Score (3667) (1.2.840.10008.6.1.183)
     pub const FRAMINGHAM_SCORE3667: &str = "1.2.840.10008.6.1.183";
+    /// Framingham Table (3668) (1.2.840.10008.6.1.184)
     pub const FRAMINGHAM_TABLE3668: &str = "1.2.840.10008.6.1.184";
+    /// ECG Procedure Type (3670) (1.2.840.10008.6.1.185)
     pub const ECG_PROCEDURE_TYPE3670: &str = "1.2.840.10008.6.1.185";
+    /// Reason for ECG Study (3671) (1.2.840.10008.6.1.186)
     pub const REASON_FOR_ECG_STUDY3671: &str = "1.2.840.10008.6.1.186";
+    /// Pacemaker (3672) (1.2.840.10008.6.1.187)
     pub const PACEMAKER3672: &str = "1.2.840.10008.6.1.187";
+    /// Diagnosis (Retired) (3673) (1.2.840.10008.6.1.188)
     pub const DIAGNOSIS3673_RETIRED: &str = "1.2.840.10008.6.1.188";
+    /// Other Filters (Retired) (3675) (1.2.840.10008.6.1.189)
     pub const OTHER_FILTERS3675_RETIRED: &str = "1.2.840.10008.6.1.189";
+    /// Lead Measurement Technique (3676) (1.2.840.10008.6.1.190)
     pub const LEAD_MEASUREMENT_TECHNIQUE3676: &str = "1.2.840.10008.6.1.190";
+    /// Summary Codes ECG (3677) (1.2.840.10008.6.1.191)
     pub const SUMMARY_CODES_ECG3677: &str = "1.2.840.10008.6.1.191";
+    /// QT Correction Algorithm (3678) (1.2.840.10008.6.1.192)
     pub const QT_CORRECTION_ALGORITHM3678: &str = "1.2.840.10008.6.1.192";
+    /// ECG Morphology Description (Retired) (3679) (1.2.840.10008.6.1.193)
     pub const ECG_MORPHOLOGY_DESCRIPTION3679_RETIRED: &str = "1.2.840.10008.6.1.193";
+    /// ECG Lead Noise Description (3680) (1.2.840.10008.6.1.194)
     pub const ECG_LEAD_NOISE_DESCRIPTION3680: &str = "1.2.840.10008.6.1.194";
+    /// ECG Lead Noise Modifier (Retired) (3681) (1.2.840.10008.6.1.195)
     pub const ECG_LEAD_NOISE_MODIFIER3681_RETIRED: &str = "1.2.840.10008.6.1.195";
+    /// Probability (Retired) (3682) (1.2.840.10008.6.1.196)
     pub const PROBABILITY3682_RETIRED: &str = "1.2.840.10008.6.1.196";
+    /// Modifier (Retired) (3683) (1.2.840.10008.6.1.197)
     pub const MODIFIER3683_RETIRED: &str = "1.2.840.10008.6.1.197";
+    /// Trend (Retired) (3684) (1.2.840.10008.6.1.198)
     pub const TREND3684_RETIRED: &str = "1.2.840.10008.6.1.198";
+    /// Conjunctive Term (Retired) (3685) (1.2.840.10008.6.1.199)
     pub const CONJUNCTIVE_TERM3685_RETIRED: &str = "1.2.840.10008.6.1.199";
+    /// ECG Interpretive Statement (Retired) (3686) (1.2.840.10008.6.1.200)
     pub const ECG_INTERPRETIVE_STATEMENT3686_RETIRED: &str = "1.2.840.10008.6.1.200";
+    /// Electrophysiology Waveform Duration (3687) (1.2.840.10008.6.1.201)
     pub const ELECTROPHYSIOLOGY_WAVEFORM_DURATION3687: &str = "1.2.840.10008.6.1.201";
+    /// Electrophysiology Waveform Voltage (3688) (1.2.840.10008.6.1.202)
     pub const ELECTROPHYSIOLOGY_WAVEFORM_VOLTAGE3688: &str = "1.2.840.10008.6.1.202";
+    /// Cath Diagnosis (3700) (1.2.840.10008.6.1.203)
     pub const CATH_DIAGNOSIS3700: &str = "1.2.840.10008.6.1.203";
+    /// Cardiac Valve/Tract (3701) (1.2.840.10008.6.1.204)
     pub const CARDIAC_VALVE_TRACT3701: &str = "1.2.840.10008.6.1.204";
+    /// Wall Motion (3703) (1.2.840.10008.6.1.205)
     pub const WALL_MOTION3703: &str = "1.2.840.10008.6.1.205";
+    /// Myocardium Wall Morphology Finding (3704) (1.2.840.10008.6.1.206)
     pub const MYOCARDIUM_WALL_MORPHOLOGY_FINDING3704: &str = "1.2.840.10008.6.1.206";
+    /// Chamber Size (3705) (1.2.840.10008.6.1.207)
     pub const CHAMBER_SIZE3705: &str = "1.2.840.10008.6.1.207";
+    /// Overall Contractility (3706) (1.2.840.10008.6.1.208)
     pub const OVERALL_CONTRACTILITY3706: &str = "1.2.840.10008.6.1.208";
+    /// VSD Description (3707) (1.2.840.10008.6.1.209)
     pub const VSD_DESCRIPTION3707: &str = "1.2.840.10008.6.1.209";
+    /// Aortic Root Description (3709) (1.2.840.10008.6.1.210)
     pub const AORTIC_ROOT_DESCRIPTION3709: &str = "1.2.840.10008.6.1.210";
+    /// Coronary Dominance (3710) (1.2.840.10008.6.1.211)
     pub const CORONARY_DOMINANCE3710: &str = "1.2.840.10008.6.1.211";
+    /// Valvular Abnormality (3711) (1.2.840.10008.6.1.212)
     pub const VALVULAR_ABNORMALITY3711: &str = "1.2.840.10008.6.1.212";
+    /// Vessel Descriptor (3712) (1.2.840.10008.6.1.213)
     pub const VESSEL_DESCRIPTOR3712: &str = "1.2.840.10008.6.1.213";
+    /// TIMI Flow Characteristic (3713) (1.2.840.10008.6.1.214)
     pub const TIMI_FLOW_CHARACTERISTIC3713: &str = "1.2.840.10008.6.1.214";
+    /// Thrombus (3714) (1.2.840.10008.6.1.215)
     pub const THROMBUS3714: &str = "1.2.840.10008.6.1.215";
+    /// Lesion Margin (3715) (1.2.840.10008.6.1.216)
     pub const LESION_MARGIN3715: &str = "1.2.840.10008.6.1.216";
+    /// Severity (3716) (1.2.840.10008.6.1.217)
     pub const SEVERITY3716: &str = "1.2.840.10008.6.1.217";
+    /// Left Ventricle Myocardial Wall 17 Segment Model (3717) (1.2.840.10008.6.1.218)
     pub const LEFT_VENTRICLE_MYOCARDIAL_WALL17_SEGMENT_MODEL3717: &str = "1.2.840.10008.6.1.218";
+    /// Myocardial Wall Segments in Projection (3718) (1.2.840.10008.6.1.219)
     pub const MYOCARDIAL_WALL_SEGMENTS_IN_PROJECTION3718: &str = "1.2.840.10008.6.1.219";
+    /// Canadian Clinical Classification (3719) (1.2.840.10008.6.1.220)
     pub const CANADIAN_CLINICAL_CLASSIFICATION3719: &str = "1.2.840.10008.6.1.220";
+    /// Cardiac History Date (Retired) (3720) (1.2.840.10008.6.1.221)
     pub const CARDIAC_HISTORY_DATE3720_RETIRED: &str = "1.2.840.10008.6.1.221";
+    /// Cardiovascular Surgery (3721) (1.2.840.10008.6.1.222)
     pub const CARDIOVASCULAR_SURGERY3721: &str = "1.2.840.10008.6.1.222";
+    /// Diabetic Therapy (3722) (1.2.840.10008.6.1.223)
     pub const DIABETIC_THERAPY3722: &str = "1.2.840.10008.6.1.223";
+    /// MI Type (3723) (1.2.840.10008.6.1.224)
     pub const MI_TYPE3723: &str = "1.2.840.10008.6.1.224";
+    /// Smoking History (3724) (1.2.840.10008.6.1.225)
     pub const SMOKING_HISTORY3724: &str = "1.2.840.10008.6.1.225";
+    /// Coronary Intervention Indication (3726) (1.2.840.10008.6.1.226)
     pub const CORONARY_INTERVENTION_INDICATION3726: &str = "1.2.840.10008.6.1.226";
+    /// Catheterization Indication (3727) (1.2.840.10008.6.1.227)
     pub const CATHETERIZATION_INDICATION3727: &str = "1.2.840.10008.6.1.227";
+    /// Cath Finding (3728) (1.2.840.10008.6.1.228)
     pub const CATH_FINDING3728: &str = "1.2.840.10008.6.1.228";
+    /// Admission Status (3729) (1.2.840.10008.6.1.229)
     pub const ADMISSION_STATUS3729: &str = "1.2.840.10008.6.1.229";
+    /// Insurance Payor (3730) (1.2.840.10008.6.1.230)
     pub const INSURANCE_PAYOR3730: &str = "1.2.840.10008.6.1.230";
+    /// Primary Cause of Death (3733) (1.2.840.10008.6.1.231)
     pub const PRIMARY_CAUSE_OF_DEATH3733: &str = "1.2.840.10008.6.1.231";
+    /// Acute Coronary Syndrome Time Period (3735) (1.2.840.10008.6.1.232)
     pub const ACUTE_CORONARY_SYNDROME_TIME_PERIOD3735: &str = "1.2.840.10008.6.1.232";
+    /// NYHA Classification (3736) (1.2.840.10008.6.1.233)
     pub const NYHA_CLASSIFICATION3736: &str = "1.2.840.10008.6.1.233";
+    /// Ischemia Non-invasive Test (3737) (1.2.840.10008.6.1.234)
     pub const ISCHEMIA_NON_INVASIVE_TEST3737: &str = "1.2.840.10008.6.1.234";
+    /// Pre-Cath Angina Type (3738) (1.2.840.10008.6.1.235)
     pub const PRE_CATH_ANGINA_TYPE3738: &str = "1.2.840.10008.6.1.235";
+    /// Cath Procedure Type (3739) (1.2.840.10008.6.1.236)
     pub const CATH_PROCEDURE_TYPE3739: &str = "1.2.840.10008.6.1.236";
+    /// Thrombolytic Administration (3740) (1.2.840.10008.6.1.237)
     pub const THROMBOLYTIC_ADMINISTRATION3740: &str = "1.2.840.10008.6.1.237";
+    /// Lab Visit Medication Administration (3741) (1.2.840.10008.6.1.238)
     pub const LAB_VISIT_MEDICATION_ADMINISTRATION3741: &str = "1.2.840.10008.6.1.238";
+    /// PCI Medication Administration (3742) (1.2.840.10008.6.1.239)
     pub const PCI_MEDICATION_ADMINISTRATION3742: &str = "1.2.840.10008.6.1.239";
+    /// Clopidogrel/Ticlopidine Administration (3743) (1.2.840.10008.6.1.240)
     pub const CLOPIDOGREL_TICLOPIDINE_ADMINISTRATION3743: &str = "1.2.840.10008.6.1.240";
+    /// EF Testing Method (3744) (1.2.840.10008.6.1.241)
     pub const EF_TESTING_METHOD3744: &str = "1.2.840.10008.6.1.241";
+    /// Calculation Method (3745) (1.2.840.10008.6.1.242)
     pub const CALCULATION_METHOD3745: &str = "1.2.840.10008.6.1.242";
+    /// Percutaneous Entry Site (3746) (1.2.840.10008.6.1.243)
     pub const PERCUTANEOUS_ENTRY_SITE3746: &str = "1.2.840.10008.6.1.243";
+    /// Percutaneous Closure (3747) (1.2.840.10008.6.1.244)
     pub const PERCUTANEOUS_CLOSURE3747: &str = "1.2.840.10008.6.1.244";
+    /// Angiographic EF Testing Method (3748) (1.2.840.10008.6.1.245)
     pub const ANGIOGRAPHIC_EF_TESTING_METHOD3748: &str = "1.2.840.10008.6.1.245";
+    /// PCI Procedure Result (3749) (1.2.840.10008.6.1.246)
     pub const PCI_PROCEDURE_RESULT3749: &str = "1.2.840.10008.6.1.246";
+    /// Previously Dilated Lesion (3750) (1.2.840.10008.6.1.247)
     pub const PREVIOUSLY_DILATED_LESION3750: &str = "1.2.840.10008.6.1.247";
+    /// Guidewire Crossing (3752) (1.2.840.10008.6.1.248)
     pub const GUIDEWIRE_CROSSING3752: &str = "1.2.840.10008.6.1.248";
+    /// Vascular Complication (3754) (1.2.840.10008.6.1.249)
     pub const VASCULAR_COMPLICATION3754: &str = "1.2.840.10008.6.1.249";
+    /// Cath Complication (3755) (1.2.840.10008.6.1.250)
     pub const CATH_COMPLICATION3755: &str = "1.2.840.10008.6.1.250";
+    /// Cardiac Patient Risk Factor (3756) (1.2.840.10008.6.1.251)
     pub const CARDIAC_PATIENT_RISK_FACTOR3756: &str = "1.2.840.10008.6.1.251";
+    /// Cardiac Diagnostic Procedure (3757) (1.2.840.10008.6.1.252)
     pub const CARDIAC_DIAGNOSTIC_PROCEDURE3757: &str = "1.2.840.10008.6.1.252";
+    /// Cardiovascular Family History (3758) (1.2.840.10008.6.1.253)
     pub const CARDIOVASCULAR_FAMILY_HISTORY3758: &str = "1.2.840.10008.6.1.253";
+    /// Hypertension Therapy (3760) (1.2.840.10008.6.1.254)
     pub const HYPERTENSION_THERAPY3760: &str = "1.2.840.10008.6.1.254";
+    /// Antilipemic Agent (3761) (1.2.840.10008.6.1.255)
     pub const ANTILIPEMIC_AGENT3761: &str = "1.2.840.10008.6.1.255";
+    /// Antiarrhythmic Agent (3762) (1.2.840.10008.6.1.256)
     pub const ANTIARRHYTHMIC_AGENT3762: &str = "1.2.840.10008.6.1.256";
+    /// Myocardial Infarction Therapy (3764) (1.2.840.10008.6.1.257)
     pub const MYOCARDIAL_INFARCTION_THERAPY3764: &str = "1.2.840.10008.6.1.257";
+    /// Concern Type (3769) (1.2.840.10008.6.1.258)
     pub const CONCERN_TYPE3769: &str = "1.2.840.10008.6.1.258";
+    /// Problem Status (3770) (1.2.840.10008.6.1.259)
     pub const PROBLEM_STATUS3770: &str = "1.2.840.10008.6.1.259";
+    /// Health Status (3772) (1.2.840.10008.6.1.260)
     pub const HEALTH_STATUS3772: &str = "1.2.840.10008.6.1.260";
+    /// Use Status (3773) (1.2.840.10008.6.1.261)
     pub const USE_STATUS3773: &str = "1.2.840.10008.6.1.261";
+    /// Social History (3774) (1.2.840.10008.6.1.262)
     pub const SOCIAL_HISTORY3774: &str = "1.2.840.10008.6.1.262";
+    /// Cardiovascular Implant (3777) (1.2.840.10008.6.1.263)
     pub const CARDIOVASCULAR_IMPLANT3777: &str = "1.2.840.10008.6.1.263";
+    /// Plaque Structure (3802) (1.2.840.10008.6.1.264)
     pub const PLAQUE_STRUCTURE3802: &str = "1.2.840.10008.6.1.264";
+    /// Stenosis Measurement Method (3804) (1.2.840.10008.6.1.265)
     pub const STENOSIS_MEASUREMENT_METHOD3804: &str = "1.2.840.10008.6.1.265";
+    /// Stenosis Type (3805) (1.2.840.10008.6.1.266)
     pub const STENOSIS_TYPE3805: &str = "1.2.840.10008.6.1.266";
+    /// Stenosis Shape (3806) (1.2.840.10008.6.1.267)
     pub const STENOSIS_SHAPE3806: &str = "1.2.840.10008.6.1.267";
+    /// Volume Measurement Method (3807) (1.2.840.10008.6.1.268)
     pub const VOLUME_MEASUREMENT_METHOD3807: &str = "1.2.840.10008.6.1.268";
+    /// Aneurysm Type (3808) (1.2.840.10008.6.1.269)
     pub const ANEURYSM_TYPE3808: &str = "1.2.840.10008.6.1.269";
+    /// Associated Condition (3809) (1.2.840.10008.6.1.270)
     pub const ASSOCIATED_CONDITION3809: &str = "1.2.840.10008.6.1.270";
+    /// Vascular Morphology (3810) (1.2.840.10008.6.1.271)
     pub const VASCULAR_MORPHOLOGY3810: &str = "1.2.840.10008.6.1.271";
+    /// Stent Finding (3813) (1.2.840.10008.6.1.272)
     pub const STENT_FINDING3813: &str = "1.2.840.10008.6.1.272";
+    /// Stent Composition (3814) (1.2.840.10008.6.1.273)
     pub const STENT_COMPOSITION3814: &str = "1.2.840.10008.6.1.273";
+    /// Source of Vascular Finding (3815) (1.2.840.10008.6.1.274)
     pub const SOURCE_OF_VASCULAR_FINDING3815: &str = "1.2.840.10008.6.1.274";
+    /// Vascular Sclerosis Type (3817) (1.2.840.10008.6.1.275)
     pub const VASCULAR_SCLEROSIS_TYPE3817: &str = "1.2.840.10008.6.1.275";
+    /// Non-invasive Vascular Procedure (3820) (1.2.840.10008.6.1.276)
     pub const NON_INVASIVE_VASCULAR_PROCEDURE3820: &str = "1.2.840.10008.6.1.276";
+    /// Papillary Muscle Included/Excluded (3821) (1.2.840.10008.6.1.277)
     pub const PAPILLARY_MUSCLE_INCLUDED_EXCLUDED3821: &str = "1.2.840.10008.6.1.277";
+    /// Respiratory Status (3823) (1.2.840.10008.6.1.278)
     pub const RESPIRATORY_STATUS3823: &str = "1.2.840.10008.6.1.278";
+    /// Heart Rhythm (3826) (1.2.840.10008.6.1.279)
     pub const HEART_RHYTHM3826: &str = "1.2.840.10008.6.1.279";
+    /// Vessel Segment (3827) (1.2.840.10008.6.1.280)
     pub const VESSEL_SEGMENT3827: &str = "1.2.840.10008.6.1.280";
+    /// Pulmonary Artery (3829) (1.2.840.10008.6.1.281)
     pub const PULMONARY_ARTERY3829: &str = "1.2.840.10008.6.1.281";
+    /// Stenosis Length (3831) (1.2.840.10008.6.1.282)
     pub const STENOSIS_LENGTH3831: &str = "1.2.840.10008.6.1.282";
+    /// Stenosis Grade (3832) (1.2.840.10008.6.1.283)
     pub const STENOSIS_GRADE3832: &str = "1.2.840.10008.6.1.283";
+    /// Cardiac Ejection Fraction (3833) (1.2.840.10008.6.1.284)
     pub const CARDIAC_EJECTION_FRACTION3833: &str = "1.2.840.10008.6.1.284";
+    /// Cardiac Volume Measurement (3835) (1.2.840.10008.6.1.285)
     pub const CARDIAC_VOLUME_MEASUREMENT3835: &str = "1.2.840.10008.6.1.285";
+    /// Time-based Perfusion Measurement (3836) (1.2.840.10008.6.1.286)
     pub const TIME_BASED_PERFUSION_MEASUREMENT3836: &str = "1.2.840.10008.6.1.286";
+    /// Fiducial Feature (3837) (1.2.840.10008.6.1.287)
     pub const FIDUCIAL_FEATURE3837: &str = "1.2.840.10008.6.1.287";
+    /// Diameter Derivation (3838) (1.2.840.10008.6.1.288)
     pub const DIAMETER_DERIVATION3838: &str = "1.2.840.10008.6.1.288";
+    /// Coronary Vein (3839) (1.2.840.10008.6.1.289)
     pub const CORONARY_VEIN3839: &str = "1.2.840.10008.6.1.289";
+    /// Pulmonary Vein (3840) (1.2.840.10008.6.1.290)
     pub const PULMONARY_VEIN3840: &str = "1.2.840.10008.6.1.290";
+    /// Myocardial Subsegment (3843) (1.2.840.10008.6.1.291)
     pub const MYOCARDIAL_SUBSEGMENT3843: &str = "1.2.840.10008.6.1.291";
+    /// Partial View Section for Mammography (4005) (1.2.840.10008.6.1.292)
     pub const PARTIAL_VIEW_SECTION_FOR_MAMMOGRAPHY4005: &str = "1.2.840.10008.6.1.292";
+    /// DX Anatomy Imaged (4009) (1.2.840.10008.6.1.293)
     pub const DX_ANATOMY_IMAGED4009: &str = "1.2.840.10008.6.1.293";
+    /// DX View (4010) (1.2.840.10008.6.1.294)
     pub const DX_VIEW4010: &str = "1.2.840.10008.6.1.294";
+    /// DX View Modifier (4011) (1.2.840.10008.6.1.295)
     pub const DX_VIEW_MODIFIER4011: &str = "1.2.840.10008.6.1.295";
+    /// Projection Eponymous Name (4012) (1.2.840.10008.6.1.296)
     pub const PROJECTION_EPONYMOUS_NAME4012: &str = "1.2.840.10008.6.1.296";
+    /// Anatomic Region for Mammography (4013) (1.2.840.10008.6.1.297)
     pub const ANATOMIC_REGION_FOR_MAMMOGRAPHY4013: &str = "1.2.840.10008.6.1.297";
+    /// View for Mammography (4014) (1.2.840.10008.6.1.298)
     pub const VIEW_FOR_MAMMOGRAPHY4014: &str = "1.2.840.10008.6.1.298";
+    /// View Modifier for Mammography (4015) (1.2.840.10008.6.1.299)
     pub const VIEW_MODIFIER_FOR_MAMMOGRAPHY4015: &str = "1.2.840.10008.6.1.299";
+    /// Anatomic Region for Intra-oral Radiography (4016) (1.2.840.10008.6.1.300)
     pub const ANATOMIC_REGION_FOR_INTRA_ORAL_RADIOGRAPHY4016: &str = "1.2.840.10008.6.1.300";
+    /// Anatomic Region Modifier for Intra-oral Radiography (4017) (1.2.840.10008.6.1.301)
     pub const ANATOMIC_REGION_MODIFIER_FOR_INTRA_ORAL_RADIOGRAPHY4017: &str = "1.2.840.10008.6.1.301";
+    /// Primary Anatomic Structure for Intra-oral Radiography (Permanent Dentition - Designation of Teeth) (4018) (1.2.840.10008.6.1.302)
     pub const PRIMARY_ANATOMIC_STRUCTURE_FOR_INTRA_ORAL_RADIOGRAPHY_PERMANENT_DENTITION_DESIGNATION_OF_TEETH4018: &str = "1.2.840.10008.6.1.302";
+    /// Primary Anatomic Structure for Intra-oral Radiography (Deciduous Dentition - Designation of Teeth) (4019) (1.2.840.10008.6.1.303)
     pub const PRIMARY_ANATOMIC_STRUCTURE_FOR_INTRA_ORAL_RADIOGRAPHY_DECIDUOUS_DENTITION_DESIGNATION_OF_TEETH4019: &str = "1.2.840.10008.6.1.303";
+    /// PET Radionuclide (4020) (1.2.840.10008.6.1.304)
     pub const PET_RADIONUCLIDE4020: &str = "1.2.840.10008.6.1.304";
+    /// PET Radiopharmaceutical (4021) (1.2.840.10008.6.1.305)
     pub const PET_RADIOPHARMACEUTICAL4021: &str = "1.2.840.10008.6.1.305";
+    /// Craniofacial Anatomic Region (4028) (1.2.840.10008.6.1.306)
     pub const CRANIOFACIAL_ANATOMIC_REGION4028: &str = "1.2.840.10008.6.1.306";
+    /// CT, MR and PET Anatomy Imaged (4030) (1.2.840.10008.6.1.307)
     pub const CTMR_AND_PET_ANATOMY_IMAGED4030: &str = "1.2.840.10008.6.1.307";
+    /// Common Anatomic Region (4031) (1.2.840.10008.6.1.308)
     pub const COMMON_ANATOMIC_REGION4031: &str = "1.2.840.10008.6.1.308";
+    /// MR Spectroscopy Metabolite (4032) (1.2.840.10008.6.1.309)
     pub const MR_SPECTROSCOPY_METABOLITE4032: &str = "1.2.840.10008.6.1.309";
+    /// MR Proton Spectroscopy Metabolite (4033) (1.2.840.10008.6.1.310)
     pub const MR_PROTON_SPECTROSCOPY_METABOLITE4033: &str = "1.2.840.10008.6.1.310";
+    /// Endoscopy Anatomic Region (4040) (1.2.840.10008.6.1.311)
     pub const ENDOSCOPY_ANATOMIC_REGION4040: &str = "1.2.840.10008.6.1.311";
+    /// XA/XRF Anatomy Imaged (4042) (1.2.840.10008.6.1.312)
     pub const XAXRF_ANATOMY_IMAGED4042: &str = "1.2.840.10008.6.1.312";
+    /// Drug or Contrast Agent Characteristic (4050) (1.2.840.10008.6.1.313)
     pub const DRUG_OR_CONTRAST_AGENT_CHARACTERISTIC4050: &str = "1.2.840.10008.6.1.313";
+    /// General Device (4051) (1.2.840.10008.6.1.314)
     pub const GENERAL_DEVICE4051: &str = "1.2.840.10008.6.1.314";
+    /// Phantom Device (4052) (1.2.840.10008.6.1.315)
     pub const PHANTOM_DEVICE4052: &str = "1.2.840.10008.6.1.315";
+    /// Ophthalmic Imaging Agent (4200) (1.2.840.10008.6.1.316)
     pub const OPHTHALMIC_IMAGING_AGENT4200: &str = "1.2.840.10008.6.1.316";
+    /// Patient Eye Movement Command (4201) (1.2.840.10008.6.1.317)
     pub const PATIENT_EYE_MOVEMENT_COMMAND4201: &str = "1.2.840.10008.6.1.317";
+    /// Ophthalmic Photography Acquisition Device (4202) (1.2.840.10008.6.1.318)
     pub const OPHTHALMIC_PHOTOGRAPHY_ACQUISITION_DEVICE4202: &str = "1.2.840.10008.6.1.318";
+    /// Ophthalmic Photography Illumination (4203) (1.2.840.10008.6.1.319)
     pub const OPHTHALMIC_PHOTOGRAPHY_ILLUMINATION4203: &str = "1.2.840.10008.6.1.319";
+    /// Ophthalmic Filter (4204) (1.2.840.10008.6.1.320)
     pub const OPHTHALMIC_FILTER4204: &str = "1.2.840.10008.6.1.320";
+    /// Ophthalmic Lens (4205) (1.2.840.10008.6.1.321)
     pub const OPHTHALMIC_LENS4205: &str = "1.2.840.10008.6.1.321";
+    /// Ophthalmic Channel Description (4206) (1.2.840.10008.6.1.322)
     pub const OPHTHALMIC_CHANNEL_DESCRIPTION4206: &str = "1.2.840.10008.6.1.322";
+    /// Ophthalmic Image Position (4207) (1.2.840.10008.6.1.323)
     pub const OPHTHALMIC_IMAGE_POSITION4207: &str = "1.2.840.10008.6.1.323";
+    /// Mydriatic Agent (4208) (1.2.840.10008.6.1.324)
     pub const MYDRIATIC_AGENT4208: &str = "1.2.840.10008.6.1.324";
+    /// Ophthalmic Anatomic Structure Imaged (4209) (1.2.840.10008.6.1.325)
     pub const OPHTHALMIC_ANATOMIC_STRUCTURE_IMAGED4209: &str = "1.2.840.10008.6.1.325";
+    /// Ophthalmic Tomography Acquisition Device (4210) (1.2.840.10008.6.1.326)
     pub const OPHTHALMIC_TOMOGRAPHY_ACQUISITION_DEVICE4210: &str = "1.2.840.10008.6.1.326";
+    /// Ophthalmic OCT Anatomic Structure Imaged (4211) (1.2.840.10008.6.1.327)
     pub const OPHTHALMIC_OCT_ANATOMIC_STRUCTURE_IMAGED4211: &str = "1.2.840.10008.6.1.327";
+    /// Language (5000) (1.2.840.10008.6.1.328)
     pub const LANGUAGE5000: &str = "1.2.840.10008.6.1.328";
+    /// Country (5001) (1.2.840.10008.6.1.329)
     pub const COUNTRY5001: &str = "1.2.840.10008.6.1.329";
+    /// Overall Breast Composition (6000) (1.2.840.10008.6.1.330)
     pub const OVERALL_BREAST_COMPOSITION6000: &str = "1.2.840.10008.6.1.330";
+    /// Overall Breast Composition from BI-RADS® (6001) (1.2.840.10008.6.1.331)
     pub const OVERALL_BREAST_COMPOSITION_FROM_BIRADS6001: &str = "1.2.840.10008.6.1.331";
+    /// Change Since Last Mammogram or Prior Surgery (6002) (1.2.840.10008.6.1.332)
     pub const CHANGE_SINCE_LAST_MAMMOGRAM_OR_PRIOR_SURGERY6002: &str = "1.2.840.10008.6.1.332";
+    /// Change Since Last Mammogram or Prior Surgery from BI-RADS® (6003) (1.2.840.10008.6.1.333)
     pub const CHANGE_SINCE_LAST_MAMMOGRAM_OR_PRIOR_SURGERY_FROM_BIRADS6003: &str = "1.2.840.10008.6.1.333";
+    /// Mammography Shape Characteristic (6004) (1.2.840.10008.6.1.334)
     pub const MAMMOGRAPHY_SHAPE_CHARACTERISTIC6004: &str = "1.2.840.10008.6.1.334";
+    /// Shape Characteristic from BI-RADS® (6005) (1.2.840.10008.6.1.335)
     pub const SHAPE_CHARACTERISTIC_FROM_BIRADS6005: &str = "1.2.840.10008.6.1.335";
+    /// Mammography Margin Characteristic (6006) (1.2.840.10008.6.1.336)
     pub const MAMMOGRAPHY_MARGIN_CHARACTERISTIC6006: &str = "1.2.840.10008.6.1.336";
+    /// Margin Characteristic from BI-RADS® (6007) (1.2.840.10008.6.1.337)
     pub const MARGIN_CHARACTERISTIC_FROM_BIRADS6007: &str = "1.2.840.10008.6.1.337";
+    /// Density Modifier (6008) (1.2.840.10008.6.1.338)
     pub const DENSITY_MODIFIER6008: &str = "1.2.840.10008.6.1.338";
+    /// Density Modifier from BI-RADS® (6009) (1.2.840.10008.6.1.339)
     pub const DENSITY_MODIFIER_FROM_BIRADS6009: &str = "1.2.840.10008.6.1.339";
+    /// Mammography Calcification Type (6010) (1.2.840.10008.6.1.340)
     pub const MAMMOGRAPHY_CALCIFICATION_TYPE6010: &str = "1.2.840.10008.6.1.340";
+    /// Calcification Type from BI-RADS® (6011) (1.2.840.10008.6.1.341)
     pub const CALCIFICATION_TYPE_FROM_BIRADS6011: &str = "1.2.840.10008.6.1.341";
+    /// Calcification Distribution Modifier (6012) (1.2.840.10008.6.1.342)
     pub const CALCIFICATION_DISTRIBUTION_MODIFIER6012: &str = "1.2.840.10008.6.1.342";
+    /// Calcification Distribution Modifier from BI-RADS® (6013) (1.2.840.10008.6.1.343)
     pub const CALCIFICATION_DISTRIBUTION_MODIFIER_FROM_BIRADS6013: &str = "1.2.840.10008.6.1.343";
+    /// Mammography Single Image Finding (6014) (1.2.840.10008.6.1.344)
     pub const MAMMOGRAPHY_SINGLE_IMAGE_FINDING6014: &str = "1.2.840.10008.6.1.344";
+    /// Single Image Finding from BI-RADS® (6015) (1.2.840.10008.6.1.345)
     pub const SINGLE_IMAGE_FINDING_FROM_BIRADS6015: &str = "1.2.840.10008.6.1.345";
+    /// Mammography Composite Feature (6016) (1.2.840.10008.6.1.346)
     pub const MAMMOGRAPHY_COMPOSITE_FEATURE6016: &str = "1.2.840.10008.6.1.346";
+    /// Composite Feature from BI-RADS® (6017) (1.2.840.10008.6.1.347)
     pub const COMPOSITE_FEATURE_FROM_BIRADS6017: &str = "1.2.840.10008.6.1.347";
+    /// Clockface Location or Region (6018) (1.2.840.10008.6.1.348)
     pub const CLOCKFACE_LOCATION_OR_REGION6018: &str = "1.2.840.10008.6.1.348";
+    /// Clockface Location or Region from BI-RADS® (6019) (1.2.840.10008.6.1.349)
     pub const CLOCKFACE_LOCATION_OR_REGION_FROM_BIRADS6019: &str = "1.2.840.10008.6.1.349";
+    /// Quadrant Location (6020) (1.2.840.10008.6.1.350)
     pub const QUADRANT_LOCATION6020: &str = "1.2.840.10008.6.1.350";
+    /// Quadrant Location from BI-RADS® (6021) (1.2.840.10008.6.1.351)
     pub const QUADRANT_LOCATION_FROM_BIRADS6021: &str = "1.2.840.10008.6.1.351";
+    /// Side (6022) (1.2.840.10008.6.1.352)
     pub const SIDE6022: &str = "1.2.840.10008.6.1.352";
+    /// Side from BI-RADS® (6023) (1.2.840.10008.6.1.353)
     pub const SIDE_FROM_BIRADS6023: &str = "1.2.840.10008.6.1.353";
+    /// Depth (6024) (1.2.840.10008.6.1.354)
     pub const DEPTH6024: &str = "1.2.840.10008.6.1.354";
+    /// Depth from BI-RADS® (6025) (1.2.840.10008.6.1.355)
     pub const DEPTH_FROM_BIRADS6025: &str = "1.2.840.10008.6.1.355";
+    /// Mammography Assessment (6026) (1.2.840.10008.6.1.356)
     pub const MAMMOGRAPHY_ASSESSMENT6026: &str = "1.2.840.10008.6.1.356";
+    /// Assessment from BI-RADS® (6027) (1.2.840.10008.6.1.357)
     pub const ASSESSMENT_FROM_BIRADS6027: &str = "1.2.840.10008.6.1.357";
+    /// Mammography Recommended Follow-up (6028) (1.2.840.10008.6.1.358)
     pub const MAMMOGRAPHY_RECOMMENDED_FOLLOW_UP6028: &str = "1.2.840.10008.6.1.358";
+    /// Recommended Follow-up from BI-RADS® (6029) (1.2.840.10008.6.1.359)
     pub const RECOMMENDED_FOLLOW_UP_FROM_BIRADS6029: &str = "1.2.840.10008.6.1.359";
+    /// Mammography Pathology Code (6030) (1.2.840.10008.6.1.360)
     pub const MAMMOGRAPHY_PATHOLOGY_CODE6030: &str = "1.2.840.10008.6.1.360";
+    /// Benign Pathology Code from BI-RADS® (6031) (1.2.840.10008.6.1.361)
     pub const BENIGN_PATHOLOGY_CODE_FROM_BIRADS6031: &str = "1.2.840.10008.6.1.361";
+    /// High Risk Lesion Pathology Code from BI-RADS® (6032) (1.2.840.10008.6.1.362)
     pub const HIGH_RISK_LESION_PATHOLOGY_CODE_FROM_BIRADS6032: &str = "1.2.840.10008.6.1.362";
+    /// Malignant Pathology Code from BI-RADS® (6033) (1.2.840.10008.6.1.363)
     pub const MALIGNANT_PATHOLOGY_CODE_FROM_BIRADS6033: &str = "1.2.840.10008.6.1.363";
+    /// CAD Output Intended Use (6034) (1.2.840.10008.6.1.364)
     pub const CAD_OUTPUT_INTENDED_USE6034: &str = "1.2.840.10008.6.1.364";
+    /// Composite Feature Relation (6035) (1.2.840.10008.6.1.365)
     pub const COMPOSITE_FEATURE_RELATION6035: &str = "1.2.840.10008.6.1.365";
+    /// Feature Scope (6036) (1.2.840.10008.6.1.366)
     pub const FEATURE_SCOPE6036: &str = "1.2.840.10008.6.1.366";
+    /// Mammography Quantitative Temporal Difference Type (6037) (1.2.840.10008.6.1.367)
     pub const MAMMOGRAPHY_QUANTITATIVE_TEMPORAL_DIFFERENCE_TYPE6037: &str = "1.2.840.10008.6.1.367";
+    /// Mammography Qualitative Temporal Difference Type (6038) (1.2.840.10008.6.1.368)
     pub const MAMMOGRAPHY_QUALITATIVE_TEMPORAL_DIFFERENCE_TYPE6038: &str = "1.2.840.10008.6.1.368";
+    /// Nipple Characteristic (6039) (1.2.840.10008.6.1.369)
     pub const NIPPLE_CHARACTERISTIC6039: &str = "1.2.840.10008.6.1.369";
+    /// Non-lesion Object Type (6040) (1.2.840.10008.6.1.370)
     pub const NON_LESION_OBJECT_TYPE6040: &str = "1.2.840.10008.6.1.370";
+    /// Mammography Image Quality Finding (6041) (1.2.840.10008.6.1.371)
     pub const MAMMOGRAPHY_IMAGE_QUALITY_FINDING6041: &str = "1.2.840.10008.6.1.371";
+    /// Result Status (6042) (1.2.840.10008.6.1.372)
     pub const RESULT_STATUS6042: &str = "1.2.840.10008.6.1.372";
+    /// Mammography CAD Analysis Type (6043) (1.2.840.10008.6.1.373)
     pub const MAMMOGRAPHY_CAD_ANALYSIS_TYPE6043: &str = "1.2.840.10008.6.1.373";
+    /// Image Quality Assessment Type (6044) (1.2.840.10008.6.1.374)
     pub const IMAGE_QUALITY_ASSESSMENT_TYPE6044: &str = "1.2.840.10008.6.1.374";
+    /// Mammography Quality Control Standard Type (6045) (1.2.840.10008.6.1.375)
     pub const MAMMOGRAPHY_QUALITY_CONTROL_STANDARD_TYPE6045: &str = "1.2.840.10008.6.1.375";
+    /// Follow-up Interval Unit (6046) (1.2.840.10008.6.1.376)
     pub const FOLLOW_UP_INTERVAL_UNIT6046: &str = "1.2.840.10008.6.1.376";
+    /// CAD Processing and Finding Summary (6047) (1.2.840.10008.6.1.377)
     pub const CAD_PROCESSING_AND_FINDING_SUMMARY6047: &str = "1.2.840.10008.6.1.377";
+    /// CAD Operating Point Axis Label (6048) (1.2.840.10008.6.1.378)
     pub const CAD_OPERATING_POINT_AXIS_LABEL6048: &str = "1.2.840.10008.6.1.378";
+    /// Breast Procedure Reported (6050) (1.2.840.10008.6.1.379)
     pub const BREAST_PROCEDURE_REPORTED6050: &str = "1.2.840.10008.6.1.379";
+    /// Breast Procedure Reason (6051) (1.2.840.10008.6.1.380)
     pub const BREAST_PROCEDURE_REASON6051: &str = "1.2.840.10008.6.1.380";
+    /// Breast Imaging Report Section Title (6052) (1.2.840.10008.6.1.381)
     pub const BREAST_IMAGING_REPORT_SECTION_TITLE6052: &str = "1.2.840.10008.6.1.381";
+    /// Breast Imaging Report Element (6053) (1.2.840.10008.6.1.382)
     pub const BREAST_IMAGING_REPORT_ELEMENT6053: &str = "1.2.840.10008.6.1.382";
+    /// Breast Imaging Finding (6054) (1.2.840.10008.6.1.383)
     pub const BREAST_IMAGING_FINDING6054: &str = "1.2.840.10008.6.1.383";
+    /// Breast Clinical Finding or Indicated Problem (6055) (1.2.840.10008.6.1.384)
     pub const BREAST_CLINICAL_FINDING_OR_INDICATED_PROBLEM6055: &str = "1.2.840.10008.6.1.384";
+    /// Associated Finding for Breast (6056) (1.2.840.10008.6.1.385)
     pub const ASSOCIATED_FINDING_FOR_BREAST6056: &str = "1.2.840.10008.6.1.385";
+    /// Ductography Finding for Breast (6057) (1.2.840.10008.6.1.386)
     pub const DUCTOGRAPHY_FINDING_FOR_BREAST6057: &str = "1.2.840.10008.6.1.386";
+    /// Procedure Modifiers for Breast (6058) (1.2.840.10008.6.1.387)
     pub const PROCEDURE_MODIFIERS_FOR_BREAST6058: &str = "1.2.840.10008.6.1.387";
+    /// Breast Implant Type (6059) (1.2.840.10008.6.1.388)
     pub const BREAST_IMPLANT_TYPE6059: &str = "1.2.840.10008.6.1.388";
+    /// Breast Biopsy Technique (6060) (1.2.840.10008.6.1.389)
     pub const BREAST_BIOPSY_TECHNIQUE6060: &str = "1.2.840.10008.6.1.389";
+    /// Breast Imaging Procedure Modifier (6061) (1.2.840.10008.6.1.390)
     pub const BREAST_IMAGING_PROCEDURE_MODIFIER6061: &str = "1.2.840.10008.6.1.390";
+    /// Interventional Procedure Complication (6062) (1.2.840.10008.6.1.391)
     pub const INTERVENTIONAL_PROCEDURE_COMPLICATION6062: &str = "1.2.840.10008.6.1.391";
+    /// Interventional Procedure Result (6063) (1.2.840.10008.6.1.392)
     pub const INTERVENTIONAL_PROCEDURE_RESULT6063: &str = "1.2.840.10008.6.1.392";
+    /// Ultrasound Finding for Breast (6064) (1.2.840.10008.6.1.393)
     pub const ULTRASOUND_FINDING_FOR_BREAST6064: &str = "1.2.840.10008.6.1.393";
+    /// Instrument Approach (6065) (1.2.840.10008.6.1.394)
     pub const INSTRUMENT_APPROACH6065: &str = "1.2.840.10008.6.1.394";
+    /// Target Confirmation (6066) (1.2.840.10008.6.1.395)
     pub const TARGET_CONFIRMATION6066: &str = "1.2.840.10008.6.1.395";
+    /// Fluid Color (6067) (1.2.840.10008.6.1.396)
     pub const FLUID_COLOR6067: &str = "1.2.840.10008.6.1.396";
+    /// Tumor Stages From AJCC (6068) (1.2.840.10008.6.1.397)
     pub const TUMOR_STAGES_FROM_AJCC6068: &str = "1.2.840.10008.6.1.397";
+    /// Nottingham Combined Histologic Grade (6069) (1.2.840.10008.6.1.398)
     pub const NOTTINGHAM_COMBINED_HISTOLOGIC_GRADE6069: &str = "1.2.840.10008.6.1.398";
+    /// Bloom-Richardson Histologic Grade (6070) (1.2.840.10008.6.1.399)
     pub const BLOOM_RICHARDSON_HISTOLOGIC_GRADE6070: &str = "1.2.840.10008.6.1.399";
+    /// Histologic Grading Method (6071) (1.2.840.10008.6.1.400)
     pub const HISTOLOGIC_GRADING_METHOD6071: &str = "1.2.840.10008.6.1.400";
+    /// Breast Implant Finding (6072) (1.2.840.10008.6.1.401)
     pub const BREAST_IMPLANT_FINDING6072: &str = "1.2.840.10008.6.1.401";
+    /// Gynecological Hormone (6080) (1.2.840.10008.6.1.402)
     pub const GYNECOLOGICAL_HORMONE6080: &str = "1.2.840.10008.6.1.402";
+    /// Breast Cancer Risk Factor (6081) (1.2.840.10008.6.1.403)
     pub const BREAST_CANCER_RISK_FACTOR6081: &str = "1.2.840.10008.6.1.403";
+    /// Gynecological Procedure (6082) (1.2.840.10008.6.1.404)
     pub const GYNECOLOGICAL_PROCEDURE6082: &str = "1.2.840.10008.6.1.404";
+    /// Procedures for Breast (6083) (1.2.840.10008.6.1.405)
     pub const PROCEDURES_FOR_BREAST6083: &str = "1.2.840.10008.6.1.405";
+    /// Mammoplasty Procedure (6084) (1.2.840.10008.6.1.406)
     pub const MAMMOPLASTY_PROCEDURE6084: &str = "1.2.840.10008.6.1.406";
+    /// Therapies for Breast (6085) (1.2.840.10008.6.1.407)
     pub const THERAPIES_FOR_BREAST6085: &str = "1.2.840.10008.6.1.407";
+    /// Menopausal Phase (6086) (1.2.840.10008.6.1.408)
     pub const MENOPAUSAL_PHASE6086: &str = "1.2.840.10008.6.1.408";
+    /// General Risk Factor (6087) (1.2.840.10008.6.1.409)
     pub const GENERAL_RISK_FACTOR6087: &str = "1.2.840.10008.6.1.409";
+    /// OB-GYN Maternal Risk Factor (6088) (1.2.840.10008.6.1.410)
     pub const OBGYN_MATERNAL_RISK_FACTOR6088: &str = "1.2.840.10008.6.1.410";
+    /// Substance (6089) (1.2.840.10008.6.1.411)
     pub const SUBSTANCE6089: &str = "1.2.840.10008.6.1.411";
+    /// Relative Usage/Exposure Amount (6090) (1.2.840.10008.6.1.412)
     pub const RELATIVE_USAGE_EXPOSURE_AMOUNT6090: &str = "1.2.840.10008.6.1.412";
+    /// Relative Frequency of Event Value (6091) (1.2.840.10008.6.1.413)
     pub const RELATIVE_FREQUENCY_OF_EVENT_VALUE6091: &str = "1.2.840.10008.6.1.413";
+    /// Usage/Exposure Qualitative Concept (6092) (1.2.840.10008.6.1.414)
     pub const USAGE_EXPOSURE_QUALITATIVE_CONCEPT6092: &str = "1.2.840.10008.6.1.414";
+    /// Usage/Exposure/Amount Qualitative Concept (6093) (1.2.840.10008.6.1.415)
     pub const USAGE_EXPOSURE_AMOUNT_QUALITATIVE_CONCEPT6093: &str = "1.2.840.10008.6.1.415";
+    /// Usage/Exposure/Frequency Qualitative Concept (6094) (1.2.840.10008.6.1.416)
     pub const USAGE_EXPOSURE_FREQUENCY_QUALITATIVE_CONCEPT6094: &str = "1.2.840.10008.6.1.416";
+    /// Procedure Numeric Property (6095) (1.2.840.10008.6.1.417)
     pub const PROCEDURE_NUMERIC_PROPERTY6095: &str = "1.2.840.10008.6.1.417";
+    /// Pregnancy Status (6096) (1.2.840.10008.6.1.418)
     pub const PREGNANCY_STATUS6096: &str = "1.2.840.10008.6.1.418";
+    /// Side of Family (6097) (1.2.840.10008.6.1.419)
     pub const SIDE_OF_FAMILY6097: &str = "1.2.840.10008.6.1.419";
+    /// Chest Component Category (6100) (1.2.840.10008.6.1.420)
     pub const CHEST_COMPONENT_CATEGORY6100: &str = "1.2.840.10008.6.1.420";
+    /// Chest Finding or Feature (6101) (1.2.840.10008.6.1.421)
     pub const CHEST_FINDING_OR_FEATURE6101: &str = "1.2.840.10008.6.1.421";
+    /// Chest Finding or Feature Modifier (6102) (1.2.840.10008.6.1.422)
     pub const CHEST_FINDING_OR_FEATURE_MODIFIER6102: &str = "1.2.840.10008.6.1.422";
+    /// Abnormal Lines Finding or Feature (6103) (1.2.840.10008.6.1.423)
     pub const ABNORMAL_LINES_FINDING_OR_FEATURE6103: &str = "1.2.840.10008.6.1.423";
+    /// Abnormal Opacity Finding or Feature (6104) (1.2.840.10008.6.1.424)
     pub const ABNORMAL_OPACITY_FINDING_OR_FEATURE6104: &str = "1.2.840.10008.6.1.424";
+    /// Abnormal Lucency Finding or Feature (6105) (1.2.840.10008.6.1.425)
     pub const ABNORMAL_LUCENCY_FINDING_OR_FEATURE6105: &str = "1.2.840.10008.6.1.425";
+    /// Abnormal Texture Finding or Feature (6106) (1.2.840.10008.6.1.426)
     pub const ABNORMAL_TEXTURE_FINDING_OR_FEATURE6106: &str = "1.2.840.10008.6.1.426";
+    /// Width Descriptor (6107) (1.2.840.10008.6.1.427)
     pub const WIDTH_DESCRIPTOR6107: &str = "1.2.840.10008.6.1.427";
+    /// Chest Anatomic Structure Abnormal Distribution (6108) (1.2.840.10008.6.1.428)
     pub const CHEST_ANATOMIC_STRUCTURE_ABNORMAL_DISTRIBUTION6108: &str = "1.2.840.10008.6.1.428";
+    /// Radiographic Anatomy Finding or Feature (6109) (1.2.840.10008.6.1.429)
     pub const RADIOGRAPHIC_ANATOMY_FINDING_OR_FEATURE6109: &str = "1.2.840.10008.6.1.429";
+    /// Lung Anatomy Finding or Feature (6110) (1.2.840.10008.6.1.430)
     pub const LUNG_ANATOMY_FINDING_OR_FEATURE6110: &str = "1.2.840.10008.6.1.430";
+    /// Bronchovascular Anatomy Finding or Feature (6111) (1.2.840.10008.6.1.431)
     pub const BRONCHOVASCULAR_ANATOMY_FINDING_OR_FEATURE6111: &str = "1.2.840.10008.6.1.431";
+    /// Pleura Anatomy Finding or Feature (6112) (1.2.840.10008.6.1.432)
     pub const PLEURA_ANATOMY_FINDING_OR_FEATURE6112: &str = "1.2.840.10008.6.1.432";
+    /// Mediastinum Anatomy Finding or Feature (6113) (1.2.840.10008.6.1.433)
     pub const MEDIASTINUM_ANATOMY_FINDING_OR_FEATURE6113: &str = "1.2.840.10008.6.1.433";
+    /// Osseous Anatomy Finding or Feature (6114) (1.2.840.10008.6.1.434)
     pub const OSSEOUS_ANATOMY_FINDING_OR_FEATURE6114: &str = "1.2.840.10008.6.1.434";
+    /// Osseous Anatomy Modifier (6115) (1.2.840.10008.6.1.435)
     pub const OSSEOUS_ANATOMY_MODIFIER6115: &str = "1.2.840.10008.6.1.435";
+    /// Muscular Anatomy (6116) (1.2.840.10008.6.1.436)
     pub const MUSCULAR_ANATOMY6116: &str = "1.2.840.10008.6.1.436";
+    /// Vascular Anatomy (6117) (1.2.840.10008.6.1.437)
     pub const VASCULAR_ANATOMY6117: &str = "1.2.840.10008.6.1.437";
+    /// Size Descriptor (6118) (1.2.840.10008.6.1.438)
     pub const SIZE_DESCRIPTOR6118: &str = "1.2.840.10008.6.1.438";
+    /// Chest Border Shape (6119) (1.2.840.10008.6.1.439)
     pub const CHEST_BORDER_SHAPE6119: &str = "1.2.840.10008.6.1.439";
+    /// Chest Border Definition (6120) (1.2.840.10008.6.1.440)
     pub const CHEST_BORDER_DEFINITION6120: &str = "1.2.840.10008.6.1.440";
+    /// Chest Orientation Descriptor (6121) (1.2.840.10008.6.1.441)
     pub const CHEST_ORIENTATION_DESCRIPTOR6121: &str = "1.2.840.10008.6.1.441";
+    /// Chest Content Descriptor (6122) (1.2.840.10008.6.1.442)
     pub const CHEST_CONTENT_DESCRIPTOR6122: &str = "1.2.840.10008.6.1.442";
+    /// Chest Opacity Descriptor (6123) (1.2.840.10008.6.1.443)
     pub const CHEST_OPACITY_DESCRIPTOR6123: &str = "1.2.840.10008.6.1.443";
+    /// Location in Chest (6124) (1.2.840.10008.6.1.444)
     pub const LOCATION_IN_CHEST6124: &str = "1.2.840.10008.6.1.444";
+    /// General Chest Location (6125) (1.2.840.10008.6.1.445)
     pub const GENERAL_CHEST_LOCATION6125: &str = "1.2.840.10008.6.1.445";
+    /// Location in Lung (6126) (1.2.840.10008.6.1.446)
     pub const LOCATION_IN_LUNG6126: &str = "1.2.840.10008.6.1.446";
+    /// Segment Location in Lung (6127) (1.2.840.10008.6.1.447)
     pub const SEGMENT_LOCATION_IN_LUNG6127: &str = "1.2.840.10008.6.1.447";
+    /// Chest Distribution Descriptor (6128) (1.2.840.10008.6.1.448)
     pub const CHEST_DISTRIBUTION_DESCRIPTOR6128: &str = "1.2.840.10008.6.1.448";
+    /// Chest Site Involvement (6129) (1.2.840.10008.6.1.449)
     pub const CHEST_SITE_INVOLVEMENT6129: &str = "1.2.840.10008.6.1.449";
+    /// Severity Descriptor (6130) (1.2.840.10008.6.1.450)
     pub const SEVERITY_DESCRIPTOR6130: &str = "1.2.840.10008.6.1.450";
+    /// Chest Texture Descriptor (6131) (1.2.840.10008.6.1.451)
     pub const CHEST_TEXTURE_DESCRIPTOR6131: &str = "1.2.840.10008.6.1.451";
+    /// Chest Calcification Descriptor (6132) (1.2.840.10008.6.1.452)
     pub const CHEST_CALCIFICATION_DESCRIPTOR6132: &str = "1.2.840.10008.6.1.452";
+    /// Chest Quantitative Temporal Difference Type (6133) (1.2.840.10008.6.1.453)
     pub const CHEST_QUANTITATIVE_TEMPORAL_DIFFERENCE_TYPE6133: &str = "1.2.840.10008.6.1.453";
+    /// Chest Qualitative Temporal Difference Type (6134) (1.2.840.10008.6.1.454)
     pub const CHEST_QUALITATIVE_TEMPORAL_DIFFERENCE_TYPE6134: &str = "1.2.840.10008.6.1.454";
+    /// Image Quality Finding (6135) (1.2.840.10008.6.1.455)
     pub const IMAGE_QUALITY_FINDING6135: &str = "1.2.840.10008.6.1.455";
+    /// Chest Types of Quality Control Standard (6136) (1.2.840.10008.6.1.456)
     pub const CHEST_TYPES_OF_QUALITY_CONTROL_STANDARD6136: &str = "1.2.840.10008.6.1.456";
+    /// CAD Analysis Type (6137) (1.2.840.10008.6.1.457)
     pub const CAD_ANALYSIS_TYPE6137: &str = "1.2.840.10008.6.1.457";
+    /// Chest Non-lesion Object Type (6138) (1.2.840.10008.6.1.458)
     pub const CHEST_NON_LESION_OBJECT_TYPE6138: &str = "1.2.840.10008.6.1.458";
+    /// Non-lesion Modifier (6139) (1.2.840.10008.6.1.459)
     pub const NON_LESION_MODIFIER6139: &str = "1.2.840.10008.6.1.459";
+    /// Calculation Method (6140) (1.2.840.10008.6.1.460)
     pub const CALCULATION_METHOD6140: &str = "1.2.840.10008.6.1.460";
+    /// Attenuation Coefficient Measurement (6141) (1.2.840.10008.6.1.461)
     pub const ATTENUATION_COEFFICIENT_MEASUREMENT6141: &str = "1.2.840.10008.6.1.461";
+    /// Calculated Value (6142) (1.2.840.10008.6.1.462)
     pub const CALCULATED_VALUE6142: &str = "1.2.840.10008.6.1.462";
+    /// Lesion Response (6143) (1.2.840.10008.6.1.463)
     pub const LESION_RESPONSE6143: &str = "1.2.840.10008.6.1.463";
+    /// RECIST Defined Lesion Response (6144) (1.2.840.10008.6.1.464)
     pub const RECIST_DEFINED_LESION_RESPONSE6144: &str = "1.2.840.10008.6.1.464";
+    /// Baseline Category (6145) (1.2.840.10008.6.1.465)
     pub const BASELINE_CATEGORY6145: &str = "1.2.840.10008.6.1.465";
+    /// Background Echotexture (6151) (1.2.840.10008.6.1.466)
     pub const BACKGROUND_ECHOTEXTURE6151: &str = "1.2.840.10008.6.1.466";
+    /// Orientation (6152) (1.2.840.10008.6.1.467)
     pub const ORIENTATION6152: &str = "1.2.840.10008.6.1.467";
+    /// Lesion Boundary (6153) (1.2.840.10008.6.1.468)
     pub const LESION_BOUNDARY6153: &str = "1.2.840.10008.6.1.468";
+    /// Echo Pattern (6154) (1.2.840.10008.6.1.469)
     pub const ECHO_PATTERN6154: &str = "1.2.840.10008.6.1.469";
+    /// Posterior Acoustic Feature (6155) (1.2.840.10008.6.1.470)
     pub const POSTERIOR_ACOUSTIC_FEATURE6155: &str = "1.2.840.10008.6.1.470";
+    /// Vascularity (6157) (1.2.840.10008.6.1.471)
     pub const VASCULARITY6157: &str = "1.2.840.10008.6.1.471";
+    /// Correlation to Other Finding (6158) (1.2.840.10008.6.1.472)
     pub const CORRELATION_TO_OTHER_FINDING6158: &str = "1.2.840.10008.6.1.472";
+    /// Malignancy Type (6159) (1.2.840.10008.6.1.473)
     pub const MALIGNANCY_TYPE6159: &str = "1.2.840.10008.6.1.473";
+    /// Breast Primary Tumor Assessment From AJCC (6160) (1.2.840.10008.6.1.474)
     pub const BREAST_PRIMARY_TUMOR_ASSESSMENT_FROM_AJCC6160: &str = "1.2.840.10008.6.1.474";
+    /// Pathological Regional Lymph Node Assessment for Breast (6161) (1.2.840.10008.6.1.475)
     pub const PATHOLOGICAL_REGIONAL_LYMPH_NODE_ASSESSMENT_FOR_BREAST6161: &str = "1.2.840.10008.6.1.475";
+    /// Assessment of Metastasis for Breast (6162) (1.2.840.10008.6.1.476)
     pub const ASSESSMENT_OF_METASTASIS_FOR_BREAST6162: &str = "1.2.840.10008.6.1.476";
+    /// Menstrual Cycle Phase (6163) (1.2.840.10008.6.1.477)
     pub const MENSTRUAL_CYCLE_PHASE6163: &str = "1.2.840.10008.6.1.477";
+    /// Time Interval (6164) (1.2.840.10008.6.1.478)
     pub const TIME_INTERVAL6164: &str = "1.2.840.10008.6.1.478";
+    /// Breast Linear Measurement (6165) (1.2.840.10008.6.1.479)
     pub const BREAST_LINEAR_MEASUREMENT6165: &str = "1.2.840.10008.6.1.479";
+    /// CAD Geometry Secondary Graphical Representation (6166) (1.2.840.10008.6.1.480)
     pub const CAD_GEOMETRY_SECONDARY_GRAPHICAL_REPRESENTATION6166: &str = "1.2.840.10008.6.1.480";
+    /// Diagnostic Imaging Report Document Title (7000) (1.2.840.10008.6.1.481)
     pub const DIAGNOSTIC_IMAGING_REPORT_DOCUMENT_TITLE7000: &str = "1.2.840.10008.6.1.481";
+    /// Diagnostic Imaging Report Heading (7001) (1.2.840.10008.6.1.482)
     pub const DIAGNOSTIC_IMAGING_REPORT_HEADING7001: &str = "1.2.840.10008.6.1.482";
+    /// Diagnostic Imaging Report Element (7002) (1.2.840.10008.6.1.483)
     pub const DIAGNOSTIC_IMAGING_REPORT_ELEMENT7002: &str = "1.2.840.10008.6.1.483";
+    /// Diagnostic Imaging Report Purpose of Reference (7003) (1.2.840.10008.6.1.484)
     pub const DIAGNOSTIC_IMAGING_REPORT_PURPOSE_OF_REFERENCE7003: &str = "1.2.840.10008.6.1.484";
+    /// Waveform Purpose of Reference (7004) (1.2.840.10008.6.1.485)
     pub const WAVEFORM_PURPOSE_OF_REFERENCE7004: &str = "1.2.840.10008.6.1.485";
+    /// Contributing Equipment Purpose of Reference (7005) (1.2.840.10008.6.1.486)
     pub const CONTRIBUTING_EQUIPMENT_PURPOSE_OF_REFERENCE7005: &str = "1.2.840.10008.6.1.486";
+    /// SR Document Purpose of Reference (7006) (1.2.840.10008.6.1.487)
     pub const SR_DOCUMENT_PURPOSE_OF_REFERENCE7006: &str = "1.2.840.10008.6.1.487";
+    /// Signature Purpose (7007) (1.2.840.10008.6.1.488)
     pub const SIGNATURE_PURPOSE7007: &str = "1.2.840.10008.6.1.488";
+    /// Media Import (7008) (1.2.840.10008.6.1.489)
     pub const MEDIA_IMPORT7008: &str = "1.2.840.10008.6.1.489";
+    /// Key Object Selection Document Title (7010) (1.2.840.10008.6.1.490)
     pub const KEY_OBJECT_SELECTION_DOCUMENT_TITLE7010: &str = "1.2.840.10008.6.1.490";
+    /// Rejected for Quality Reason (7011) (1.2.840.10008.6.1.491)
     pub const REJECTED_FOR_QUALITY_REASON7011: &str = "1.2.840.10008.6.1.491";
+    /// Best in Set (7012) (1.2.840.10008.6.1.492)
     pub const BEST_IN_SET7012: &str = "1.2.840.10008.6.1.492";
+    /// Document Title (7020) (1.2.840.10008.6.1.493)
     pub const DOCUMENT_TITLE7020: &str = "1.2.840.10008.6.1.493";
+    /// RCS Registration Method Type (7100) (1.2.840.10008.6.1.494)
     pub const RCS_REGISTRATION_METHOD_TYPE7100: &str = "1.2.840.10008.6.1.494";
+    /// Brain Atlas Fiducial (7101) (1.2.840.10008.6.1.495)
     pub const BRAIN_ATLAS_FIDUCIAL7101: &str = "1.2.840.10008.6.1.495";
+    /// Segmentation Property Category (7150) (1.2.840.10008.6.1.496)
     pub const SEGMENTATION_PROPERTY_CATEGORY7150: &str = "1.2.840.10008.6.1.496";
+    /// Segmentation Property Type (7151) (1.2.840.10008.6.1.497)
     pub const SEGMENTATION_PROPERTY_TYPE7151: &str = "1.2.840.10008.6.1.497";
+    /// Cardiac Structure Segmentation Type (7152) (1.2.840.10008.6.1.498)
     pub const CARDIAC_STRUCTURE_SEGMENTATION_TYPE7152: &str = "1.2.840.10008.6.1.498";
+    /// CNS Segmentation Type (7153) (1.2.840.10008.6.1.499)
     pub const CNS_SEGMENTATION_TYPE7153: &str = "1.2.840.10008.6.1.499";
+    /// Abdominal Segmentation Type (7154) (1.2.840.10008.6.1.500)
     pub const ABDOMINAL_SEGMENTATION_TYPE7154: &str = "1.2.840.10008.6.1.500";
+    /// Thoracic Segmentation Type (7155) (1.2.840.10008.6.1.501)
     pub const THORACIC_SEGMENTATION_TYPE7155: &str = "1.2.840.10008.6.1.501";
+    /// Vascular Segmentation Type (7156) (1.2.840.10008.6.1.502)
     pub const VASCULAR_SEGMENTATION_TYPE7156: &str = "1.2.840.10008.6.1.502";
+    /// Device Segmentation Type (7157) (1.2.840.10008.6.1.503)
     pub const DEVICE_SEGMENTATION_TYPE7157: &str = "1.2.840.10008.6.1.503";
+    /// Artifact Segmentation Type (7158) (1.2.840.10008.6.1.504)
     pub const ARTIFACT_SEGMENTATION_TYPE7158: &str = "1.2.840.10008.6.1.504";
+    /// Lesion Segmentation Type (7159) (1.2.840.10008.6.1.505)
     pub const LESION_SEGMENTATION_TYPE7159: &str = "1.2.840.10008.6.1.505";
+    /// Pelvic Organ Segmentation Type (7160) (1.2.840.10008.6.1.506)
     pub const PELVIC_ORGAN_SEGMENTATION_TYPE7160: &str = "1.2.840.10008.6.1.506";
+    /// Physiology Segmentation Type (7161) (1.2.840.10008.6.1.507)
     pub const PHYSIOLOGY_SEGMENTATION_TYPE7161: &str = "1.2.840.10008.6.1.507";
+    /// Referenced Image Purpose of Reference (7201) (1.2.840.10008.6.1.508)
     pub const REFERENCED_IMAGE_PURPOSE_OF_REFERENCE7201: &str = "1.2.840.10008.6.1.508";
+    /// Source Image Purpose of Reference (7202) (1.2.840.10008.6.1.509)
     pub const SOURCE_IMAGE_PURPOSE_OF_REFERENCE7202: &str = "1.2.840.10008.6.1.509";
+    /// Image Derivation (7203) (1.2.840.10008.6.1.510)
     pub const IMAGE_DERIVATION7203: &str = "1.2.840.10008.6.1.510";
+    /// Purpose of Reference to Alternate Representation (7205) (1.2.840.10008.6.1.511)
     pub const PURPOSE_OF_REFERENCE_TO_ALTERNATE_REPRESENTATION7205: &str = "1.2.840.10008.6.1.511";
+    /// Related Series Purpose of Reference (7210) (1.2.840.10008.6.1.512)
     pub const RELATED_SERIES_PURPOSE_OF_REFERENCE7210: &str = "1.2.840.10008.6.1.512";
+    /// Multi-Frame Subset Type (7250) (1.2.840.10008.6.1.513)
     pub const MULTI_FRAME_SUBSET_TYPE7250: &str = "1.2.840.10008.6.1.513";
+    /// Person Role (7450) (1.2.840.10008.6.1.514)
     pub const PERSON_ROLE7450: &str = "1.2.840.10008.6.1.514";
+    /// Family Member (7451) (1.2.840.10008.6.1.515)
     pub const FAMILY_MEMBER7451: &str = "1.2.840.10008.6.1.515";
+    /// Organizational Role (7452) (1.2.840.10008.6.1.516)
     pub const ORGANIZATIONAL_ROLE7452: &str = "1.2.840.10008.6.1.516";
+    /// Performing Role (7453) (1.2.840.10008.6.1.517)
     pub const PERFORMING_ROLE7453: &str = "1.2.840.10008.6.1.517";
+    /// Animal Taxonomic Rank Value (7454) (1.2.840.10008.6.1.518)
     pub const ANIMAL_TAXONOMIC_RANK_VALUE7454: &str = "1.2.840.10008.6.1.518";
+    /// Sex (7455) (1.2.840.10008.6.1.519)
     pub const SEX7455: &str = "1.2.840.10008.6.1.519";
+    /// Age Unit (7456) (1.2.840.10008.6.1.520)
     pub const AGE_UNIT7456: &str = "1.2.840.10008.6.1.520";
+    /// Linear Measurement Unit (7460) (1.2.840.10008.6.1.521)
     pub const LINEAR_MEASUREMENT_UNIT7460: &str = "1.2.840.10008.6.1.521";
+    /// Area Measurement Unit (7461) (1.2.840.10008.6.1.522)
     pub const AREA_MEASUREMENT_UNIT7461: &str = "1.2.840.10008.6.1.522";
+    /// Volume Measurement Unit (7462) (1.2.840.10008.6.1.523)
     pub const VOLUME_MEASUREMENT_UNIT7462: &str = "1.2.840.10008.6.1.523";
+    /// Linear Measurement (7470) (1.2.840.10008.6.1.524)
     pub const LINEAR_MEASUREMENT7470: &str = "1.2.840.10008.6.1.524";
+    /// Area Measurement (7471) (1.2.840.10008.6.1.525)
     pub const AREA_MEASUREMENT7471: &str = "1.2.840.10008.6.1.525";
+    /// Volume Measurement (7472) (1.2.840.10008.6.1.526)
     pub const VOLUME_MEASUREMENT7472: &str = "1.2.840.10008.6.1.526";
+    /// General Area Calculation Method (7473) (1.2.840.10008.6.1.527)
     pub const GENERAL_AREA_CALCULATION_METHOD7473: &str = "1.2.840.10008.6.1.527";
+    /// General Volume Calculation Method (7474) (1.2.840.10008.6.1.528)
     pub const GENERAL_VOLUME_CALCULATION_METHOD7474: &str = "1.2.840.10008.6.1.528";
+    /// Breed (7480) (1.2.840.10008.6.1.529)
     pub const BREED7480: &str = "1.2.840.10008.6.1.529";
+    /// Breed Registry (7481) (1.2.840.10008.6.1.530)
     pub const BREED_REGISTRY7481: &str = "1.2.840.10008.6.1.530";
+    /// Workitem Definition (9231) (1.2.840.10008.6.1.531)
     pub const WORKITEM_DEFINITION9231: &str = "1.2.840.10008.6.1.531";
+    /// Non-DICOM Output Types (Retired) (9232) (1.2.840.10008.6.1.532)
     pub const NON_DICOM_OUTPUT_TYPES9232_RETIRED: &str = "1.2.840.10008.6.1.532";
+    /// Procedure Discontinuation Reason (9300) (1.2.840.10008.6.1.533)
     pub const PROCEDURE_DISCONTINUATION_REASON9300: &str = "1.2.840.10008.6.1.533";
+    /// Scope of Accumulation (10000) (1.2.840.10008.6.1.534)
     pub const SCOPE_OF_ACCUMULATION10000: &str = "1.2.840.10008.6.1.534";
+    /// UID Type (10001) (1.2.840.10008.6.1.535)
     pub const UID_TYPE10001: &str = "1.2.840.10008.6.1.535";
+    /// Irradiation Event Type (10002) (1.2.840.10008.6.1.536)
     pub const IRRADIATION_EVENT_TYPE10002: &str = "1.2.840.10008.6.1.536";
+    /// Equipment Plane Identification (10003) (1.2.840.10008.6.1.537)
     pub const EQUIPMENT_PLANE_IDENTIFICATION10003: &str = "1.2.840.10008.6.1.537";
+    /// Fluoro Mode (10004) (1.2.840.10008.6.1.538)
     pub const FLUORO_MODE10004: &str = "1.2.840.10008.6.1.538";
+    /// X-Ray Filter Material (10006) (1.2.840.10008.6.1.539)
     pub const X_RAY_FILTER_MATERIAL10006: &str = "1.2.840.10008.6.1.539";
+    /// X-Ray Filter Type (10007) (1.2.840.10008.6.1.540)
     pub const X_RAY_FILTER_TYPE10007: &str = "1.2.840.10008.6.1.540";
+    /// Dose Related Distance Measurement (10008) (1.2.840.10008.6.1.541)
     pub const DOSE_RELATED_DISTANCE_MEASUREMENT10008: &str = "1.2.840.10008.6.1.541";
+    /// Measured/Calculated (10009) (1.2.840.10008.6.1.542)
     pub const MEASURED_CALCULATED10009: &str = "1.2.840.10008.6.1.542";
+    /// Dose Measurement Device (10010) (1.2.840.10008.6.1.543)
     pub const DOSE_MEASUREMENT_DEVICE10010: &str = "1.2.840.10008.6.1.543";
+    /// Effective Dose Evaluation Method (10011) (1.2.840.10008.6.1.544)
     pub const EFFECTIVE_DOSE_EVALUATION_METHOD10011: &str = "1.2.840.10008.6.1.544";
+    /// CT Acquisition Type (10013) (1.2.840.10008.6.1.545)
     pub const CT_ACQUISITION_TYPE10013: &str = "1.2.840.10008.6.1.545";
+    /// CT IV Contrast Imaging Technique (10014) (1.2.840.10008.6.1.546)
     pub const CTIV_CONTRAST_IMAGING_TECHNIQUE10014: &str = "1.2.840.10008.6.1.546";
+    /// CT Dose Reference Authority (10015) (1.2.840.10008.6.1.547)
     pub const CT_DOSE_REFERENCE_AUTHORITY10015: &str = "1.2.840.10008.6.1.547";
+    /// Anode Target Material (10016) (1.2.840.10008.6.1.548)
     pub const ANODE_TARGET_MATERIAL10016: &str = "1.2.840.10008.6.1.548";
+    /// X-Ray Grid (10017) (1.2.840.10008.6.1.549)
     pub const X_RAY_GRID10017: &str = "1.2.840.10008.6.1.549";
+    /// Ultrasound Protocol Type (12001) (1.2.840.10008.6.1.550)
     pub const ULTRASOUND_PROTOCOL_TYPE12001: &str = "1.2.840.10008.6.1.550";
+    /// Ultrasound Protocol Stage Type (12002) (1.2.840.10008.6.1.551)
     pub const ULTRASOUND_PROTOCOL_STAGE_TYPE12002: &str = "1.2.840.10008.6.1.551";
+    /// OB-GYN Date (12003) (1.2.840.10008.6.1.552)
     pub const OBGYN_DATE12003: &str = "1.2.840.10008.6.1.552";
+    /// Fetal Biometry Ratio (12004) (1.2.840.10008.6.1.553)
     pub const FETAL_BIOMETRY_RATIO12004: &str = "1.2.840.10008.6.1.553";
+    /// Fetal Biometry Measurement (12005) (1.2.840.10008.6.1.554)
     pub const FETAL_BIOMETRY_MEASUREMENT12005: &str = "1.2.840.10008.6.1.554";
+    /// Fetal Long Bones Biometry Measurement (12006) (1.2.840.10008.6.1.555)
     pub const FETAL_LONG_BONES_BIOMETRY_MEASUREMENT12006: &str = "1.2.840.10008.6.1.555";
+    /// Fetal Cranium Measurement (12007) (1.2.840.10008.6.1.556)
     pub const FETAL_CRANIUM_MEASUREMENT12007: &str = "1.2.840.10008.6.1.556";
+    /// OB-GYN Amniotic Sac Measurement (12008) (1.2.840.10008.6.1.557)
     pub const OBGYN_AMNIOTIC_SAC_MEASUREMENT12008: &str = "1.2.840.10008.6.1.557";
+    /// Early Gestation Biometry Measurement (12009) (1.2.840.10008.6.1.558)
     pub const EARLY_GESTATION_BIOMETRY_MEASUREMENT12009: &str = "1.2.840.10008.6.1.558";
+    /// Ultrasound Pelvis and Uterus Measurement (12011) (1.2.840.10008.6.1.559)
     pub const ULTRASOUND_PELVIS_AND_UTERUS_MEASUREMENT12011: &str = "1.2.840.10008.6.1.559";
+    /// OB Equation/Table (12012) (1.2.840.10008.6.1.560)
     pub const OB_EQUATION_TABLE12012: &str = "1.2.840.10008.6.1.560";
+    /// Gestational Age Equation/Table (12013) (1.2.840.10008.6.1.561)
     pub const GESTATIONAL_AGE_EQUATION_TABLE12013: &str = "1.2.840.10008.6.1.561";
+    /// OB Fetal Body Weight Equation/Table (12014) (1.2.840.10008.6.1.562)
     pub const OB_FETAL_BODY_WEIGHT_EQUATION_TABLE12014: &str = "1.2.840.10008.6.1.562";
+    /// Fetal Growth Equation/Table (12015) (1.2.840.10008.6.1.563)
     pub const FETAL_GROWTH_EQUATION_TABLE12015: &str = "1.2.840.10008.6.1.563";
+    /// Estimated Fetal Weight Percentile Equation/Table (12016) (1.2.840.10008.6.1.564)
     pub const ESTIMATED_FETAL_WEIGHT_PERCENTILE_EQUATION_TABLE12016: &str = "1.2.840.10008.6.1.564";
+    /// Growth Distribution Rank (12017) (1.2.840.10008.6.1.565)
     pub const GROWTH_DISTRIBUTION_RANK12017: &str = "1.2.840.10008.6.1.565";
+    /// OB-GYN Summary (12018) (1.2.840.10008.6.1.566)
     pub const OBGYN_SUMMARY12018: &str = "1.2.840.10008.6.1.566";
+    /// OB-GYN Fetus Summary (12019) (1.2.840.10008.6.1.567)
     pub const OBGYN_FETUS_SUMMARY12019: &str = "1.2.840.10008.6.1.567";
+    /// Vascular Summary (12101) (1.2.840.10008.6.1.568)
     pub const VASCULAR_SUMMARY12101: &str = "1.2.840.10008.6.1.568";
+    /// Temporal Period Relating to Procedure or Therapy (12102) (1.2.840.10008.6.1.569)
     pub const TEMPORAL_PERIOD_RELATING_TO_PROCEDURE_OR_THERAPY12102: &str = "1.2.840.10008.6.1.569";
+    /// Vascular Ultrasound Anatomic Location (12103) (1.2.840.10008.6.1.570)
     pub const VASCULAR_ULTRASOUND_ANATOMIC_LOCATION12103: &str = "1.2.840.10008.6.1.570";
+    /// Extracranial Artery (12104) (1.2.840.10008.6.1.571)
     pub const EXTRACRANIAL_ARTERY12104: &str = "1.2.840.10008.6.1.571";
+    /// Intracranial Cerebral Vessel (12105) (1.2.840.10008.6.1.572)
     pub const INTRACRANIAL_CEREBRAL_VESSEL12105: &str = "1.2.840.10008.6.1.572";
+    /// Intracranial Cerebral Vessel (Unilateral) (12106) (1.2.840.10008.6.1.573)
     pub const INTRACRANIAL_CEREBRAL_VESSEL_UNILATERAL12106: &str = "1.2.840.10008.6.1.573";
+    /// Upper Extremity Artery (12107) (1.2.840.10008.6.1.574)
     pub const UPPER_EXTREMITY_ARTERY12107: &str = "1.2.840.10008.6.1.574";
+    /// Upper Extremity Vein (12108) (1.2.840.10008.6.1.575)
     pub const UPPER_EXTREMITY_VEIN12108: &str = "1.2.840.10008.6.1.575";
+    /// Lower Extremity Artery (12109) (1.2.840.10008.6.1.576)
     pub const LOWER_EXTREMITY_ARTERY12109: &str = "1.2.840.10008.6.1.576";
+    /// Lower Extremity Vein (12110) (1.2.840.10008.6.1.577)
     pub const LOWER_EXTREMITY_VEIN12110: &str = "1.2.840.10008.6.1.577";
+    /// Abdominopelvic Artery (Paired) (12111) (1.2.840.10008.6.1.578)
     pub const ABDOMINOPELVIC_ARTERY_PAIRED12111: &str = "1.2.840.10008.6.1.578";
+    /// Abdominopelvic Artery (Unpaired) (12112) (1.2.840.10008.6.1.579)
     pub const ABDOMINOPELVIC_ARTERY_UNPAIRED12112: &str = "1.2.840.10008.6.1.579";
+    /// Abdominopelvic Vein (Paired) (12113) (1.2.840.10008.6.1.580)
     pub const ABDOMINOPELVIC_VEIN_PAIRED12113: &str = "1.2.840.10008.6.1.580";
+    /// Abdominopelvic Vein (Unpaired) (12114) (1.2.840.10008.6.1.581)
     pub const ABDOMINOPELVIC_VEIN_UNPAIRED12114: &str = "1.2.840.10008.6.1.581";
+    /// Renal Vessel (12115) (1.2.840.10008.6.1.582)
     pub const RENAL_VESSEL12115: &str = "1.2.840.10008.6.1.582";
+    /// Vessel Segment Modifier (12116) (1.2.840.10008.6.1.583)
     pub const VESSEL_SEGMENT_MODIFIER12116: &str = "1.2.840.10008.6.1.583";
+    /// Vessel Branch Modifier (12117) (1.2.840.10008.6.1.584)
     pub const VESSEL_BRANCH_MODIFIER12117: &str = "1.2.840.10008.6.1.584";
+    /// Vascular Ultrasound Property (12119) (1.2.840.10008.6.1.585)
     pub const VASCULAR_ULTRASOUND_PROPERTY12119: &str = "1.2.840.10008.6.1.585";
+    /// Ultrasound Blood Velocity Measurement (12120) (1.2.840.10008.6.1.586)
     pub const ULTRASOUND_BLOOD_VELOCITY_MEASUREMENT12120: &str = "1.2.840.10008.6.1.586";
+    /// Vascular Index/Ratio (12121) (1.2.840.10008.6.1.587)
     pub const VASCULAR_INDEX_RATIO12121: &str = "1.2.840.10008.6.1.587";
+    /// Other Vascular Property (12122) (1.2.840.10008.6.1.588)
     pub const OTHER_VASCULAR_PROPERTY12122: &str = "1.2.840.10008.6.1.588";
+    /// Carotid Ratio (12123) (1.2.840.10008.6.1.589)
     pub const CAROTID_RATIO12123: &str = "1.2.840.10008.6.1.589";
+    /// Renal Ratio (12124) (1.2.840.10008.6.1.590)
     pub const RENAL_RATIO12124: &str = "1.2.840.10008.6.1.590";
+    /// Pelvic Vasculature Anatomical Location (12140) (1.2.840.10008.6.1.591)
     pub const PELVIC_VASCULATURE_ANATOMICAL_LOCATION12140: &str = "1.2.840.10008.6.1.591";
+    /// Fetal Vasculature Anatomical Location (12141) (1.2.840.10008.6.1.592)
     pub const FETAL_VASCULATURE_ANATOMICAL_LOCATION12141: &str = "1.2.840.10008.6.1.592";
+    /// Echocardiography Left Ventricle Measurement (12200) (1.2.840.10008.6.1.593)
     pub const ECHOCARDIOGRAPHY_LEFT_VENTRICLE_MEASUREMENT12200: &str = "1.2.840.10008.6.1.593";
+    /// Left Ventricle Linear Measurement (12201) (1.2.840.10008.6.1.594)
     pub const LEFT_VENTRICLE_LINEAR_MEASUREMENT12201: &str = "1.2.840.10008.6.1.594";
+    /// Left Ventricle Volume Measurement (12202) (1.2.840.10008.6.1.595)
     pub const LEFT_VENTRICLE_VOLUME_MEASUREMENT12202: &str = "1.2.840.10008.6.1.595";
+    /// Left Ventricle Other Measurement (12203) (1.2.840.10008.6.1.596)
     pub const LEFT_VENTRICLE_OTHER_MEASUREMENT12203: &str = "1.2.840.10008.6.1.596";
+    /// Echocardiography Right Ventricle Measurement (12204) (1.2.840.10008.6.1.597)
     pub const ECHOCARDIOGRAPHY_RIGHT_VENTRICLE_MEASUREMENT12204: &str = "1.2.840.10008.6.1.597";
+    /// Echocardiography Left Atrium Measurement (12205) (1.2.840.10008.6.1.598)
     pub const ECHOCARDIOGRAPHY_LEFT_ATRIUM_MEASUREMENT12205: &str = "1.2.840.10008.6.1.598";
+    /// Echocardiography Right Atrium Measurement (12206) (1.2.840.10008.6.1.599)
     pub const ECHOCARDIOGRAPHY_RIGHT_ATRIUM_MEASUREMENT12206: &str = "1.2.840.10008.6.1.599";
+    /// Echocardiography Mitral Valve Measurement (12207) (1.2.840.10008.6.1.600)
     pub const ECHOCARDIOGRAPHY_MITRAL_VALVE_MEASUREMENT12207: &str = "1.2.840.10008.6.1.600";
+    /// Echocardiography Tricuspid Valve Measurement (12208) (1.2.840.10008.6.1.601)
     pub const ECHOCARDIOGRAPHY_TRICUSPID_VALVE_MEASUREMENT12208: &str = "1.2.840.10008.6.1.601";
+    /// Echocardiography Pulmonic Valve Measurement (12209) (1.2.840.10008.6.1.602)
     pub const ECHOCARDIOGRAPHY_PULMONIC_VALVE_MEASUREMENT12209: &str = "1.2.840.10008.6.1.602";
+    /// Echocardiography Pulmonary Artery Measurement (12210) (1.2.840.10008.6.1.603)
     pub const ECHOCARDIOGRAPHY_PULMONARY_ARTERY_MEASUREMENT12210: &str = "1.2.840.10008.6.1.603";
+    /// Echocardiography Aortic Valve Measurement (12211) (1.2.840.10008.6.1.604)
     pub const ECHOCARDIOGRAPHY_AORTIC_VALVE_MEASUREMENT12211: &str = "1.2.840.10008.6.1.604";
+    /// Echocardiography Aorta Measurement (12212) (1.2.840.10008.6.1.605)
     pub const ECHOCARDIOGRAPHY_AORTA_MEASUREMENT12212: &str = "1.2.840.10008.6.1.605";
+    /// Echocardiography Pulmonary Vein Measurement (12214) (1.2.840.10008.6.1.606)
     pub const ECHOCARDIOGRAPHY_PULMONARY_VEIN_MEASUREMENT12214: &str = "1.2.840.10008.6.1.606";
+    /// Echocardiography Vena Cava Measurement (12215) (1.2.840.10008.6.1.607)
     pub const ECHOCARDIOGRAPHY_VENA_CAVA_MEASUREMENT12215: &str = "1.2.840.10008.6.1.607";
+    /// Echocardiography Hepatic Vein Measurement (12216) (1.2.840.10008.6.1.608)
     pub const ECHOCARDIOGRAPHY_HEPATIC_VEIN_MEASUREMENT12216: &str = "1.2.840.10008.6.1.608";
+    /// Echocardiography Cardiac Shunt Measurement (12217) (1.2.840.10008.6.1.609)
     pub const ECHOCARDIOGRAPHY_CARDIAC_SHUNT_MEASUREMENT12217: &str = "1.2.840.10008.6.1.609";
+    /// Echocardiography Congenital Anomaly Measurement (12218) (1.2.840.10008.6.1.610)
     pub const ECHOCARDIOGRAPHY_CONGENITAL_ANOMALY_MEASUREMENT12218: &str = "1.2.840.10008.6.1.610";
+    /// Pulmonary Vein Modifier (12219) (1.2.840.10008.6.1.611)
     pub const PULMONARY_VEIN_MODIFIER12219: &str = "1.2.840.10008.6.1.611";
+    /// Echocardiography Common Measurement (12220) (1.2.840.10008.6.1.612)
     pub const ECHOCARDIOGRAPHY_COMMON_MEASUREMENT12220: &str = "1.2.840.10008.6.1.612";
+    /// Flow Direction (12221) (1.2.840.10008.6.1.613)
     pub const FLOW_DIRECTION12221: &str = "1.2.840.10008.6.1.613";
+    /// Orifice Flow Property (12222) (1.2.840.10008.6.1.614)
     pub const ORIFICE_FLOW_PROPERTY12222: &str = "1.2.840.10008.6.1.614";
+    /// Echocardiography Stroke Volume Origin (12223) (1.2.840.10008.6.1.615)
     pub const ECHOCARDIOGRAPHY_STROKE_VOLUME_ORIGIN12223: &str = "1.2.840.10008.6.1.615";
+    /// Ultrasound Image Mode (12224) (1.2.840.10008.6.1.616)
     pub const ULTRASOUND_IMAGE_MODE12224: &str = "1.2.840.10008.6.1.616";
+    /// Echocardiography Image View (12226) (1.2.840.10008.6.1.617)
     pub const ECHOCARDIOGRAPHY_IMAGE_VIEW12226: &str = "1.2.840.10008.6.1.617";
+    /// Echocardiography Measurement Method (12227) (1.2.840.10008.6.1.618)
     pub const ECHOCARDIOGRAPHY_MEASUREMENT_METHOD12227: &str = "1.2.840.10008.6.1.618";
+    /// Echocardiography Volume Method (12228) (1.2.840.10008.6.1.619)
     pub const ECHOCARDIOGRAPHY_VOLUME_METHOD12228: &str = "1.2.840.10008.6.1.619";
+    /// Echocardiography Area Method (12229) (1.2.840.10008.6.1.620)
     pub const ECHOCARDIOGRAPHY_AREA_METHOD12229: &str = "1.2.840.10008.6.1.620";
+    /// Gradient Method (12230) (1.2.840.10008.6.1.621)
     pub const GRADIENT_METHOD12230: &str = "1.2.840.10008.6.1.621";
+    /// Volume Flow Method (12231) (1.2.840.10008.6.1.622)
     pub const VOLUME_FLOW_METHOD12231: &str = "1.2.840.10008.6.1.622";
+    /// Myocardium Mass Method (12232) (1.2.840.10008.6.1.623)
     pub const MYOCARDIUM_MASS_METHOD12232: &str = "1.2.840.10008.6.1.623";
+    /// Cardiac Phase (12233) (1.2.840.10008.6.1.624)
     pub const CARDIAC_PHASE12233: &str = "1.2.840.10008.6.1.624";
+    /// Respiration State (12234) (1.2.840.10008.6.1.625)
     pub const RESPIRATION_STATE12234: &str = "1.2.840.10008.6.1.625";
+    /// Mitral Valve Anatomic Site (12235) (1.2.840.10008.6.1.626)
     pub const MITRAL_VALVE_ANATOMIC_SITE12235: &str = "1.2.840.10008.6.1.626";
+    /// Echocardiography Anatomic Site (12236) (1.2.840.10008.6.1.627)
     pub const ECHOCARDIOGRAPHY_ANATOMIC_SITE12236: &str = "1.2.840.10008.6.1.627";
+    /// Echocardiography Anatomic Site Modifier (12237) (1.2.840.10008.6.1.628)
     pub const ECHOCARDIOGRAPHY_ANATOMIC_SITE_MODIFIER12237: &str = "1.2.840.10008.6.1.628";
+    /// Wall Motion Scoring Scheme (12238) (1.2.840.10008.6.1.629)
     pub const WALL_MOTION_SCORING_SCHEME12238: &str = "1.2.840.10008.6.1.629";
+    /// Cardiac Output Property (12239) (1.2.840.10008.6.1.630)
     pub const CARDIAC_OUTPUT_PROPERTY12239: &str = "1.2.840.10008.6.1.630";
+    /// Left Ventricle Area Measurement (12240) (1.2.840.10008.6.1.631)
     pub const LEFT_VENTRICLE_AREA_MEASUREMENT12240: &str = "1.2.840.10008.6.1.631";
+    /// Tricuspid Valve Finding Site (12241) (1.2.840.10008.6.1.632)
     pub const TRICUSPID_VALVE_FINDING_SITE12241: &str = "1.2.840.10008.6.1.632";
+    /// Aortic Valve Finding Site (12242) (1.2.840.10008.6.1.633)
     pub const AORTIC_VALVE_FINDING_SITE12242: &str = "1.2.840.10008.6.1.633";
+    /// Left Ventricle Finding Site (12243) (1.2.840.10008.6.1.634)
     pub const LEFT_VENTRICLE_FINDING_SITE12243: &str = "1.2.840.10008.6.1.634";
+    /// Congenital Finding Site (12244) (1.2.840.10008.6.1.635)
     pub const CONGENITAL_FINDING_SITE12244: &str = "1.2.840.10008.6.1.635";
+    /// Surface Processing Algorithm Family (7162) (1.2.840.10008.6.1.636)
     pub const SURFACE_PROCESSING_ALGORITHM_FAMILY7162: &str = "1.2.840.10008.6.1.636";
+    /// Stress Test Procedure Phase (3207) (1.2.840.10008.6.1.637)
     pub const STRESS_TEST_PROCEDURE_PHASE3207: &str = "1.2.840.10008.6.1.637";
+    /// Stage (3778) (1.2.840.10008.6.1.638)
     pub const STAGE3778: &str = "1.2.840.10008.6.1.638";
+    /// S-M-L Size Descriptor (252) (1.2.840.10008.6.1.735)
     pub const SML_SIZE_DESCRIPTOR252: &str = "1.2.840.10008.6.1.735";
+    /// Major Coronary Artery (3016) (1.2.840.10008.6.1.736)
     pub const MAJOR_CORONARY_ARTERY3016: &str = "1.2.840.10008.6.1.736";
+    /// Radioactivity Unit (3083) (1.2.840.10008.6.1.737)
     pub const RADIOACTIVITY_UNIT3083: &str = "1.2.840.10008.6.1.737";
+    /// Rest/Stress State (3102) (1.2.840.10008.6.1.738)
     pub const REST_STRESS_STATE3102: &str = "1.2.840.10008.6.1.738";
+    /// PET Cardiology Protocol (3106) (1.2.840.10008.6.1.739)
     pub const PET_CARDIOLOGY_PROTOCOL3106: &str = "1.2.840.10008.6.1.739";
+    /// PET Cardiology Radiopharmaceutical (3107) (1.2.840.10008.6.1.740)
     pub const PET_CARDIOLOGY_RADIOPHARMACEUTICAL3107: &str = "1.2.840.10008.6.1.740";
+    /// NM/PET Procedure (3108) (1.2.840.10008.6.1.741)
     pub const NMPET_PROCEDURE3108: &str = "1.2.840.10008.6.1.741";
+    /// Nuclear Cardiology Protocol (3110) (1.2.840.10008.6.1.742)
     pub const NUCLEAR_CARDIOLOGY_PROTOCOL3110: &str = "1.2.840.10008.6.1.742";
+    /// Nuclear Cardiology Radiopharmaceutical (3111) (1.2.840.10008.6.1.743)
     pub const NUCLEAR_CARDIOLOGY_RADIOPHARMACEUTICAL3111: &str = "1.2.840.10008.6.1.743";
+    /// Attenuation Correction (3112) (1.2.840.10008.6.1.744)
     pub const ATTENUATION_CORRECTION3112: &str = "1.2.840.10008.6.1.744";
+    /// Perfusion Defect Type (3113) (1.2.840.10008.6.1.745)
     pub const PERFUSION_DEFECT_TYPE3113: &str = "1.2.840.10008.6.1.745";
+    /// Study Quality (3114) (1.2.840.10008.6.1.746)
     pub const STUDY_QUALITY3114: &str = "1.2.840.10008.6.1.746";
+    /// Stress Imaging Quality Issue (3115) (1.2.840.10008.6.1.747)
     pub const STRESS_IMAGING_QUALITY_ISSUE3115: &str = "1.2.840.10008.6.1.747";
+    /// NM Extracardiac Finding (3116) (1.2.840.10008.6.1.748)
     pub const NM_EXTRACARDIAC_FINDING3116: &str = "1.2.840.10008.6.1.748";
+    /// Attenuation Correction Method (3117) (1.2.840.10008.6.1.749)
     pub const ATTENUATION_CORRECTION_METHOD3117: &str = "1.2.840.10008.6.1.749";
+    /// Level of Risk (3118) (1.2.840.10008.6.1.750)
     pub const LEVEL_OF_RISK3118: &str = "1.2.840.10008.6.1.750";
+    /// LV Function (3119) (1.2.840.10008.6.1.751)
     pub const LV_FUNCTION3119: &str = "1.2.840.10008.6.1.751";
+    /// Perfusion Finding (3120) (1.2.840.10008.6.1.752)
     pub const PERFUSION_FINDING3120: &str = "1.2.840.10008.6.1.752";
+    /// Perfusion Morphology (3121) (1.2.840.10008.6.1.753)
     pub const PERFUSION_MORPHOLOGY3121: &str = "1.2.840.10008.6.1.753";
+    /// Ventricular Enlargement (3122) (1.2.840.10008.6.1.754)
     pub const VENTRICULAR_ENLARGEMENT3122: &str = "1.2.840.10008.6.1.754";
+    /// Stress Test Procedure (3200) (1.2.840.10008.6.1.755)
     pub const STRESS_TEST_PROCEDURE3200: &str = "1.2.840.10008.6.1.755";
+    /// Indications for Stress Test (3201) (1.2.840.10008.6.1.756)
     pub const INDICATIONS_FOR_STRESS_TEST3201: &str = "1.2.840.10008.6.1.756";
+    /// Chest Pain (3202) (1.2.840.10008.6.1.757)
     pub const CHEST_PAIN3202: &str = "1.2.840.10008.6.1.757";
+    /// Exerciser Device (3203) (1.2.840.10008.6.1.758)
     pub const EXERCISER_DEVICE3203: &str = "1.2.840.10008.6.1.758";
+    /// Stress Agent (3204) (1.2.840.10008.6.1.759)
     pub const STRESS_AGENT3204: &str = "1.2.840.10008.6.1.759";
+    /// Indications for Pharmacological Stress Test (3205) (1.2.840.10008.6.1.760)
     pub const INDICATIONS_FOR_PHARMACOLOGICAL_STRESS_TEST3205: &str = "1.2.840.10008.6.1.760";
+    /// Non-invasive Cardiac Imaging Procedure (3206) (1.2.840.10008.6.1.761)
     pub const NON_INVASIVE_CARDIAC_IMAGING_PROCEDURE3206: &str = "1.2.840.10008.6.1.761";
+    /// Exercise ECG Summary Code (3208) (1.2.840.10008.6.1.763)
     pub const EXERCISE_ECG_SUMMARY_CODE3208: &str = "1.2.840.10008.6.1.763";
+    /// Stress Imaging Summary Code (3209) (1.2.840.10008.6.1.764)
     pub const STRESS_IMAGING_SUMMARY_CODE3209: &str = "1.2.840.10008.6.1.764";
+    /// Speed of Response (3210) (1.2.840.10008.6.1.765)
     pub const SPEED_OF_RESPONSE3210: &str = "1.2.840.10008.6.1.765";
+    /// BP Response (3211) (1.2.840.10008.6.1.766)
     pub const BP_RESPONSE3211: &str = "1.2.840.10008.6.1.766";
+    /// Treadmill Speed (3212) (1.2.840.10008.6.1.767)
     pub const TREADMILL_SPEED3212: &str = "1.2.840.10008.6.1.767";
+    /// Stress Hemodynamic Finding (3213) (1.2.840.10008.6.1.768)
     pub const STRESS_HEMODYNAMIC_FINDING3213: &str = "1.2.840.10008.6.1.768";
+    /// Perfusion Finding Method (3215) (1.2.840.10008.6.1.769)
     pub const PERFUSION_FINDING_METHOD3215: &str = "1.2.840.10008.6.1.769";
+    /// Comparison Finding (3217) (1.2.840.10008.6.1.770)
     pub const COMPARISON_FINDING3217: &str = "1.2.840.10008.6.1.770";
+    /// Stress Symptom (3220) (1.2.840.10008.6.1.771)
     pub const STRESS_SYMPTOM3220: &str = "1.2.840.10008.6.1.771";
+    /// Stress Test Termination Reason (3221) (1.2.840.10008.6.1.772)
     pub const STRESS_TEST_TERMINATION_REASON3221: &str = "1.2.840.10008.6.1.772";
+    /// QTc Measurement (3227) (1.2.840.10008.6.1.773)
     pub const Q_TC_MEASUREMENT3227: &str = "1.2.840.10008.6.1.773";
+    /// ECG Timing Measurement (3228) (1.2.840.10008.6.1.774)
     pub const ECG_TIMING_MEASUREMENT3228: &str = "1.2.840.10008.6.1.774";
+    /// ECG Axis Measurement (3229) (1.2.840.10008.6.1.775)
     pub const ECG_AXIS_MEASUREMENT3229: &str = "1.2.840.10008.6.1.775";
+    /// ECG Finding (3230) (1.2.840.10008.6.1.776)
     pub const ECG_FINDING3230: &str = "1.2.840.10008.6.1.776";
+    /// ST Segment Finding (3231) (1.2.840.10008.6.1.777)
     pub const ST_SEGMENT_FINDING3231: &str = "1.2.840.10008.6.1.777";
+    /// ST Segment Location (3232) (1.2.840.10008.6.1.778)
     pub const ST_SEGMENT_LOCATION3232: &str = "1.2.840.10008.6.1.778";
+    /// ST Segment Morphology (3233) (1.2.840.10008.6.1.779)
     pub const ST_SEGMENT_MORPHOLOGY3233: &str = "1.2.840.10008.6.1.779";
+    /// Ectopic Beat Morphology (3234) (1.2.840.10008.6.1.780)
     pub const ECTOPIC_BEAT_MORPHOLOGY3234: &str = "1.2.840.10008.6.1.780";
+    /// Perfusion Comparison Finding (3235) (1.2.840.10008.6.1.781)
     pub const PERFUSION_COMPARISON_FINDING3235: &str = "1.2.840.10008.6.1.781";
+    /// Tolerance Comparison Finding (3236) (1.2.840.10008.6.1.782)
     pub const TOLERANCE_COMPARISON_FINDING3236: &str = "1.2.840.10008.6.1.782";
+    /// Wall Motion Comparison Finding (3237) (1.2.840.10008.6.1.783)
     pub const WALL_MOTION_COMPARISON_FINDING3237: &str = "1.2.840.10008.6.1.783";
+    /// Stress Scoring Scale (3238) (1.2.840.10008.6.1.784)
     pub const STRESS_SCORING_SCALE3238: &str = "1.2.840.10008.6.1.784";
+    /// Perceived Exertion Scale (3239) (1.2.840.10008.6.1.785)
     pub const PERCEIVED_EXERTION_SCALE3239: &str = "1.2.840.10008.6.1.785";
+    /// Ventricle Identification (3463) (1.2.840.10008.6.1.786)
     pub const VENTRICLE_IDENTIFICATION3463: &str = "1.2.840.10008.6.1.786";
+    /// Colon Overall Assessment (6200) (1.2.840.10008.6.1.787)
     pub const COLON_OVERALL_ASSESSMENT6200: &str = "1.2.840.10008.6.1.787";
+    /// Colon Finding or Feature (6201) (1.2.840.10008.6.1.788)
     pub const COLON_FINDING_OR_FEATURE6201: &str = "1.2.840.10008.6.1.788";
+    /// Colon Finding or Feature Modifier (6202) (1.2.840.10008.6.1.789)
     pub const COLON_FINDING_OR_FEATURE_MODIFIER6202: &str = "1.2.840.10008.6.1.789";
+    /// Colon Non-lesion Object Type (6203) (1.2.840.10008.6.1.790)
     pub const COLON_NON_LESION_OBJECT_TYPE6203: &str = "1.2.840.10008.6.1.790";
+    /// Anatomic Non-colon Finding (6204) (1.2.840.10008.6.1.791)
     pub const ANATOMIC_NON_COLON_FINDING6204: &str = "1.2.840.10008.6.1.791";
+    /// Clockface Location for Colon (6205) (1.2.840.10008.6.1.792)
     pub const CLOCKFACE_LOCATION_FOR_COLON6205: &str = "1.2.840.10008.6.1.792";
+    /// Recumbent Patient Orientation for Colon (6206) (1.2.840.10008.6.1.793)
     pub const RECUMBENT_PATIENT_ORIENTATION_FOR_COLON6206: &str = "1.2.840.10008.6.1.793";
+    /// Colon Quantitative Temporal Difference Type (6207) (1.2.840.10008.6.1.794)
     pub const COLON_QUANTITATIVE_TEMPORAL_DIFFERENCE_TYPE6207: &str = "1.2.840.10008.6.1.794";
+    /// Colon Types of Quality Control Standard (6208) (1.2.840.10008.6.1.795)
     pub const COLON_TYPES_OF_QUALITY_CONTROL_STANDARD6208: &str = "1.2.840.10008.6.1.795";
+    /// Colon Morphology Descriptor (6209) (1.2.840.10008.6.1.796)
     pub const COLON_MORPHOLOGY_DESCRIPTOR6209: &str = "1.2.840.10008.6.1.796";
+    /// Location in Intestinal Tract (6210) (1.2.840.10008.6.1.797)
     pub const LOCATION_IN_INTESTINAL_TRACT6210: &str = "1.2.840.10008.6.1.797";
+    /// Colon CAD Material Description (6211) (1.2.840.10008.6.1.798)
     pub const COLON_CAD_MATERIAL_DESCRIPTION6211: &str = "1.2.840.10008.6.1.798";
+    /// Calculated Value for Colon Finding (6212) (1.2.840.10008.6.1.799)
     pub const CALCULATED_VALUE_FOR_COLON_FINDING6212: &str = "1.2.840.10008.6.1.799";
+    /// Ophthalmic Horizontal Direction (4214) (1.2.840.10008.6.1.800)
     pub const OPHTHALMIC_HORIZONTAL_DIRECTION4214: &str = "1.2.840.10008.6.1.800";
+    /// Ophthalmic Vertical Direction (4215) (1.2.840.10008.6.1.801)
     pub const OPHTHALMIC_VERTICAL_DIRECTION4215: &str = "1.2.840.10008.6.1.801";
+    /// Ophthalmic Visual Acuity Type (4216) (1.2.840.10008.6.1.802)
     pub const OPHTHALMIC_VISUAL_ACUITY_TYPE4216: &str = "1.2.840.10008.6.1.802";
+    /// Arterial Pulse Waveform (3004) (1.2.840.10008.6.1.803)
     pub const ARTERIAL_PULSE_WAVEFORM3004: &str = "1.2.840.10008.6.1.803";
+    /// Respiration Waveform (3005) (1.2.840.10008.6.1.804)
     pub const RESPIRATION_WAVEFORM3005: &str = "1.2.840.10008.6.1.804";
+    /// Ultrasound Contrast/Bolus Agent (12030) (1.2.840.10008.6.1.805)
     pub const ULTRASOUND_CONTRAST_BOLUS_AGENT12030: &str = "1.2.840.10008.6.1.805";
+    /// Protocol Interval Event (12031) (1.2.840.10008.6.1.806)
     pub const PROTOCOL_INTERVAL_EVENT12031: &str = "1.2.840.10008.6.1.806";
+    /// Transducer Scan Pattern (12032) (1.2.840.10008.6.1.807)
     pub const TRANSDUCER_SCAN_PATTERN12032: &str = "1.2.840.10008.6.1.807";
+    /// Ultrasound Transducer Geometry (12033) (1.2.840.10008.6.1.808)
     pub const ULTRASOUND_TRANSDUCER_GEOMETRY12033: &str = "1.2.840.10008.6.1.808";
+    /// Ultrasound Transducer Beam Steering (12034) (1.2.840.10008.6.1.809)
     pub const ULTRASOUND_TRANSDUCER_BEAM_STEERING12034: &str = "1.2.840.10008.6.1.809";
+    /// Ultrasound Transducer Application (12035) (1.2.840.10008.6.1.810)
     pub const ULTRASOUND_TRANSDUCER_APPLICATION12035: &str = "1.2.840.10008.6.1.810";
+    /// Instance Availability Status (50) (1.2.840.10008.6.1.811)
     pub const INSTANCE_AVAILABILITY_STATUS50: &str = "1.2.840.10008.6.1.811";
+    /// Modality PPS Discontinuation Reason (9301) (1.2.840.10008.6.1.812)
     pub const MODALITY_PPS_DISCONTINUATION_REASON9301: &str = "1.2.840.10008.6.1.812";
+    /// Media Import PPS Discontinuation Reason (9302) (1.2.840.10008.6.1.813)
     pub const MEDIA_IMPORT_PPS_DISCONTINUATION_REASON9302: &str = "1.2.840.10008.6.1.813";
+    /// DX Anatomy Imaged for Animal (7482) (1.2.840.10008.6.1.814)
     pub const DX_ANATOMY_IMAGED_FOR_ANIMAL7482: &str = "1.2.840.10008.6.1.814";
+    /// Common Anatomic Regions for Animal (7483) (1.2.840.10008.6.1.815)
     pub const COMMON_ANATOMIC_REGIONS_FOR_ANIMAL7483: &str = "1.2.840.10008.6.1.815";
+    /// DX View for Animal (7484) (1.2.840.10008.6.1.816)
     pub const DX_VIEW_FOR_ANIMAL7484: &str = "1.2.840.10008.6.1.816";
+    /// Institutional Department/Unit/Service (7030) (1.2.840.10008.6.1.817)
     pub const INSTITUTIONAL_DEPARTMENT_UNIT_SERVICE7030: &str = "1.2.840.10008.6.1.817";
+    /// Purpose of Reference to Predecessor Report (7009) (1.2.840.10008.6.1.818)
     pub const PURPOSE_OF_REFERENCE_TO_PREDECESSOR_REPORT7009: &str = "1.2.840.10008.6.1.818";
+    /// Visual Fixation Quality During Acquisition (4220) (1.2.840.10008.6.1.819)
     pub const VISUAL_FIXATION_QUALITY_DURING_ACQUISITION4220: &str = "1.2.840.10008.6.1.819";
+    /// Visual Fixation Quality Problem (4221) (1.2.840.10008.6.1.820)
     pub const VISUAL_FIXATION_QUALITY_PROBLEM4221: &str = "1.2.840.10008.6.1.820";
+    /// Ophthalmic Macular Grid Problem (4222) (1.2.840.10008.6.1.821)
     pub const OPHTHALMIC_MACULAR_GRID_PROBLEM4222: &str = "1.2.840.10008.6.1.821";
+    /// Organization (5002) (1.2.840.10008.6.1.822)
     pub const ORGANIZATION5002: &str = "1.2.840.10008.6.1.822";
+    /// Mixed Breed (7486) (1.2.840.10008.6.1.823)
     pub const MIXED_BREED7486: &str = "1.2.840.10008.6.1.823";
+    /// Broselow-Luten Pediatric Size Category (7040) (1.2.840.10008.6.1.824)
     pub const BROSELOW_LUTEN_PEDIATRIC_SIZE_CATEGORY7040: &str = "1.2.840.10008.6.1.824";
+    /// CMDCTECC Calcium Scoring Patient Size Category (7042) (1.2.840.10008.6.1.825)
     pub const CMDCTECC_CALCIUM_SCORING_PATIENT_SIZE_CATEGORY7042: &str = "1.2.840.10008.6.1.825";
+    /// Cardiac Ultrasound Report Title (12245) (1.2.840.10008.6.1.826)
     pub const CARDIAC_ULTRASOUND_REPORT_TITLE12245: &str = "1.2.840.10008.6.1.826";
+    /// Cardiac Ultrasound Indication for Study (12246) (1.2.840.10008.6.1.827)
     pub const CARDIAC_ULTRASOUND_INDICATION_FOR_STUDY12246: &str = "1.2.840.10008.6.1.827";
+    /// Pediatric, Fetal and Congenital Cardiac Surgical Intervention (12247) (1.2.840.10008.6.1.828)
     pub const PEDIATRIC_FETAL_AND_CONGENITAL_CARDIAC_SURGICAL_INTERVENTION12247: &str = "1.2.840.10008.6.1.828";
+    /// Cardiac Ultrasound Summary Code (12248) (1.2.840.10008.6.1.829)
     pub const CARDIAC_ULTRASOUND_SUMMARY_CODE12248: &str = "1.2.840.10008.6.1.829";
+    /// Cardiac Ultrasound Fetal Summary Code (12249) (1.2.840.10008.6.1.830)
     pub const CARDIAC_ULTRASOUND_FETAL_SUMMARY_CODE12249: &str = "1.2.840.10008.6.1.830";
+    /// Cardiac Ultrasound Common Linear Measurement (12250) (1.2.840.10008.6.1.831)
     pub const CARDIAC_ULTRASOUND_COMMON_LINEAR_MEASUREMENT12250: &str = "1.2.840.10008.6.1.831";
+    /// Cardiac Ultrasound Linear Valve Measurement (12251) (1.2.840.10008.6.1.832)
     pub const CARDIAC_ULTRASOUND_LINEAR_VALVE_MEASUREMENT12251: &str = "1.2.840.10008.6.1.832";
+    /// Cardiac Ultrasound Cardiac Function (12252) (1.2.840.10008.6.1.833)
     pub const CARDIAC_ULTRASOUND_CARDIAC_FUNCTION12252: &str = "1.2.840.10008.6.1.833";
+    /// Cardiac Ultrasound Area Measurement (12253) (1.2.840.10008.6.1.834)
     pub const CARDIAC_ULTRASOUND_AREA_MEASUREMENT12253: &str = "1.2.840.10008.6.1.834";
+    /// Cardiac Ultrasound Hemodynamic Measurement (12254) (1.2.840.10008.6.1.835)
     pub const CARDIAC_ULTRASOUND_HEMODYNAMIC_MEASUREMENT12254: &str = "1.2.840.10008.6.1.835";
+    /// Cardiac Ultrasound Myocardium Measurement (12255) (1.2.840.10008.6.1.836)
     pub const CARDIAC_ULTRASOUND_MYOCARDIUM_MEASUREMENT12255: &str = "1.2.840.10008.6.1.836";
+    /// Cardiac Ultrasound Left Ventricle Measurement (12257) (1.2.840.10008.6.1.838)
     pub const CARDIAC_ULTRASOUND_LEFT_VENTRICLE_MEASUREMENT12257: &str = "1.2.840.10008.6.1.838";
+    /// Cardiac Ultrasound Right Ventricle Measurement (12258) (1.2.840.10008.6.1.839)
     pub const CARDIAC_ULTRASOUND_RIGHT_VENTRICLE_MEASUREMENT12258: &str = "1.2.840.10008.6.1.839";
+    /// Cardiac Ultrasound Ventricles Measurement (12259) (1.2.840.10008.6.1.840)
     pub const CARDIAC_ULTRASOUND_VENTRICLES_MEASUREMENT12259: &str = "1.2.840.10008.6.1.840";
+    /// Cardiac Ultrasound Pulmonary Artery Measurement (12260) (1.2.840.10008.6.1.841)
     pub const CARDIAC_ULTRASOUND_PULMONARY_ARTERY_MEASUREMENT12260: &str = "1.2.840.10008.6.1.841";
+    /// Cardiac Ultrasound Pulmonary Vein (12261) (1.2.840.10008.6.1.842)
     pub const CARDIAC_ULTRASOUND_PULMONARY_VEIN12261: &str = "1.2.840.10008.6.1.842";
+    /// Cardiac Ultrasound Pulmonary Valve Measurement (12262) (1.2.840.10008.6.1.843)
     pub const CARDIAC_ULTRASOUND_PULMONARY_VALVE_MEASUREMENT12262: &str = "1.2.840.10008.6.1.843";
+    /// Cardiac Ultrasound Venous Return Pulmonary Measurement (12263) (1.2.840.10008.6.1.844)
     pub const CARDIAC_ULTRASOUND_VENOUS_RETURN_PULMONARY_MEASUREMENT12263: &str = "1.2.840.10008.6.1.844";
+    /// Cardiac Ultrasound Venous Return Systemic Measurement (12264) (1.2.840.10008.6.1.845)
     pub const CARDIAC_ULTRASOUND_VENOUS_RETURN_SYSTEMIC_MEASUREMENT12264: &str = "1.2.840.10008.6.1.845";
+    /// Cardiac Ultrasound Atria and Atrial Septum Measurement (12265) (1.2.840.10008.6.1.846)
     pub const CARDIAC_ULTRASOUND_ATRIA_AND_ATRIAL_SEPTUM_MEASUREMENT12265: &str = "1.2.840.10008.6.1.846";
+    /// Cardiac Ultrasound Mitral Valve Measurement (12266) (1.2.840.10008.6.1.847)
     pub const CARDIAC_ULTRASOUND_MITRAL_VALVE_MEASUREMENT12266: &str = "1.2.840.10008.6.1.847";
+    /// Cardiac Ultrasound Tricuspid Valve Measurement (12267) (1.2.840.10008.6.1.848)
     pub const CARDIAC_ULTRASOUND_TRICUSPID_VALVE_MEASUREMENT12267: &str = "1.2.840.10008.6.1.848";
+    /// Cardiac Ultrasound Atrioventricular Valve Measurement (12268) (1.2.840.10008.6.1.849)
     pub const CARDIAC_ULTRASOUND_ATRIOVENTRICULAR_VALVE_MEASUREMENT12268: &str = "1.2.840.10008.6.1.849";
+    /// Cardiac Ultrasound Interventricular Septum Measurement (12269) (1.2.840.10008.6.1.850)
     pub const CARDIAC_ULTRASOUND_INTERVENTRICULAR_SEPTUM_MEASUREMENT12269: &str = "1.2.840.10008.6.1.850";
+    /// Cardiac Ultrasound Aortic Valve Measurement (12270) (1.2.840.10008.6.1.851)
     pub const CARDIAC_ULTRASOUND_AORTIC_VALVE_MEASUREMENT12270: &str = "1.2.840.10008.6.1.851";
+    /// Cardiac Ultrasound Outflow Tract Measurement (12271) (1.2.840.10008.6.1.852)
     pub const CARDIAC_ULTRASOUND_OUTFLOW_TRACT_MEASUREMENT12271: &str = "1.2.840.10008.6.1.852";
+    /// Cardiac Ultrasound Semilunar Valve, Annulate and Sinus Measurement (12272) (1.2.840.10008.6.1.853)
     pub const CARDIAC_ULTRASOUND_SEMILUNAR_VALVE_ANNULATE_AND_SINUS_MEASUREMENT12272: &str = "1.2.840.10008.6.1.853";
+    /// Cardiac Ultrasound Aortic Sinotubular Junction Measurement (12273) (1.2.840.10008.6.1.854)
     pub const CARDIAC_ULTRASOUND_AORTIC_SINOTUBULAR_JUNCTION_MEASUREMENT12273: &str = "1.2.840.10008.6.1.854";
+    /// Cardiac Ultrasound Aorta Measurement (12274) (1.2.840.10008.6.1.855)
     pub const CARDIAC_ULTRASOUND_AORTA_MEASUREMENT12274: &str = "1.2.840.10008.6.1.855";
+    /// Cardiac Ultrasound Coronary Artery Measurement (12275) (1.2.840.10008.6.1.856)
     pub const CARDIAC_ULTRASOUND_CORONARY_ARTERY_MEASUREMENT12275: &str = "1.2.840.10008.6.1.856";
+    /// Cardiac Ultrasound Aorto Pulmonary Connection Measurement (12276) (1.2.840.10008.6.1.857)
     pub const CARDIAC_ULTRASOUND_AORTO_PULMONARY_CONNECTION_MEASUREMENT12276: &str = "1.2.840.10008.6.1.857";
+    /// Cardiac Ultrasound Pericardium and Pleura Measurement (12277) (1.2.840.10008.6.1.858)
     pub const CARDIAC_ULTRASOUND_PERICARDIUM_AND_PLEURA_MEASUREMENT12277: &str = "1.2.840.10008.6.1.858";
+    /// Cardiac Ultrasound Fetal General Measurement (12279) (1.2.840.10008.6.1.859)
     pub const CARDIAC_ULTRASOUND_FETAL_GENERAL_MEASUREMENT12279: &str = "1.2.840.10008.6.1.859";
+    /// Cardiac Ultrasound Target Site (12280) (1.2.840.10008.6.1.860)
     pub const CARDIAC_ULTRASOUND_TARGET_SITE12280: &str = "1.2.840.10008.6.1.860";
+    /// Cardiac Ultrasound Target Site Modifier (12281) (1.2.840.10008.6.1.861)
     pub const CARDIAC_ULTRASOUND_TARGET_SITE_MODIFIER12281: &str = "1.2.840.10008.6.1.861";
+    /// Cardiac Ultrasound Venous Return Systemic Finding Site (12282) (1.2.840.10008.6.1.862)
     pub const CARDIAC_ULTRASOUND_VENOUS_RETURN_SYSTEMIC_FINDING_SITE12282: &str = "1.2.840.10008.6.1.862";
+    /// Cardiac Ultrasound Venous Return Pulmonary Finding Site (12283) (1.2.840.10008.6.1.863)
     pub const CARDIAC_ULTRASOUND_VENOUS_RETURN_PULMONARY_FINDING_SITE12283: &str = "1.2.840.10008.6.1.863";
+    /// Cardiac Ultrasound Atria and Atrial Septum Finding Site (12284) (1.2.840.10008.6.1.864)
     pub const CARDIAC_ULTRASOUND_ATRIA_AND_ATRIAL_SEPTUM_FINDING_SITE12284: &str = "1.2.840.10008.6.1.864";
+    /// Cardiac Ultrasound Atrioventricular Valve Finding Site (12285) (1.2.840.10008.6.1.865)
     pub const CARDIAC_ULTRASOUND_ATRIOVENTRICULAR_VALVE_FINDING_SITE12285: &str = "1.2.840.10008.6.1.865";
+    /// Cardiac Ultrasound Interventricular Septum Finding Site (12286) (1.2.840.10008.6.1.866)
     pub const CARDIAC_ULTRASOUND_INTERVENTRICULAR_SEPTUM_FINDING_SITE12286: &str = "1.2.840.10008.6.1.866";
+    /// Cardiac Ultrasound Ventricle Finding Site (12287) (1.2.840.10008.6.1.867)
     pub const CARDIAC_ULTRASOUND_VENTRICLE_FINDING_SITE12287: &str = "1.2.840.10008.6.1.867";
+    /// Cardiac Ultrasound Outflow Tract Finding Site (12288) (1.2.840.10008.6.1.868)
     pub const CARDIAC_ULTRASOUND_OUTFLOW_TRACT_FINDING_SITE12288: &str = "1.2.840.10008.6.1.868";
+    /// Cardiac Ultrasound Semilunar Valve, Annulus and Sinus Finding Site (12289) (1.2.840.10008.6.1.869)
     pub const CARDIAC_ULTRASOUND_SEMILUNAR_VALVE_ANNULUS_AND_SINUS_FINDING_SITE12289: &str = "1.2.840.10008.6.1.869";
+    /// Cardiac Ultrasound Pulmonary Artery Finding Site (12290) (1.2.840.10008.6.1.870)
     pub const CARDIAC_ULTRASOUND_PULMONARY_ARTERY_FINDING_SITE12290: &str = "1.2.840.10008.6.1.870";
+    /// Cardiac Ultrasound Aorta Finding Site (12291) (1.2.840.10008.6.1.871)
     pub const CARDIAC_ULTRASOUND_AORTA_FINDING_SITE12291: &str = "1.2.840.10008.6.1.871";
+    /// Cardiac Ultrasound Coronary Artery Finding Site (12292) (1.2.840.10008.6.1.872)
     pub const CARDIAC_ULTRASOUND_CORONARY_ARTERY_FINDING_SITE12292: &str = "1.2.840.10008.6.1.872";
+    /// Cardiac Ultrasound Aortopulmonary Connection Finding Site (12293) (1.2.840.10008.6.1.873)
     pub const CARDIAC_ULTRASOUND_AORTOPULMONARY_CONNECTION_FINDING_SITE12293: &str = "1.2.840.10008.6.1.873";
+    /// Cardiac Ultrasound Pericardium and Pleura Finding Site (12294) (1.2.840.10008.6.1.874)
     pub const CARDIAC_ULTRASOUND_PERICARDIUM_AND_PLEURA_FINDING_SITE12294: &str = "1.2.840.10008.6.1.874";
+    /// Ophthalmic Ultrasound Axial Measurements Type (4230) (1.2.840.10008.6.1.876)
     pub const OPHTHALMIC_ULTRASOUND_AXIAL_MEASUREMENTS_TYPE4230: &str = "1.2.840.10008.6.1.876";
+    /// Lens Status (4231) (1.2.840.10008.6.1.877)
     pub const LENS_STATUS4231: &str = "1.2.840.10008.6.1.877";
+    /// Vitreous Status (4232) (1.2.840.10008.6.1.878)
     pub const VITREOUS_STATUS4232: &str = "1.2.840.10008.6.1.878";
+    /// Ophthalmic Axial Length Measurements Segment Name (4233) (1.2.840.10008.6.1.879)
     pub const OPHTHALMIC_AXIAL_LENGTH_MEASUREMENTS_SEGMENT_NAME4233: &str = "1.2.840.10008.6.1.879";
+    /// Refractive Surgery Type (4234) (1.2.840.10008.6.1.880)
     pub const REFRACTIVE_SURGERY_TYPE4234: &str = "1.2.840.10008.6.1.880";
+    /// Keratometry Descriptor (4235) (1.2.840.10008.6.1.881)
     pub const KERATOMETRY_DESCRIPTOR4235: &str = "1.2.840.10008.6.1.881";
+    /// IOL Calculation Formula (4236) (1.2.840.10008.6.1.882)
     pub const IOL_CALCULATION_FORMULA4236: &str = "1.2.840.10008.6.1.882";
+    /// Lens Constant Type (4237) (1.2.840.10008.6.1.883)
     pub const LENS_CONSTANT_TYPE4237: &str = "1.2.840.10008.6.1.883";
+    /// Refractive Error Type (4238) (1.2.840.10008.6.1.884)
     pub const REFRACTIVE_ERROR_TYPE4238: &str = "1.2.840.10008.6.1.884";
+    /// Anterior Chamber Depth Definition (4239) (1.2.840.10008.6.1.885)
     pub const ANTERIOR_CHAMBER_DEPTH_DEFINITION4239: &str = "1.2.840.10008.6.1.885";
+    /// Ophthalmic Measurement or Calculation Data Source (4240) (1.2.840.10008.6.1.886)
     pub const OPHTHALMIC_MEASUREMENT_OR_CALCULATION_DATA_SOURCE4240: &str = "1.2.840.10008.6.1.886";
+    /// Ophthalmic Axial Length Selection Method (4241) (1.2.840.10008.6.1.887)
     pub const OPHTHALMIC_AXIAL_LENGTH_SELECTION_METHOD4241: &str = "1.2.840.10008.6.1.887";
+    /// Ophthalmic Quality Metric Type (4243) (1.2.840.10008.6.1.889)
     pub const OPHTHALMIC_QUALITY_METRIC_TYPE4243: &str = "1.2.840.10008.6.1.889";
+    /// Ophthalmic Agent Concentration Unit (4244) (1.2.840.10008.6.1.890)
     pub const OPHTHALMIC_AGENT_CONCENTRATION_UNIT4244: &str = "1.2.840.10008.6.1.890";
+    /// Functional Condition Present During Acquisition (91) (1.2.840.10008.6.1.891)
     pub const FUNCTIONAL_CONDITION_PRESENT_DURING_ACQUISITION91: &str = "1.2.840.10008.6.1.891";
+    /// Joint Position During Acquisition (92) (1.2.840.10008.6.1.892)
     pub const JOINT_POSITION_DURING_ACQUISITION92: &str = "1.2.840.10008.6.1.892";
+    /// Joint Positioning Method (93) (1.2.840.10008.6.1.893)
     pub const JOINT_POSITIONING_METHOD93: &str = "1.2.840.10008.6.1.893";
+    /// Physical Force Applied During Acquisition (94) (1.2.840.10008.6.1.894)
     pub const PHYSICAL_FORCE_APPLIED_DURING_ACQUISITION94: &str = "1.2.840.10008.6.1.894";
+    /// ECG Control Numeric Variable (3690) (1.2.840.10008.6.1.895)
     pub const ECG_CONTROL_NUMERIC_VARIABLE3690: &str = "1.2.840.10008.6.1.895";
+    /// ECG Control Text Variable (3691) (1.2.840.10008.6.1.896)
     pub const ECG_CONTROL_TEXT_VARIABLE3691: &str = "1.2.840.10008.6.1.896";
+    /// Whole Slide Microscopy Image Referenced Image Purpose of Reference (8120) (1.2.840.10008.6.1.897)
     pub const WHOLE_SLIDE_MICROSCOPY_IMAGE_REFERENCED_IMAGE_PURPOSE_OF_REFERENCE8120: &str = "1.2.840.10008.6.1.897";
+    /// Microscopy Lens Type (8121) (1.2.840.10008.6.1.898)
     pub const MICROSCOPY_LENS_TYPE8121: &str = "1.2.840.10008.6.1.898";
+    /// Microscopy Illuminator and Sensor Color (8122) (1.2.840.10008.6.1.899)
     pub const MICROSCOPY_ILLUMINATOR_AND_SENSOR_COLOR8122: &str = "1.2.840.10008.6.1.899";
+    /// Microscopy Illumination Method (8123) (1.2.840.10008.6.1.900)
     pub const MICROSCOPY_ILLUMINATION_METHOD8123: &str = "1.2.840.10008.6.1.900";
+    /// Microscopy Filter (8124) (1.2.840.10008.6.1.901)
     pub const MICROSCOPY_FILTER8124: &str = "1.2.840.10008.6.1.901";
+    /// Microscopy Illuminator Type (8125) (1.2.840.10008.6.1.902)
     pub const MICROSCOPY_ILLUMINATOR_TYPE8125: &str = "1.2.840.10008.6.1.902";
+    /// Audit Event ID (400) (1.2.840.10008.6.1.903)
     pub const AUDIT_EVENT_ID400: &str = "1.2.840.10008.6.1.903";
+    /// Audit Event Type Code (401) (1.2.840.10008.6.1.904)
     pub const AUDIT_EVENT_TYPE_CODE401: &str = "1.2.840.10008.6.1.904";
+    /// Audit Active Participant Role ID Code (402) (1.2.840.10008.6.1.905)
     pub const AUDIT_ACTIVE_PARTICIPANT_ROLE_ID_CODE402: &str = "1.2.840.10008.6.1.905";
+    /// Security Alert Type Code (403) (1.2.840.10008.6.1.906)
     pub const SECURITY_ALERT_TYPE_CODE403: &str = "1.2.840.10008.6.1.906";
+    /// Audit Participant Object ID Type Code (404) (1.2.840.10008.6.1.907)
     pub const AUDIT_PARTICIPANT_OBJECT_ID_TYPE_CODE404: &str = "1.2.840.10008.6.1.907";
+    /// Media Type Code (405) (1.2.840.10008.6.1.908)
     pub const MEDIA_TYPE_CODE405: &str = "1.2.840.10008.6.1.908";
+    /// Visual Field Static Perimetry Test Pattern (4250) (1.2.840.10008.6.1.909)
     pub const VISUAL_FIELD_STATIC_PERIMETRY_TEST_PATTERN4250: &str = "1.2.840.10008.6.1.909";
+    /// Visual Field Static Perimetry Test Strategy (4251) (1.2.840.10008.6.1.910)
     pub const VISUAL_FIELD_STATIC_PERIMETRY_TEST_STRATEGY4251: &str = "1.2.840.10008.6.1.910";
+    /// Visual Field Static Perimetry Screening Test Mode (4252) (1.2.840.10008.6.1.911)
     pub const VISUAL_FIELD_STATIC_PERIMETRY_SCREENING_TEST_MODE4252: &str = "1.2.840.10008.6.1.911";
+    /// Visual Field Static Perimetry Fixation Strategy (4253) (1.2.840.10008.6.1.912)
     pub const VISUAL_FIELD_STATIC_PERIMETRY_FIXATION_STRATEGY4253: &str = "1.2.840.10008.6.1.912";
+    /// Visual Field Static Perimetry Test Analysis Result (4254) (1.2.840.10008.6.1.913)
     pub const VISUAL_FIELD_STATIC_PERIMETRY_TEST_ANALYSIS_RESULT4254: &str = "1.2.840.10008.6.1.913";
+    /// Visual Field Illumination Color (4255) (1.2.840.10008.6.1.914)
     pub const VISUAL_FIELD_ILLUMINATION_COLOR4255: &str = "1.2.840.10008.6.1.914";
+    /// Visual Field Procedure Modifier (4256) (1.2.840.10008.6.1.915)
     pub const VISUAL_FIELD_PROCEDURE_MODIFIER4256: &str = "1.2.840.10008.6.1.915";
+    /// Visual Field Global Index Name (4257) (1.2.840.10008.6.1.916)
     pub const VISUAL_FIELD_GLOBAL_INDEX_NAME4257: &str = "1.2.840.10008.6.1.916";
+    /// Abstract Multi-dimensional Image Model Component Semantic (7180) (1.2.840.10008.6.1.917)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL_COMPONENT_SEMANTIC7180: &str = "1.2.840.10008.6.1.917";
+    /// Abstract Multi-dimensional Image Model Component Unit (7181) (1.2.840.10008.6.1.918)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL_COMPONENT_UNIT7181: &str = "1.2.840.10008.6.1.918";
+    /// Abstract Multi-dimensional Image Model Dimension Semantic (7182) (1.2.840.10008.6.1.919)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL_DIMENSION_SEMANTIC7182: &str = "1.2.840.10008.6.1.919";
+    /// Abstract Multi-dimensional Image Model Dimension Unit (7183) (1.2.840.10008.6.1.920)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL_DIMENSION_UNIT7183: &str = "1.2.840.10008.6.1.920";
+    /// Abstract Multi-dimensional Image Model Axis Direction (7184) (1.2.840.10008.6.1.921)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL_AXIS_DIRECTION7184: &str = "1.2.840.10008.6.1.921";
+    /// Abstract Multi-dimensional Image Model Axis Orientation (7185) (1.2.840.10008.6.1.922)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL_AXIS_ORIENTATION7185: &str = "1.2.840.10008.6.1.922";
+    /// Abstract Multi-dimensional Image Model Qualitative Dimension Sample Semantic (7186) (1.2.840.10008.6.1.923)
     pub const ABSTRACT_MULTI_DIMENSIONAL_IMAGE_MODEL_QUALITATIVE_DIMENSION_SAMPLE_SEMANTIC7186: &str = "1.2.840.10008.6.1.923";
+    /// Planning Method (7320) (1.2.840.10008.6.1.924)
     pub const PLANNING_METHOD7320: &str = "1.2.840.10008.6.1.924";
+    /// De-identification Method (7050) (1.2.840.10008.6.1.925)
     pub const DE_IDENTIFICATION_METHOD7050: &str = "1.2.840.10008.6.1.925";
+    /// Measurement Orientation (12118) (1.2.840.10008.6.1.926)
     pub const MEASUREMENT_ORIENTATION12118: &str = "1.2.840.10008.6.1.926";
+    /// ECG Global Waveform Duration (3689) (1.2.840.10008.6.1.927)
     pub const ECG_GLOBAL_WAVEFORM_DURATION3689: &str = "1.2.840.10008.6.1.927";
+    /// ICD (3692) (1.2.840.10008.6.1.930)
     pub const ICD3692: &str = "1.2.840.10008.6.1.930";
+    /// Radiotherapy General Workitem Definition (9241) (1.2.840.10008.6.1.931)
     pub const RADIOTHERAPY_GENERAL_WORKITEM_DEFINITION9241: &str = "1.2.840.10008.6.1.931";
+    /// Radiotherapy Acquisition Workitem Definition (9242) (1.2.840.10008.6.1.932)
     pub const RADIOTHERAPY_ACQUISITION_WORKITEM_DEFINITION9242: &str = "1.2.840.10008.6.1.932";
+    /// Radiotherapy Registration Workitem Definition (9243) (1.2.840.10008.6.1.933)
     pub const RADIOTHERAPY_REGISTRATION_WORKITEM_DEFINITION9243: &str = "1.2.840.10008.6.1.933";
+    /// Contrast Bolus Substance (3850) (1.2.840.10008.6.1.934)
     pub const CONTRAST_BOLUS_SUBSTANCE3850: &str = "1.2.840.10008.6.1.934";
+    /// Label Type (10022) (1.2.840.10008.6.1.935)
     pub const LABEL_TYPE10022: &str = "1.2.840.10008.6.1.935";
+    /// Ophthalmic Mapping Unit for Real World Value Mapping (4260) (1.2.840.10008.6.1.936)
     pub const OPHTHALMIC_MAPPING_UNIT_FOR_REAL_WORLD_VALUE_MAPPING4260: &str = "1.2.840.10008.6.1.936";
+    /// Ophthalmic Mapping Acquisition Method (4261) (1.2.840.10008.6.1.937)
     pub const OPHTHALMIC_MAPPING_ACQUISITION_METHOD4261: &str = "1.2.840.10008.6.1.937";
+    /// Retinal Thickness Definition (4262) (1.2.840.10008.6.1.938)
     pub const RETINAL_THICKNESS_DEFINITION4262: &str = "1.2.840.10008.6.1.938";
+    /// Ophthalmic Thickness Map Value Type (4263) (1.2.840.10008.6.1.939)
     pub const OPHTHALMIC_THICKNESS_MAP_VALUE_TYPE4263: &str = "1.2.840.10008.6.1.939";
+    /// Ophthalmic Map Purpose of Reference (4264) (1.2.840.10008.6.1.940)
     pub const OPHTHALMIC_MAP_PURPOSE_OF_REFERENCE4264: &str = "1.2.840.10008.6.1.940";
+    /// Ophthalmic Thickness Deviation Category (4265) (1.2.840.10008.6.1.941)
     pub const OPHTHALMIC_THICKNESS_DEVIATION_CATEGORY4265: &str = "1.2.840.10008.6.1.941";
+    /// Ophthalmic Anatomic Structure Reference Point (4266) (1.2.840.10008.6.1.942)
     pub const OPHTHALMIC_ANATOMIC_STRUCTURE_REFERENCE_POINT4266: &str = "1.2.840.10008.6.1.942";
+    /// Cardiac Synchronization Technique (3104) (1.2.840.10008.6.1.943)
     pub const CARDIAC_SYNCHRONIZATION_TECHNIQUE3104: &str = "1.2.840.10008.6.1.943";
+    /// Staining Protocol (8130) (1.2.840.10008.6.1.944)
     pub const STAINING_PROTOCOL8130: &str = "1.2.840.10008.6.1.944";
+    /// Size Specific Dose Estimation Method for CT (10023) (1.2.840.10008.6.1.947)
     pub const SIZE_SPECIFIC_DOSE_ESTIMATION_METHOD_FOR_CT10023: &str = "1.2.840.10008.6.1.947";
+    /// Pathology Imaging Protocol (8131) (1.2.840.10008.6.1.948)
     pub const PATHOLOGY_IMAGING_PROTOCOL8131: &str = "1.2.840.10008.6.1.948";
+    /// Magnification Selection (8132) (1.2.840.10008.6.1.949)
     pub const MAGNIFICATION_SELECTION8132: &str = "1.2.840.10008.6.1.949";
+    /// Tissue Selection (8133) (1.2.840.10008.6.1.950)
     pub const TISSUE_SELECTION8133: &str = "1.2.840.10008.6.1.950";
+    /// General Region of Interest Measurement Modifier (7464) (1.2.840.10008.6.1.951)
     pub const GENERAL_REGION_OF_INTEREST_MEASUREMENT_MODIFIER7464: &str = "1.2.840.10008.6.1.951";
+    /// Measurement Derived From Multiple ROI Measurements (7465) (1.2.840.10008.6.1.952)
     pub const MEASUREMENT_DERIVED_FROM_MULTIPLE_ROI_MEASUREMENTS7465: &str = "1.2.840.10008.6.1.952";
+    /// Surface Scan Acquisition Type (8201) (1.2.840.10008.6.1.953)
     pub const SURFACE_SCAN_ACQUISITION_TYPE8201: &str = "1.2.840.10008.6.1.953";
+    /// Surface Scan Mode Type (8202) (1.2.840.10008.6.1.954)
     pub const SURFACE_SCAN_MODE_TYPE8202: &str = "1.2.840.10008.6.1.954";
+    /// Surface Scan Registration Method Type (8203) (1.2.840.10008.6.1.956)
     pub const SURFACE_SCAN_REGISTRATION_METHOD_TYPE8203: &str = "1.2.840.10008.6.1.956";
+    /// Basic Cardiac View (27) (1.2.840.10008.6.1.957)
     pub const BASIC_CARDIAC_VIEW27: &str = "1.2.840.10008.6.1.957";
+    /// CT Reconstruction Algorithm (10033) (1.2.840.10008.6.1.958)
     pub const CT_RECONSTRUCTION_ALGORITHM10033: &str = "1.2.840.10008.6.1.958";
+    /// Detector Type (10030) (1.2.840.10008.6.1.959)
     pub const DETECTOR_TYPE10030: &str = "1.2.840.10008.6.1.959";
+    /// CR/DR Mechanical Configuration (10031) (1.2.840.10008.6.1.960)
     pub const CRDR_MECHANICAL_CONFIGURATION10031: &str = "1.2.840.10008.6.1.960";
+    /// Projection X-Ray Acquisition Device Type (10032) (1.2.840.10008.6.1.961)
     pub const PROJECTION_X_RAY_ACQUISITION_DEVICE_TYPE10032: &str = "1.2.840.10008.6.1.961";
+    /// Abstract Segmentation Type (7165) (1.2.840.10008.6.1.962)
     pub const ABSTRACT_SEGMENTATION_TYPE7165: &str = "1.2.840.10008.6.1.962";
+    /// Common Tissue Segmentation Type (7166) (1.2.840.10008.6.1.963)
     pub const COMMON_TISSUE_SEGMENTATION_TYPE7166: &str = "1.2.840.10008.6.1.963";
+    /// Peripheral Nervous System Segmentation Type (7167) (1.2.840.10008.6.1.964)
     pub const PERIPHERAL_NERVOUS_SYSTEM_SEGMENTATION_TYPE7167: &str = "1.2.840.10008.6.1.964";
+    /// Corneal Topography Mapping Unit for Real World Value Mapping (4267) (1.2.840.10008.6.1.965)
     pub const CORNEAL_TOPOGRAPHY_MAPPING_UNIT_FOR_REAL_WORLD_VALUE_MAPPING4267: &str = "1.2.840.10008.6.1.965";
+    /// Corneal Topography Map Value Type (4268) (1.2.840.10008.6.1.966)
     pub const CORNEAL_TOPOGRAPHY_MAP_VALUE_TYPE4268: &str = "1.2.840.10008.6.1.966";
+    /// Brain Structure for Volumetric Measurement (7140) (1.2.840.10008.6.1.967)
     pub const BRAIN_STRUCTURE_FOR_VOLUMETRIC_MEASUREMENT7140: &str = "1.2.840.10008.6.1.967";
+    /// RT Dose Derivation (7220) (1.2.840.10008.6.1.968)
     pub const RT_DOSE_DERIVATION7220: &str = "1.2.840.10008.6.1.968";
+    /// RT Dose Purpose of Reference (7221) (1.2.840.10008.6.1.969)
     pub const RT_DOSE_PURPOSE_OF_REFERENCE7221: &str = "1.2.840.10008.6.1.969";
+    /// Spectroscopy Purpose of Reference (7215) (1.2.840.10008.6.1.970)
     pub const SPECTROSCOPY_PURPOSE_OF_REFERENCE7215: &str = "1.2.840.10008.6.1.970";
+    /// Scheduled Processing Parameter Concept Codes for RT Treatment (9250) (1.2.840.10008.6.1.971)
     pub const SCHEDULED_PROCESSING_PARAMETER_CONCEPT_CODES_FOR_RT_TREATMENT9250: &str = "1.2.840.10008.6.1.971";
+    /// Radiopharmaceutical Organ Dose Reference Authority (10040) (1.2.840.10008.6.1.972)
     pub const RADIOPHARMACEUTICAL_ORGAN_DOSE_REFERENCE_AUTHORITY10040: &str = "1.2.840.10008.6.1.972";
+    /// Source of Radioisotope Activity Information (10041) (1.2.840.10008.6.1.973)
     pub const SOURCE_OF_RADIOISOTOPE_ACTIVITY_INFORMATION10041: &str = "1.2.840.10008.6.1.973";
+    /// Intravenous Extravasation Symptom (10043) (1.2.840.10008.6.1.975)
     pub const INTRAVENOUS_EXTRAVASATION_SYMPTOM10043: &str = "1.2.840.10008.6.1.975";
+    /// Radiosensitive Organ (10044) (1.2.840.10008.6.1.976)
     pub const RADIOSENSITIVE_ORGAN10044: &str = "1.2.840.10008.6.1.976";
+    /// Radiopharmaceutical Patient State (10045) (1.2.840.10008.6.1.977)
     pub const RADIOPHARMACEUTICAL_PATIENT_STATE10045: &str = "1.2.840.10008.6.1.977";
+    /// GFR Measurement (10046) (1.2.840.10008.6.1.978)
     pub const GFR_MEASUREMENT10046: &str = "1.2.840.10008.6.1.978";
+    /// GFR Measurement Method (10047) (1.2.840.10008.6.1.979)
     pub const GFR_MEASUREMENT_METHOD10047: &str = "1.2.840.10008.6.1.979";
+    /// Visual Evaluation Method (8300) (1.2.840.10008.6.1.980)
     pub const VISUAL_EVALUATION_METHOD8300: &str = "1.2.840.10008.6.1.980";
+    /// Test Pattern Code (8301) (1.2.840.10008.6.1.981)
     pub const TEST_PATTERN_CODE8301: &str = "1.2.840.10008.6.1.981";
+    /// Measurement Pattern Code (8302) (1.2.840.10008.6.1.982)
     pub const MEASUREMENT_PATTERN_CODE8302: &str = "1.2.840.10008.6.1.982";
+    /// Display Device Type (8303) (1.2.840.10008.6.1.983)
     pub const DISPLAY_DEVICE_TYPE8303: &str = "1.2.840.10008.6.1.983";
+    /// SUV Unit (85) (1.2.840.10008.6.1.984)
     pub const SUV_UNIT85: &str = "1.2.840.10008.6.1.984";
+    /// T1 Measurement Method (4100) (1.2.840.10008.6.1.985)
     pub const T1_MEASUREMENT_METHOD4100: &str = "1.2.840.10008.6.1.985";
+    /// Tracer Kinetic Model (4101) (1.2.840.10008.6.1.986)
     pub const TRACER_KINETIC_MODEL4101: &str = "1.2.840.10008.6.1.986";
+    /// Perfusion Measurement Method (4102) (1.2.840.10008.6.1.987)
     pub const PERFUSION_MEASUREMENT_METHOD4102: &str = "1.2.840.10008.6.1.987";
+    /// Arterial Input Function Measurement Method (4103) (1.2.840.10008.6.1.988)
     pub const ARTERIAL_INPUT_FUNCTION_MEASUREMENT_METHOD4103: &str = "1.2.840.10008.6.1.988";
+    /// Bolus Arrival Time Derivation Method (4104) (1.2.840.10008.6.1.989)
     pub const BOLUS_ARRIVAL_TIME_DERIVATION_METHOD4104: &str = "1.2.840.10008.6.1.989";
+    /// Perfusion Analysis Method (4105) (1.2.840.10008.6.1.990)
     pub const PERFUSION_ANALYSIS_METHOD4105: &str = "1.2.840.10008.6.1.990";
+    /// Quantitative Method Used for Perfusion and Tracer Kinetic Model (4106) (1.2.840.10008.6.1.991)
     pub const QUANTITATIVE_METHOD_USED_FOR_PERFUSION_AND_TRACER_KINETIC_MODEL4106: &str = "1.2.840.10008.6.1.991";
+    /// Tracer Kinetic Model Parameter (4107) (1.2.840.10008.6.1.992)
     pub const TRACER_KINETIC_MODEL_PARAMETER4107: &str = "1.2.840.10008.6.1.992";
+    /// Perfusion Model Parameter (4108) (1.2.840.10008.6.1.993)
     pub const PERFUSION_MODEL_PARAMETER4108: &str = "1.2.840.10008.6.1.993";
+    /// Model-Independent Dynamic Contrast Analysis Parameter (4109) (1.2.840.10008.6.1.994)
     pub const MODEL_INDEPENDENT_DYNAMIC_CONTRAST_ANALYSIS_PARAMETER4109: &str = "1.2.840.10008.6.1.994";
+    /// Tracer Kinetic Modeling Covariate (4110) (1.2.840.10008.6.1.995)
     pub const TRACER_KINETIC_MODELING_COVARIATE4110: &str = "1.2.840.10008.6.1.995";
+    /// Contrast Characteristic (4111) (1.2.840.10008.6.1.996)
     pub const CONTRAST_CHARACTERISTIC4111: &str = "1.2.840.10008.6.1.996";
+    /// Measurement Report Document Title (7021) (1.2.840.10008.6.1.997)
     pub const MEASUREMENT_REPORT_DOCUMENT_TITLE7021: &str = "1.2.840.10008.6.1.997";
+    /// Quantitative Diagnostic Imaging Procedure (100) (1.2.840.10008.6.1.998)
     pub const QUANTITATIVE_DIAGNOSTIC_IMAGING_PROCEDURE100: &str = "1.2.840.10008.6.1.998";
+    /// PET Region of Interest Measurement (7466) (1.2.840.10008.6.1.999)
     pub const PET_REGION_OF_INTEREST_MEASUREMENT7466: &str = "1.2.840.10008.6.1.999";
+    /// Gray Level Co-occurrence Matrix Measurement (7467) (1.2.840.10008.6.1.1000)
     pub const GRAY_LEVEL_CO_OCCURRENCE_MATRIX_MEASUREMENT7467: &str = "1.2.840.10008.6.1.1000";
+    /// Texture Measurement (7468) (1.2.840.10008.6.1.1001)
     pub const TEXTURE_MEASUREMENT7468: &str = "1.2.840.10008.6.1.1001";
+    /// Time Point Type (6146) (1.2.840.10008.6.1.1002)
     pub const TIME_POINT_TYPE6146: &str = "1.2.840.10008.6.1.1002";
+    /// Generic Intensity and Size Measurement (7469) (1.2.840.10008.6.1.1003)
     pub const GENERIC_INTENSITY_AND_SIZE_MEASUREMENT7469: &str = "1.2.840.10008.6.1.1003";
+    /// Response Criteria (6147) (1.2.840.10008.6.1.1004)
     pub const RESPONSE_CRITERIA6147: &str = "1.2.840.10008.6.1.1004";
+    /// Fetal Biometry Anatomic Site (12020) (1.2.840.10008.6.1.1005)
     pub const FETAL_BIOMETRY_ANATOMIC_SITE12020: &str = "1.2.840.10008.6.1.1005";
+    /// Fetal Long Bone Anatomic Site (12021) (1.2.840.10008.6.1.1006)
     pub const FETAL_LONG_BONE_ANATOMIC_SITE12021: &str = "1.2.840.10008.6.1.1006";
+    /// Fetal Cranium Anatomic Site (12022) (1.2.840.10008.6.1.1007)
     pub const FETAL_CRANIUM_ANATOMIC_SITE12022: &str = "1.2.840.10008.6.1.1007";
+    /// Pelvis and Uterus Anatomic Site (12023) (1.2.840.10008.6.1.1008)
     pub const PELVIS_AND_UTERUS_ANATOMIC_SITE12023: &str = "1.2.840.10008.6.1.1008";
+    /// Parametric Map Derivation Image Purpose of Reference (7222) (1.2.840.10008.6.1.1009)
     pub const PARAMETRIC_MAP_DERIVATION_IMAGE_PURPOSE_OF_REFERENCE7222: &str = "1.2.840.10008.6.1.1009";
+    /// Physical Quantity Descriptor (9000) (1.2.840.10008.6.1.1010)
     pub const PHYSICAL_QUANTITY_DESCRIPTOR9000: &str = "1.2.840.10008.6.1.1010";
+    /// Lymph Node Anatomic Site (7600) (1.2.840.10008.6.1.1011)
     pub const LYMPH_NODE_ANATOMIC_SITE7600: &str = "1.2.840.10008.6.1.1011";
+    /// Head and Neck Cancer Anatomic Site (7601) (1.2.840.10008.6.1.1012)
     pub const HEAD_AND_NECK_CANCER_ANATOMIC_SITE7601: &str = "1.2.840.10008.6.1.1012";
+    /// Fiber Tract In Brainstem (7701) (1.2.840.10008.6.1.1013)
     pub const FIBER_TRACT_IN_BRAINSTEM7701: &str = "1.2.840.10008.6.1.1013";
+    /// Projection and Thalamic Fiber (7702) (1.2.840.10008.6.1.1014)
     pub const PROJECTION_AND_THALAMIC_FIBER7702: &str = "1.2.840.10008.6.1.1014";
+    /// Association Fiber (7703) (1.2.840.10008.6.1.1015)
     pub const ASSOCIATION_FIBER7703: &str = "1.2.840.10008.6.1.1015";
+    /// Limbic System Tract (7704) (1.2.840.10008.6.1.1016)
     pub const LIMBIC_SYSTEM_TRACT7704: &str = "1.2.840.10008.6.1.1016";
+    /// Commissural Fiber (7705) (1.2.840.10008.6.1.1017)
     pub const COMMISSURAL_FIBER7705: &str = "1.2.840.10008.6.1.1017";
+    /// Cranial Nerve (7706) (1.2.840.10008.6.1.1018)
     pub const CRANIAL_NERVE7706: &str = "1.2.840.10008.6.1.1018";
+    /// Spinal Cord Fiber (7707) (1.2.840.10008.6.1.1019)
     pub const SPINAL_CORD_FIBER7707: &str = "1.2.840.10008.6.1.1019";
+    /// Tractography Anatomic Site (7710) (1.2.840.10008.6.1.1020)
     pub const TRACTOGRAPHY_ANATOMIC_SITE7710: &str = "1.2.840.10008.6.1.1020";
+    /// Primary Anatomic Structure for Intra-oral Radiography (Supernumerary Dentition - Designation of Teeth) (4025) (1.2.840.10008.6.1.1021)
     pub const PRIMARY_ANATOMIC_STRUCTURE_FOR_INTRA_ORAL_RADIOGRAPHY_SUPERNUMERARY_DENTITION_DESIGNATION_OF_TEETH4025: &str = "1.2.840.10008.6.1.1021";
+    /// Primary Anatomic Structure for Intra-oral and Craniofacial Radiography - Teeth (4026) (1.2.840.10008.6.1.1022)
     pub const PRIMARY_ANATOMIC_STRUCTURE_FOR_INTRA_ORAL_AND_CRANIOFACIAL_RADIOGRAPHY_TEETH4026: &str = "1.2.840.10008.6.1.1022";
+    /// IEC61217 Device Position Parameter (9401) (1.2.840.10008.6.1.1023)
     pub const IEC61217_DEVICE_POSITION_PARAMETER9401: &str = "1.2.840.10008.6.1.1023";
+    /// IEC61217 Gantry Position Parameter (9402) (1.2.840.10008.6.1.1024)
     pub const IEC61217_GANTRY_POSITION_PARAMETER9402: &str = "1.2.840.10008.6.1.1024";
+    /// IEC61217 Patient Support Position Parameter (9403) (1.2.840.10008.6.1.1025)
     pub const IEC61217_PATIENT_SUPPORT_POSITION_PARAMETER9403: &str = "1.2.840.10008.6.1.1025";
+    /// Actionable Finding Classification (7035) (1.2.840.10008.6.1.1026)
     pub const ACTIONABLE_FINDING_CLASSIFICATION7035: &str = "1.2.840.10008.6.1.1026";
+    /// Image Quality Assessment (7036) (1.2.840.10008.6.1.1027)
     pub const IMAGE_QUALITY_ASSESSMENT7036: &str = "1.2.840.10008.6.1.1027";
+    /// Summary Radiation Exposure Quantity (10050) (1.2.840.10008.6.1.1028)
     pub const SUMMARY_RADIATION_EXPOSURE_QUANTITY10050: &str = "1.2.840.10008.6.1.1028";
+    /// Wide Field Ophthalmic Photography Transformation Method (4245) (1.2.840.10008.6.1.1029)
     pub const WIDE_FIELD_OPHTHALMIC_PHOTOGRAPHY_TRANSFORMATION_METHOD4245: &str = "1.2.840.10008.6.1.1029";
+    /// PET Unit (84) (1.2.840.10008.6.1.1030)
     pub const PET_UNIT84: &str = "1.2.840.10008.6.1.1030";
+    /// Implant Material (7300) (1.2.840.10008.6.1.1031)
     pub const IMPLANT_MATERIAL7300: &str = "1.2.840.10008.6.1.1031";
+    /// Intervention Type (7301) (1.2.840.10008.6.1.1032)
     pub const INTERVENTION_TYPE7301: &str = "1.2.840.10008.6.1.1032";
+    /// Implant Template View Orientation (7302) (1.2.840.10008.6.1.1033)
     pub const IMPLANT_TEMPLATE_VIEW_ORIENTATION7302: &str = "1.2.840.10008.6.1.1033";
+    /// Implant Template Modified View Orientation (7303) (1.2.840.10008.6.1.1034)
     pub const IMPLANT_TEMPLATE_MODIFIED_VIEW_ORIENTATION7303: &str = "1.2.840.10008.6.1.1034";
+    /// Implant Target Anatomy (7304) (1.2.840.10008.6.1.1035)
     pub const IMPLANT_TARGET_ANATOMY7304: &str = "1.2.840.10008.6.1.1035";
+    /// Implant Planning Landmark (7305) (1.2.840.10008.6.1.1036)
     pub const IMPLANT_PLANNING_LANDMARK7305: &str = "1.2.840.10008.6.1.1036";
+    /// Human Hip Implant Planning Landmark (7306) (1.2.840.10008.6.1.1037)
     pub const HUMAN_HIP_IMPLANT_PLANNING_LANDMARK7306: &str = "1.2.840.10008.6.1.1037";
+    /// Implant Component Type (7307) (1.2.840.10008.6.1.1038)
     pub const IMPLANT_COMPONENT_TYPE7307: &str = "1.2.840.10008.6.1.1038";
+    /// Human Hip Implant Component Type (7308) (1.2.840.10008.6.1.1039)
     pub const HUMAN_HIP_IMPLANT_COMPONENT_TYPE7308: &str = "1.2.840.10008.6.1.1039";
+    /// Human Trauma Implant Component Type (7309) (1.2.840.10008.6.1.1040)
     pub const HUMAN_TRAUMA_IMPLANT_COMPONENT_TYPE7309: &str = "1.2.840.10008.6.1.1040";
+    /// Implant Fixation Method (7310) (1.2.840.10008.6.1.1041)
     pub const IMPLANT_FIXATION_METHOD7310: &str = "1.2.840.10008.6.1.1041";
+    /// Device Participating Role (7445) (1.2.840.10008.6.1.1042)
     pub const DEVICE_PARTICIPATING_ROLE7445: &str = "1.2.840.10008.6.1.1042";
+    /// Container Type (8101) (1.2.840.10008.6.1.1043)
     pub const CONTAINER_TYPE8101: &str = "1.2.840.10008.6.1.1043";
+    /// Container Component Type (8102) (1.2.840.10008.6.1.1044)
     pub const CONTAINER_COMPONENT_TYPE8102: &str = "1.2.840.10008.6.1.1044";
+    /// Anatomic Pathology Specimen Type (8103) (1.2.840.10008.6.1.1045)
     pub const ANATOMIC_PATHOLOGY_SPECIMEN_TYPE8103: &str = "1.2.840.10008.6.1.1045";
+    /// Breast Tissue Specimen Type (8104) (1.2.840.10008.6.1.1046)
     pub const BREAST_TISSUE_SPECIMEN_TYPE8104: &str = "1.2.840.10008.6.1.1046";
+    /// Specimen Collection Procedure (8109) (1.2.840.10008.6.1.1047)
     pub const SPECIMEN_COLLECTION_PROCEDURE8109: &str = "1.2.840.10008.6.1.1047";
+    /// Specimen Sampling Procedure (8110) (1.2.840.10008.6.1.1048)
     pub const SPECIMEN_SAMPLING_PROCEDURE8110: &str = "1.2.840.10008.6.1.1048";
+    /// Specimen Preparation Procedure (8111) (1.2.840.10008.6.1.1049)
     pub const SPECIMEN_PREPARATION_PROCEDURE8111: &str = "1.2.840.10008.6.1.1049";
+    /// Specimen Stain (8112) (1.2.840.10008.6.1.1050)
     pub const SPECIMEN_STAIN8112: &str = "1.2.840.10008.6.1.1050";
+    /// Specimen Preparation Step (8113) (1.2.840.10008.6.1.1051)
     pub const SPECIMEN_PREPARATION_STEP8113: &str = "1.2.840.10008.6.1.1051";
+    /// Specimen Fixative (8114) (1.2.840.10008.6.1.1052)
     pub const SPECIMEN_FIXATIVE8114: &str = "1.2.840.10008.6.1.1052";
+    /// Specimen Embedding Media (8115) (1.2.840.10008.6.1.1053)
     pub const SPECIMEN_EMBEDDING_MEDIA8115: &str = "1.2.840.10008.6.1.1053";
+    /// Source of Projection X-Ray Dose Information (10020) (1.2.840.10008.6.1.1054)
     pub const SOURCE_OF_PROJECTION_X_RAY_DOSE_INFORMATION10020: &str = "1.2.840.10008.6.1.1054";
+    /// Source of CT Dose Information (10021) (1.2.840.10008.6.1.1055)
     pub const SOURCE_OF_CT_DOSE_INFORMATION10021: &str = "1.2.840.10008.6.1.1055";
+    /// Radiation Dose Reference Point (10025) (1.2.840.10008.6.1.1056)
     pub const RADIATION_DOSE_REFERENCE_POINT10025: &str = "1.2.840.10008.6.1.1056";
+    /// Volumetric View Description (501) (1.2.840.10008.6.1.1057)
     pub const VOLUMETRIC_VIEW_DESCRIPTION501: &str = "1.2.840.10008.6.1.1057";
+    /// Volumetric View Modifier (502) (1.2.840.10008.6.1.1058)
     pub const VOLUMETRIC_VIEW_MODIFIER502: &str = "1.2.840.10008.6.1.1058";
+    /// Diffusion Acquisition Value Type (7260) (1.2.840.10008.6.1.1059)
     pub const DIFFUSION_ACQUISITION_VALUE_TYPE7260: &str = "1.2.840.10008.6.1.1059";
+    /// Diffusion Model Value Type (7261) (1.2.840.10008.6.1.1060)
     pub const DIFFUSION_MODEL_VALUE_TYPE7261: &str = "1.2.840.10008.6.1.1060";
+    /// Diffusion Tractography Algorithm Family (7262) (1.2.840.10008.6.1.1061)
     pub const DIFFUSION_TRACTOGRAPHY_ALGORITHM_FAMILY7262: &str = "1.2.840.10008.6.1.1061";
+    /// Diffusion Tractography Measurement Type (7263) (1.2.840.10008.6.1.1062)
     pub const DIFFUSION_TRACTOGRAPHY_MEASUREMENT_TYPE7263: &str = "1.2.840.10008.6.1.1062";
+    /// Research Animal Source Registry (7490) (1.2.840.10008.6.1.1063)
     pub const RESEARCH_ANIMAL_SOURCE_REGISTRY7490: &str = "1.2.840.10008.6.1.1063";
+    /// Yes-No Only (231) (1.2.840.10008.6.1.1064)
     pub const YES_NO_ONLY231: &str = "1.2.840.10008.6.1.1064";
+    /// Biosafety Level (601) (1.2.840.10008.6.1.1065)
     pub const BIOSAFETY_LEVEL601: &str = "1.2.840.10008.6.1.1065";
+    /// Biosafety Control Reason (602) (1.2.840.10008.6.1.1066)
     pub const BIOSAFETY_CONTROL_REASON602: &str = "1.2.840.10008.6.1.1066";
+    /// Sex - Male Female or Both (7457) (1.2.840.10008.6.1.1067)
     pub const SEX_MALE_FEMALE_OR_BOTH7457: &str = "1.2.840.10008.6.1.1067";
+    /// Animal Room Type (603) (1.2.840.10008.6.1.1068)
     pub const ANIMAL_ROOM_TYPE603: &str = "1.2.840.10008.6.1.1068";
+    /// Device Reuse (604) (1.2.840.10008.6.1.1069)
     pub const DEVICE_REUSE604: &str = "1.2.840.10008.6.1.1069";
+    /// Animal Bedding Material (605) (1.2.840.10008.6.1.1070)
     pub const ANIMAL_BEDDING_MATERIAL605: &str = "1.2.840.10008.6.1.1070";
+    /// Animal Shelter Type (606) (1.2.840.10008.6.1.1071)
     pub const ANIMAL_SHELTER_TYPE606: &str = "1.2.840.10008.6.1.1071";
+    /// Animal Feed Type (607) (1.2.840.10008.6.1.1072)
     pub const ANIMAL_FEED_TYPE607: &str = "1.2.840.10008.6.1.1072";
+    /// Animal Feed Source (608) (1.2.840.10008.6.1.1073)
     pub const ANIMAL_FEED_SOURCE608: &str = "1.2.840.10008.6.1.1073";
+    /// Animal Feeding Method (609) (1.2.840.10008.6.1.1074)
     pub const ANIMAL_FEEDING_METHOD609: &str = "1.2.840.10008.6.1.1074";
+    /// Water Type (610) (1.2.840.10008.6.1.1075)
     pub const WATER_TYPE610: &str = "1.2.840.10008.6.1.1075";
+    /// Anesthesia Category Code Type for Small Animal Anesthesia (611) (1.2.840.10008.6.1.1076)
     pub const ANESTHESIA_CATEGORY_CODE_TYPE_FOR_SMALL_ANIMAL_ANESTHESIA611: &str = "1.2.840.10008.6.1.1076";
+    /// Anesthesia Category Code Type from Anesthesia Quality Initiative (612) (1.2.840.10008.6.1.1077)
     pub const ANESTHESIA_CATEGORY_CODE_TYPE_FROM_ANESTHESIA_QUALITY_INITIATIVE612: &str = "1.2.840.10008.6.1.1077";
+    /// Anesthesia Induction Code Type for Small Animal Anesthesia (613) (1.2.840.10008.6.1.1078)
     pub const ANESTHESIA_INDUCTION_CODE_TYPE_FOR_SMALL_ANIMAL_ANESTHESIA613: &str = "1.2.840.10008.6.1.1078";
+    /// Anesthesia Induction Code Type from Anesthesia Quality Initiative (614) (1.2.840.10008.6.1.1079)
     pub const ANESTHESIA_INDUCTION_CODE_TYPE_FROM_ANESTHESIA_QUALITY_INITIATIVE614: &str = "1.2.840.10008.6.1.1079";
+    /// Anesthesia Maintenance Code Type for Small Animal Anesthesia (615) (1.2.840.10008.6.1.1080)
     pub const ANESTHESIA_MAINTENANCE_CODE_TYPE_FOR_SMALL_ANIMAL_ANESTHESIA615: &str = "1.2.840.10008.6.1.1080";
+    /// Anesthesia Maintenance Code Type from Anesthesia Quality Initiative (616) (1.2.840.10008.6.1.1081)
     pub const ANESTHESIA_MAINTENANCE_CODE_TYPE_FROM_ANESTHESIA_QUALITY_INITIATIVE616: &str = "1.2.840.10008.6.1.1081";
+    /// Airway Management Method Code Type for Small Animal Anesthesia (617) (1.2.840.10008.6.1.1082)
     pub const AIRWAY_MANAGEMENT_METHOD_CODE_TYPE_FOR_SMALL_ANIMAL_ANESTHESIA617: &str = "1.2.840.10008.6.1.1082";
+    /// Airway Management Method Code Type from Anesthesia Quality Initiative (618) (1.2.840.10008.6.1.1083)
     pub const AIRWAY_MANAGEMENT_METHOD_CODE_TYPE_FROM_ANESTHESIA_QUALITY_INITIATIVE618: &str = "1.2.840.10008.6.1.1083";
+    /// Airway Management Sub-Method Code Type for Small Animal Anesthesia (619) (1.2.840.10008.6.1.1084)
     pub const AIRWAY_MANAGEMENT_SUB_METHOD_CODE_TYPE_FOR_SMALL_ANIMAL_ANESTHESIA619: &str = "1.2.840.10008.6.1.1084";
+    /// Airway Management Sub-Method Code Type from Anesthesia Quality Initiative (620) (1.2.840.10008.6.1.1085)
     pub const AIRWAY_MANAGEMENT_SUB_METHOD_CODE_TYPE_FROM_ANESTHESIA_QUALITY_INITIATIVE620: &str = "1.2.840.10008.6.1.1085";
+    /// Medication Type for Small Animal Anesthesia (621) (1.2.840.10008.6.1.1086)
     pub const MEDICATION_TYPE_FOR_SMALL_ANIMAL_ANESTHESIA621: &str = "1.2.840.10008.6.1.1086";
+    /// Medication Type Code Type from Anesthesia Quality Initiative (622) (1.2.840.10008.6.1.1087)
     pub const MEDICATION_TYPE_CODE_TYPE_FROM_ANESTHESIA_QUALITY_INITIATIVE622: &str = "1.2.840.10008.6.1.1087";
+    /// Medication for Small Animal Anesthesia (623) (1.2.840.10008.6.1.1088)
     pub const MEDICATION_FOR_SMALL_ANIMAL_ANESTHESIA623: &str = "1.2.840.10008.6.1.1088";
+    /// Inhalational Anesthesia Agent for Small Animal Anesthesia (624) (1.2.840.10008.6.1.1089)
     pub const INHALATIONAL_ANESTHESIA_AGENT_FOR_SMALL_ANIMAL_ANESTHESIA624: &str = "1.2.840.10008.6.1.1089";
+    /// Injectable Anesthesia Agent for Small Animal Anesthesia (625) (1.2.840.10008.6.1.1090)
     pub const INJECTABLE_ANESTHESIA_AGENT_FOR_SMALL_ANIMAL_ANESTHESIA625: &str = "1.2.840.10008.6.1.1090";
+    /// Premedication Agent for Small Animal Anesthesia (626) (1.2.840.10008.6.1.1091)
     pub const PREMEDICATION_AGENT_FOR_SMALL_ANIMAL_ANESTHESIA626: &str = "1.2.840.10008.6.1.1091";
+    /// Neuromuscular Blocking Agent for Small Animal Anesthesia (627) (1.2.840.10008.6.1.1092)
     pub const NEUROMUSCULAR_BLOCKING_AGENT_FOR_SMALL_ANIMAL_ANESTHESIA627: &str = "1.2.840.10008.6.1.1092";
+    /// Ancillary Medications for Small Animal Anesthesia (628) (1.2.840.10008.6.1.1093)
     pub const ANCILLARY_MEDICATIONS_FOR_SMALL_ANIMAL_ANESTHESIA628: &str = "1.2.840.10008.6.1.1093";
+    /// Carrier Gases for Small Animal Anesthesia (629) (1.2.840.10008.6.1.1094)
     pub const CARRIER_GASES_FOR_SMALL_ANIMAL_ANESTHESIA629: &str = "1.2.840.10008.6.1.1094";
+    /// Local Anesthetics for Small Animal Anesthesia (630) (1.2.840.10008.6.1.1095)
     pub const LOCAL_ANESTHETICS_FOR_SMALL_ANIMAL_ANESTHESIA630: &str = "1.2.840.10008.6.1.1095";
+    /// Procedure Phase Requiring Anesthesia (631) (1.2.840.10008.6.1.1096)
     pub const PROCEDURE_PHASE_REQUIRING_ANESTHESIA631: &str = "1.2.840.10008.6.1.1096";
+    /// Surgical Procedure Phase Requiring Anesthesia (632) (1.2.840.10008.6.1.1097)
     pub const SURGICAL_PROCEDURE_PHASE_REQUIRING_ANESTHESIA632: &str = "1.2.840.10008.6.1.1097";
+    /// Phase of Imaging Procedure Requiring Anesthesia (Retired) (633) (1.2.840.10008.6.1.1098)
     pub const PHASE_OF_IMAGING_PROCEDURE_REQUIRING_ANESTHESIA633_RETIRED: &str = "1.2.840.10008.6.1.1098";
+    /// Animal Handling Phase (634) (1.2.840.10008.6.1.1099)
     pub const ANIMAL_HANDLING_PHASE634: &str = "1.2.840.10008.6.1.1099";
+    /// Heating Method (635) (1.2.840.10008.6.1.1100)
     pub const HEATING_METHOD635: &str = "1.2.840.10008.6.1.1100";
+    /// Temperature Sensor Device Component Type for Small Animal Procedure (636) (1.2.840.10008.6.1.1101)
     pub const TEMPERATURE_SENSOR_DEVICE_COMPONENT_TYPE_FOR_SMALL_ANIMAL_PROCEDURE636: &str = "1.2.840.10008.6.1.1101";
+    /// Exogenous Substance Type (637) (1.2.840.10008.6.1.1102)
     pub const EXOGENOUS_SUBSTANCE_TYPE637: &str = "1.2.840.10008.6.1.1102";
+    /// Exogenous Substance (638) (1.2.840.10008.6.1.1103)
     pub const EXOGENOUS_SUBSTANCE638: &str = "1.2.840.10008.6.1.1103";
+    /// Tumor Graft Histologic Type (639) (1.2.840.10008.6.1.1104)
     pub const TUMOR_GRAFT_HISTOLOGIC_TYPE639: &str = "1.2.840.10008.6.1.1104";
+    /// Fibril (640) (1.2.840.10008.6.1.1105)
     pub const FIBRIL640: &str = "1.2.840.10008.6.1.1105";
+    /// Virus (641) (1.2.840.10008.6.1.1106)
     pub const VIRUS641: &str = "1.2.840.10008.6.1.1106";
+    /// Cytokine (642) (1.2.840.10008.6.1.1107)
     pub const CYTOKINE642: &str = "1.2.840.10008.6.1.1107";
+    /// Toxin (643) (1.2.840.10008.6.1.1108)
     pub const TOXIN643: &str = "1.2.840.10008.6.1.1108";
+    /// Exogenous Substance Administration Site (644) (1.2.840.10008.6.1.1109)
     pub const EXOGENOUS_SUBSTANCE_ADMINISTRATION_SITE644: &str = "1.2.840.10008.6.1.1109";
+    /// Exogenous Substance Origin Tissue (645) (1.2.840.10008.6.1.1110)
     pub const EXOGENOUS_SUBSTANCE_ORIGIN_TISSUE645: &str = "1.2.840.10008.6.1.1110";
+    /// Preclinical Small Animal Imaging Procedure (646) (1.2.840.10008.6.1.1111)
     pub const PRECLINICAL_SMALL_ANIMAL_IMAGING_PROCEDURE646: &str = "1.2.840.10008.6.1.1111";
+    /// Position Reference Indicator for Frame of Reference (647) (1.2.840.10008.6.1.1112)
     pub const POSITION_REFERENCE_INDICATOR_FOR_FRAME_OF_REFERENCE647: &str = "1.2.840.10008.6.1.1112";
+    /// Present-Absent Only (241) (1.2.840.10008.6.1.1113)
     pub const PRESENT_ABSENT_ONLY241: &str = "1.2.840.10008.6.1.1113";
+    /// Water Equivalent Diameter Method (10024) (1.2.840.10008.6.1.1114)
     pub const WATER_EQUIVALENT_DIAMETER_METHOD10024: &str = "1.2.840.10008.6.1.1114";
+    /// Radiotherapy Purpose of Reference (7022) (1.2.840.10008.6.1.1115)
     pub const RADIOTHERAPY_PURPOSE_OF_REFERENCE7022: &str = "1.2.840.10008.6.1.1115";
+    /// Content Assessment Type (701) (1.2.840.10008.6.1.1116)
     pub const CONTENT_ASSESSMENT_TYPE701: &str = "1.2.840.10008.6.1.1116";
+    /// RT Content Assessment Type (702) (1.2.840.10008.6.1.1117)
     pub const RT_CONTENT_ASSESSMENT_TYPE702: &str = "1.2.840.10008.6.1.1117";
+    /// Assessment Basis (703) (1.2.840.10008.6.1.1118)
     pub const ASSESSMENT_BASIS703: &str = "1.2.840.10008.6.1.1118";
+    /// Reader Specialty (7449) (1.2.840.10008.6.1.1119)
     pub const READER_SPECIALTY7449: &str = "1.2.840.10008.6.1.1119";
+    /// Requested Report Type (9233) (1.2.840.10008.6.1.1120)
     pub const REQUESTED_REPORT_TYPE9233: &str = "1.2.840.10008.6.1.1120";
+    /// CT Transverse Plane Reference Basis (1000) (1.2.840.10008.6.1.1121)
     pub const CT_TRANSVERSE_PLANE_REFERENCE_BASIS1000: &str = "1.2.840.10008.6.1.1121";
+    /// Anatomical Reference Basis (1001) (1.2.840.10008.6.1.1122)
     pub const ANATOMICAL_REFERENCE_BASIS1001: &str = "1.2.840.10008.6.1.1122";
+    /// Anatomical Reference Basis - Head (1002) (1.2.840.10008.6.1.1123)
     pub const ANATOMICAL_REFERENCE_BASIS_HEAD1002: &str = "1.2.840.10008.6.1.1123";
+    /// Anatomical Reference Basis - Spine (1003) (1.2.840.10008.6.1.1124)
     pub const ANATOMICAL_REFERENCE_BASIS_SPINE1003: &str = "1.2.840.10008.6.1.1124";
+    /// Anatomical Reference Basis - Chest (1004) (1.2.840.10008.6.1.1125)
     pub const ANATOMICAL_REFERENCE_BASIS_CHEST1004: &str = "1.2.840.10008.6.1.1125";
+    /// Anatomical Reference Basis - Abdomen/Pelvis (1005) (1.2.840.10008.6.1.1126)
     pub const ANATOMICAL_REFERENCE_BASIS_ABDOMEN_PELVIS1005: &str = "1.2.840.10008.6.1.1126";
+    /// Anatomical Reference Basis - Extremity (1006) (1.2.840.10008.6.1.1127)
     pub const ANATOMICAL_REFERENCE_BASIS_EXTREMITY1006: &str = "1.2.840.10008.6.1.1127";
+    /// Reference Geometry - Plane (1010) (1.2.840.10008.6.1.1128)
     pub const REFERENCE_GEOMETRY_PLANE1010: &str = "1.2.840.10008.6.1.1128";
+    /// Reference Geometry - Point (1011) (1.2.840.10008.6.1.1129)
     pub const REFERENCE_GEOMETRY_POINT1011: &str = "1.2.840.10008.6.1.1129";
+    /// Patient Alignment Method (1015) (1.2.840.10008.6.1.1130)
     pub const PATIENT_ALIGNMENT_METHOD1015: &str = "1.2.840.10008.6.1.1130";
+    /// Contraindications For CT Imaging (1200) (1.2.840.10008.6.1.1131)
     pub const CONTRAINDICATIONS_FOR_CT_IMAGING1200: &str = "1.2.840.10008.6.1.1131";
+    /// Fiducial Category (7110) (1.2.840.10008.6.1.1132)
     pub const FIDUCIAL_CATEGORY7110: &str = "1.2.840.10008.6.1.1132";
+    /// Fiducial (7111) (1.2.840.10008.6.1.1133)
     pub const FIDUCIAL7111: &str = "1.2.840.10008.6.1.1133";
+    /// Non-Image Source Instance Purpose of Reference (7013) (1.2.840.10008.6.1.1134)
     pub const NON_IMAGE_SOURCE_INSTANCE_PURPOSE_OF_REFERENCE7013: &str = "1.2.840.10008.6.1.1134";
+    /// RT Process Output (7023) (1.2.840.10008.6.1.1135)
     pub const RT_PROCESS_OUTPUT7023: &str = "1.2.840.10008.6.1.1135";
+    /// RT Process Input (7024) (1.2.840.10008.6.1.1136)
     pub const RT_PROCESS_INPUT7024: &str = "1.2.840.10008.6.1.1136";
+    /// RT Process Input Used (7025) (1.2.840.10008.6.1.1137)
     pub const RT_PROCESS_INPUT_USED7025: &str = "1.2.840.10008.6.1.1137";
+    /// Prostate Anatomy (6300) (1.2.840.10008.6.1.1138)
     pub const PROSTATE_ANATOMY6300: &str = "1.2.840.10008.6.1.1138";
+    /// Prostate Sector Anatomy from PI-RADS v2 (6301) (1.2.840.10008.6.1.1139)
     pub const PROSTATE_SECTOR_ANATOMY_FROM_PIRADSV26301: &str = "1.2.840.10008.6.1.1139";
+    /// Prostate Sector Anatomy from European Concensus 16 Sector (Minimal) Model (6302) (1.2.840.10008.6.1.1140)
     pub const PROSTATE_SECTOR_ANATOMY_FROM_EUROPEAN_CONCENSUS16_SECTOR_MINIMAL_MODEL6302: &str = "1.2.840.10008.6.1.1140";
+    /// Prostate Sector Anatomy from European Concensus 27 Sector (Optimal) Model (6303) (1.2.840.10008.6.1.1141)
     pub const PROSTATE_SECTOR_ANATOMY_FROM_EUROPEAN_CONCENSUS27_SECTOR_OPTIMAL_MODEL6303: &str = "1.2.840.10008.6.1.1141";
+    /// Measurement Selection Reason (12301) (1.2.840.10008.6.1.1142)
     pub const MEASUREMENT_SELECTION_REASON12301: &str = "1.2.840.10008.6.1.1142";
+    /// Echo Finding Observation Type (12302) (1.2.840.10008.6.1.1143)
     pub const ECHO_FINDING_OBSERVATION_TYPE12302: &str = "1.2.840.10008.6.1.1143";
+    /// Echo Measurement Type (12303) (1.2.840.10008.6.1.1144)
     pub const ECHO_MEASUREMENT_TYPE12303: &str = "1.2.840.10008.6.1.1144";
+    /// Cardiovascular Measured Property (12304) (1.2.840.10008.6.1.1145)
     pub const CARDIOVASCULAR_MEASURED_PROPERTY12304: &str = "1.2.840.10008.6.1.1145";
+    /// Basic Echo Anatomic Site (12305) (1.2.840.10008.6.1.1146)
     pub const BASIC_ECHO_ANATOMIC_SITE12305: &str = "1.2.840.10008.6.1.1146";
+    /// Echo Flow Direction (12306) (1.2.840.10008.6.1.1147)
     pub const ECHO_FLOW_DIRECTION12306: &str = "1.2.840.10008.6.1.1147";
+    /// Cardiac Phase and Time Point (12307) (1.2.840.10008.6.1.1148)
     pub const CARDIAC_PHASE_AND_TIME_POINT12307: &str = "1.2.840.10008.6.1.1148";
+    /// Core Echo Measurement (12300) (1.2.840.10008.6.1.1149)
     pub const CORE_ECHO_MEASUREMENT12300: &str = "1.2.840.10008.6.1.1149";
+    /// OCT-A Processing Algorithm Family (4270) (1.2.840.10008.6.1.1150)
     pub const OCTA_PROCESSING_ALGORITHM_FAMILY4270: &str = "1.2.840.10008.6.1.1150";
+    /// En Face Image Type (4271) (1.2.840.10008.6.1.1151)
     pub const EN_FACE_IMAGE_TYPE4271: &str = "1.2.840.10008.6.1.1151";
+    /// OPT Scan Pattern Type (4272) (1.2.840.10008.6.1.1152)
     pub const OPT_SCAN_PATTERN_TYPE4272: &str = "1.2.840.10008.6.1.1152";
+    /// Retinal Segmentation Surface (4273) (1.2.840.10008.6.1.1153)
     pub const RETINAL_SEGMENTATION_SURFACE4273: &str = "1.2.840.10008.6.1.1153";
+    /// Organ for Radiation Dose Estimate (10060) (1.2.840.10008.6.1.1154)
     pub const ORGAN_FOR_RADIATION_DOSE_ESTIMATE10060: &str = "1.2.840.10008.6.1.1154";
+    /// Absorbed Radiation Dose Type (10061) (1.2.840.10008.6.1.1155)
     pub const ABSORBED_RADIATION_DOSE_TYPE10061: &str = "1.2.840.10008.6.1.1155";
+    /// Equivalent Radiation Dose Type (10062) (1.2.840.10008.6.1.1156)
     pub const EQUIVALENT_RADIATION_DOSE_TYPE10062: &str = "1.2.840.10008.6.1.1156";
+    /// Radiation Dose Estimate Distribution Representation (10063) (1.2.840.10008.6.1.1157)
     pub const RADIATION_DOSE_ESTIMATE_DISTRIBUTION_REPRESENTATION10063: &str = "1.2.840.10008.6.1.1157";
+    /// Patient Model Type (10064) (1.2.840.10008.6.1.1158)
     pub const PATIENT_MODEL_TYPE10064: &str = "1.2.840.10008.6.1.1158";
+    /// Radiation Transport Model Type (10065) (1.2.840.10008.6.1.1159)
     pub const RADIATION_TRANSPORT_MODEL_TYPE10065: &str = "1.2.840.10008.6.1.1159";
+    /// Attenuator Category (10066) (1.2.840.10008.6.1.1160)
     pub const ATTENUATOR_CATEGORY10066: &str = "1.2.840.10008.6.1.1160";
+    /// Radiation Attenuator Material (10067) (1.2.840.10008.6.1.1161)
     pub const RADIATION_ATTENUATOR_MATERIAL10067: &str = "1.2.840.10008.6.1.1161";
+    /// Estimate Method Type (10068) (1.2.840.10008.6.1.1162)
     pub const ESTIMATE_METHOD_TYPE10068: &str = "1.2.840.10008.6.1.1162";
+    /// Radiation Dose Estimate Parameter (10069) (1.2.840.10008.6.1.1163)
     pub const RADIATION_DOSE_ESTIMATE_PARAMETER10069: &str = "1.2.840.10008.6.1.1163";
+    /// Radiation Dose Type (10070) (1.2.840.10008.6.1.1164)
     pub const RADIATION_DOSE_TYPE10070: &str = "1.2.840.10008.6.1.1164";
+    /// MR Diffusion Component Semantic (7270) (1.2.840.10008.6.1.1165)
     pub const MR_DIFFUSION_COMPONENT_SEMANTIC7270: &str = "1.2.840.10008.6.1.1165";
+    /// MR Diffusion Anisotropy Index (7271) (1.2.840.10008.6.1.1166)
     pub const MR_DIFFUSION_ANISOTROPY_INDEX7271: &str = "1.2.840.10008.6.1.1166";
+    /// MR Diffusion Model Parameter (7272) (1.2.840.10008.6.1.1167)
     pub const MR_DIFFUSION_MODEL_PARAMETER7272: &str = "1.2.840.10008.6.1.1167";
+    /// MR Diffusion Model (7273) (1.2.840.10008.6.1.1168)
     pub const MR_DIFFUSION_MODEL7273: &str = "1.2.840.10008.6.1.1168";
+    /// MR Diffusion Model Fitting Method (7274) (1.2.840.10008.6.1.1169)
     pub const MR_DIFFUSION_MODEL_FITTING_METHOD7274: &str = "1.2.840.10008.6.1.1169";
+    /// MR Diffusion Model Specific Method (7275) (1.2.840.10008.6.1.1170)
     pub const MR_DIFFUSION_MODEL_SPECIFIC_METHOD7275: &str = "1.2.840.10008.6.1.1170";
+    /// MR Diffusion Model Input (7276) (1.2.840.10008.6.1.1171)
     pub const MR_DIFFUSION_MODEL_INPUT7276: &str = "1.2.840.10008.6.1.1171";
+    /// Diffusion Rate Area Over Time Unit (7277) (1.2.840.10008.6.1.1172)
     pub const DIFFUSION_RATE_AREA_OVER_TIME_UNIT7277: &str = "1.2.840.10008.6.1.1172";
+    /// Pediatric Size Category (7039) (1.2.840.10008.6.1.1173)
     pub const PEDIATRIC_SIZE_CATEGORY7039: &str = "1.2.840.10008.6.1.1173";
+    /// Calcium Scoring Patient Size Category (7041) (1.2.840.10008.6.1.1174)
     pub const CALCIUM_SCORING_PATIENT_SIZE_CATEGORY7041: &str = "1.2.840.10008.6.1.1174";
+    /// Reason for Repeating Acquisition (10034) (1.2.840.10008.6.1.1175)
     pub const REASON_FOR_REPEATING_ACQUISITION10034: &str = "1.2.840.10008.6.1.1175";
+    /// Protocol Assertion (800) (1.2.840.10008.6.1.1176)
     pub const PROTOCOL_ASSERTION800: &str = "1.2.840.10008.6.1.1176";
+    /// Radiotherapeutic Dose Measurement Device (7026) (1.2.840.10008.6.1.1177)
     pub const RADIOTHERAPEUTIC_DOSE_MEASUREMENT_DEVICE7026: &str = "1.2.840.10008.6.1.1177";
+    /// Export Additional Information Document Title (7014) (1.2.840.10008.6.1.1178)
     pub const EXPORT_ADDITIONAL_INFORMATION_DOCUMENT_TITLE7014: &str = "1.2.840.10008.6.1.1178";
+    /// Export Delay Reason (7015) (1.2.840.10008.6.1.1179)
     pub const EXPORT_DELAY_REASON7015: &str = "1.2.840.10008.6.1.1179";
+    /// Level of Difficulty (7016) (1.2.840.10008.6.1.1180)
     pub const LEVEL_OF_DIFFICULTY7016: &str = "1.2.840.10008.6.1.1180";
+    /// Category of Teaching Material - Imaging (7017) (1.2.840.10008.6.1.1181)
     pub const CATEGORY_OF_TEACHING_MATERIAL_IMAGING7017: &str = "1.2.840.10008.6.1.1181";
+    /// Miscellaneous Document Title (7018) (1.2.840.10008.6.1.1182)
     pub const MISCELLANEOUS_DOCUMENT_TITLE7018: &str = "1.2.840.10008.6.1.1182";
+    /// Segmentation Non-Image Source Purpose of Reference (7019) (1.2.840.10008.6.1.1183)
     pub const SEGMENTATION_NON_IMAGE_SOURCE_PURPOSE_OF_REFERENCE7019: &str = "1.2.840.10008.6.1.1183";
+    /// Longitudinal Temporal Event Type (280) (1.2.840.10008.6.1.1184)
     pub const LONGITUDINAL_TEMPORAL_EVENT_TYPE280: &str = "1.2.840.10008.6.1.1184";
+    /// Non-lesion Object Type - Physical Object (6401) (1.2.840.10008.6.1.1185)
     pub const NON_LESION_OBJECT_TYPE_PHYSICAL_OBJECT6401: &str = "1.2.840.10008.6.1.1185";
+    /// Non-lesion Object Type - Substance (6402) (1.2.840.10008.6.1.1186)
     pub const NON_LESION_OBJECT_TYPE_SUBSTANCE6402: &str = "1.2.840.10008.6.1.1186";
+    /// Non-lesion Object Type - Tissue (6403) (1.2.840.10008.6.1.1187)
     pub const NON_LESION_OBJECT_TYPE_TISSUE6403: &str = "1.2.840.10008.6.1.1187";
+    /// Chest Non-lesion Object Type - Physical Object (6404) (1.2.840.10008.6.1.1188)
     pub const CHEST_NON_LESION_OBJECT_TYPE_PHYSICAL_OBJECT6404: &str = "1.2.840.10008.6.1.1188";
+    /// Chest Non-lesion Object Type - Tissue (6405) (1.2.840.10008.6.1.1189)
     pub const CHEST_NON_LESION_OBJECT_TYPE_TISSUE6405: &str = "1.2.840.10008.6.1.1189";
+    /// Tissue Segmentation Property Type (7191) (1.2.840.10008.6.1.1190)
     pub const TISSUE_SEGMENTATION_PROPERTY_TYPE7191: &str = "1.2.840.10008.6.1.1190";
+    /// Anatomical Structure Segmentation Property Type (7192) (1.2.840.10008.6.1.1191)
     pub const ANATOMICAL_STRUCTURE_SEGMENTATION_PROPERTY_TYPE7192: &str = "1.2.840.10008.6.1.1191";
+    /// Physical Object Segmentation Property Type (7193) (1.2.840.10008.6.1.1192)
     pub const PHYSICAL_OBJECT_SEGMENTATION_PROPERTY_TYPE7193: &str = "1.2.840.10008.6.1.1192";
+    /// Morphologically Abnormal Structure Segmentation Property Type (7194) (1.2.840.10008.6.1.1193)
     pub const MORPHOLOGICALLY_ABNORMAL_STRUCTURE_SEGMENTATION_PROPERTY_TYPE7194: &str = "1.2.840.10008.6.1.1193";
+    /// Function Segmentation Property Type (7195) (1.2.840.10008.6.1.1194)
     pub const FUNCTION_SEGMENTATION_PROPERTY_TYPE7195: &str = "1.2.840.10008.6.1.1194";
+    /// Spatial and Relational Concept Segmentation Property Type (7196) (1.2.840.10008.6.1.1195)
     pub const SPATIAL_AND_RELATIONAL_CONCEPT_SEGMENTATION_PROPERTY_TYPE7196: &str = "1.2.840.10008.6.1.1195";
+    /// Body Substance Segmentation Property Type (7197) (1.2.840.10008.6.1.1196)
     pub const BODY_SUBSTANCE_SEGMENTATION_PROPERTY_TYPE7197: &str = "1.2.840.10008.6.1.1196";
+    /// Substance Segmentation Property Type (7198) (1.2.840.10008.6.1.1197)
     pub const SUBSTANCE_SEGMENTATION_PROPERTY_TYPE7198: &str = "1.2.840.10008.6.1.1197";
+    /// Interpretation Request Discontinuation Reason (9303) (1.2.840.10008.6.1.1198)
     pub const INTERPRETATION_REQUEST_DISCONTINUATION_REASON9303: &str = "1.2.840.10008.6.1.1198";
+    /// Gray Level Run Length Based Feature (7475) (1.2.840.10008.6.1.1199)
     pub const GRAY_LEVEL_RUN_LENGTH_BASED_FEATURE7475: &str = "1.2.840.10008.6.1.1199";
+    /// Gray Level Size Zone Based Feature (7476) (1.2.840.10008.6.1.1200)
     pub const GRAY_LEVEL_SIZE_ZONE_BASED_FEATURE7476: &str = "1.2.840.10008.6.1.1200";
+    /// Encapsulated Document Source Purpose of Reference (7060) (1.2.840.10008.6.1.1201)
     pub const ENCAPSULATED_DOCUMENT_SOURCE_PURPOSE_OF_REFERENCE7060: &str = "1.2.840.10008.6.1.1201";
+    /// Model Document Title (7061) (1.2.840.10008.6.1.1202)
     pub const MODEL_DOCUMENT_TITLE7061: &str = "1.2.840.10008.6.1.1202";
+    /// Purpose of Reference to Predecessor 3D Model (7062) (1.2.840.10008.6.1.1203)
     pub const PURPOSE_OF_REFERENCE_TO_PREDECESSOR3_D_MODEL7062: &str = "1.2.840.10008.6.1.1203";
+    /// Model Scale Unit (7063) (1.2.840.10008.6.1.1204)
     pub const MODEL_SCALE_UNIT7063: &str = "1.2.840.10008.6.1.1204";
+    /// Model Usage (7064) (1.2.840.10008.6.1.1205)
     pub const MODEL_USAGE7064: &str = "1.2.840.10008.6.1.1205";
+    /// Radiation Dose Unit (10071) (1.2.840.10008.6.1.1206)
     pub const RADIATION_DOSE_UNIT10071: &str = "1.2.840.10008.6.1.1206";
+    /// Radiotherapy Fiducial (7112) (1.2.840.10008.6.1.1207)
     pub const RADIOTHERAPY_FIDUCIAL7112: &str = "1.2.840.10008.6.1.1207";
+    /// Multi-energy Relevant Material (300) (1.2.840.10008.6.1.1208)
     pub const MULTI_ENERGY_RELEVANT_MATERIAL300: &str = "1.2.840.10008.6.1.1208";
+    /// Multi-energy Material Unit (301) (1.2.840.10008.6.1.1209)
     pub const MULTI_ENERGY_MATERIAL_UNIT301: &str = "1.2.840.10008.6.1.1209";
+    /// Dosimetric Objective Type (9500) (1.2.840.10008.6.1.1210)
     pub const DOSIMETRIC_OBJECTIVE_TYPE9500: &str = "1.2.840.10008.6.1.1210";
+    /// Prescription Anatomy Category (9501) (1.2.840.10008.6.1.1211)
     pub const PRESCRIPTION_ANATOMY_CATEGORY9501: &str = "1.2.840.10008.6.1.1211";
+    /// RT Segment Annotation Category (9502) (1.2.840.10008.6.1.1212)
     pub const RT_SEGMENT_ANNOTATION_CATEGORY9502: &str = "1.2.840.10008.6.1.1212";
+    /// Radiotherapy Therapeutic Role Category (9503) (1.2.840.10008.6.1.1213)
     pub const RADIOTHERAPY_THERAPEUTIC_ROLE_CATEGORY9503: &str = "1.2.840.10008.6.1.1213";
+    /// RT Geometric Information (9504) (1.2.840.10008.6.1.1214)
     pub const RT_GEOMETRIC_INFORMATION9504: &str = "1.2.840.10008.6.1.1214";
+    /// Fixation or Positioning Device (9505) (1.2.840.10008.6.1.1215)
     pub const FIXATION_OR_POSITIONING_DEVICE9505: &str = "1.2.840.10008.6.1.1215";
+    /// Brachytherapy Device (9506) (1.2.840.10008.6.1.1216)
     pub const BRACHYTHERAPY_DEVICE9506: &str = "1.2.840.10008.6.1.1216";
+    /// External Body Model (9507) (1.2.840.10008.6.1.1217)
     pub const EXTERNAL_BODY_MODEL9507: &str = "1.2.840.10008.6.1.1217";
+    /// Non-specific Volume (9508) (1.2.840.10008.6.1.1218)
     pub const NON_SPECIFIC_VOLUME9508: &str = "1.2.840.10008.6.1.1218";
+    /// Purpose of Reference For RT Physician Intent Input (9509) (1.2.840.10008.6.1.1219)
     pub const PURPOSE_OF_REFERENCE_FOR_RT_PHYSICIAN_INTENT_INPUT9509: &str = "1.2.840.10008.6.1.1219";
+    /// Purpose of Reference For RT Treatment Planning Input (9510) (1.2.840.10008.6.1.1220)
     pub const PURPOSE_OF_REFERENCE_FOR_RT_TREATMENT_PLANNING_INPUT9510: &str = "1.2.840.10008.6.1.1220";
+    /// General External Radiotherapy Procedure Technique (9511) (1.2.840.10008.6.1.1221)
     pub const GENERAL_EXTERNAL_RADIOTHERAPY_PROCEDURE_TECHNIQUE9511: &str = "1.2.840.10008.6.1.1221";
+    /// Tomotherapeutic Radiotherapy Procedure Technique (9512) (1.2.840.10008.6.1.1222)
     pub const TOMOTHERAPEUTIC_RADIOTHERAPY_PROCEDURE_TECHNIQUE9512: &str = "1.2.840.10008.6.1.1222";
+    /// Fixation Device (9513) (1.2.840.10008.6.1.1223)
     pub const FIXATION_DEVICE9513: &str = "1.2.840.10008.6.1.1223";
+    /// Anatomical Structure For Radiotherapy (9514) (1.2.840.10008.6.1.1224)
     pub const ANATOMICAL_STRUCTURE_FOR_RADIOTHERAPY9514: &str = "1.2.840.10008.6.1.1224";
+    /// RT Patient Support Device (9515) (1.2.840.10008.6.1.1225)
     pub const RT_PATIENT_SUPPORT_DEVICE9515: &str = "1.2.840.10008.6.1.1225";
+    /// Radiotherapy Bolus Device Type (9516) (1.2.840.10008.6.1.1226)
     pub const RADIOTHERAPY_BOLUS_DEVICE_TYPE9516: &str = "1.2.840.10008.6.1.1226";
+    /// Radiotherapy Block Device Type (9517) (1.2.840.10008.6.1.1227)
     pub const RADIOTHERAPY_BLOCK_DEVICE_TYPE9517: &str = "1.2.840.10008.6.1.1227";
+    /// Radiotherapy Accessory No-slot Holder Device Type (9518) (1.2.840.10008.6.1.1228)
     pub const RADIOTHERAPY_ACCESSORY_NO_SLOT_HOLDER_DEVICE_TYPE9518: &str = "1.2.840.10008.6.1.1228";
+    /// Radiotherapy Accessory Slot Holder Device Type (9519) (1.2.840.10008.6.1.1229)
     pub const RADIOTHERAPY_ACCESSORY_SLOT_HOLDER_DEVICE_TYPE9519: &str = "1.2.840.10008.6.1.1229";
+    /// Segmented RT Accessory Device (9520) (1.2.840.10008.6.1.1230)
     pub const SEGMENTED_RT_ACCESSORY_DEVICE9520: &str = "1.2.840.10008.6.1.1230";
+    /// Radiotherapy Treatment Energy Unit (9521) (1.2.840.10008.6.1.1231)
     pub const RADIOTHERAPY_TREATMENT_ENERGY_UNIT9521: &str = "1.2.840.10008.6.1.1231";
+    /// Multi-source Radiotherapy Procedure Technique (9522) (1.2.840.10008.6.1.1232)
     pub const MULTI_SOURCE_RADIOTHERAPY_PROCEDURE_TECHNIQUE9522: &str = "1.2.840.10008.6.1.1232";
+    /// Robotic Radiotherapy Procedure Technique (9523) (1.2.840.10008.6.1.1233)
     pub const ROBOTIC_RADIOTHERAPY_PROCEDURE_TECHNIQUE9523: &str = "1.2.840.10008.6.1.1233";
+    /// Radiotherapy Procedure Technique (9524) (1.2.840.10008.6.1.1234)
     pub const RADIOTHERAPY_PROCEDURE_TECHNIQUE9524: &str = "1.2.840.10008.6.1.1234";
+    /// Radiation Therapy Particle (9525) (1.2.840.10008.6.1.1235)
     pub const RADIATION_THERAPY_PARTICLE9525: &str = "1.2.840.10008.6.1.1235";
+    /// Ion Therapy Particle (9526) (1.2.840.10008.6.1.1236)
     pub const ION_THERAPY_PARTICLE9526: &str = "1.2.840.10008.6.1.1236";
+    /// Teletherapy Isotope (9527) (1.2.840.10008.6.1.1237)
     pub const TELETHERAPY_ISOTOPE9527: &str = "1.2.840.10008.6.1.1237";
+    /// Brachytherapy Isotope (9528) (1.2.840.10008.6.1.1238)
     pub const BRACHYTHERAPY_ISOTOPE9528: &str = "1.2.840.10008.6.1.1238";
+    /// Single Dose Dosimetric Objective (9529) (1.2.840.10008.6.1.1239)
     pub const SINGLE_DOSE_DOSIMETRIC_OBJECTIVE9529: &str = "1.2.840.10008.6.1.1239";
+    /// Percentage and Dose Dosimetric Objective (9530) (1.2.840.10008.6.1.1240)
     pub const PERCENTAGE_AND_DOSE_DOSIMETRIC_OBJECTIVE9530: &str = "1.2.840.10008.6.1.1240";
+    /// Volume and Dose Dosimetric Objective (9531) (1.2.840.10008.6.1.1241)
     pub const VOLUME_AND_DOSE_DOSIMETRIC_OBJECTIVE9531: &str = "1.2.840.10008.6.1.1241";
+    /// No-Parameter Dosimetric Objective (9532) (1.2.840.10008.6.1.1242)
     pub const NO_PARAMETER_DOSIMETRIC_OBJECTIVE9532: &str = "1.2.840.10008.6.1.1242";
+    /// Delivery Time Structure (9533) (1.2.840.10008.6.1.1243)
     pub const DELIVERY_TIME_STRUCTURE9533: &str = "1.2.840.10008.6.1.1243";
+    /// Radiotherapy Target (9534) (1.2.840.10008.6.1.1244)
     pub const RADIOTHERAPY_TARGET9534: &str = "1.2.840.10008.6.1.1244";
+    /// Radiotherapy Dose Calculation Role (9535) (1.2.840.10008.6.1.1245)
     pub const RADIOTHERAPY_DOSE_CALCULATION_ROLE9535: &str = "1.2.840.10008.6.1.1245";
+    /// Radiotherapy Prescribing and Segmenting Person Role (9536) (1.2.840.10008.6.1.1246)
     pub const RADIOTHERAPY_PRESCRIBING_AND_SEGMENTING_PERSON_ROLE9536: &str = "1.2.840.10008.6.1.1246";
+    /// Effective Dose Calculation Method Category (9537) (1.2.840.10008.6.1.1247)
     pub const EFFECTIVE_DOSE_CALCULATION_METHOD_CATEGORY9537: &str = "1.2.840.10008.6.1.1247";
+    /// Radiation Transport-based Effective Dose Method Modifier (9538) (1.2.840.10008.6.1.1248)
     pub const RADIATION_TRANSPORT_BASED_EFFECTIVE_DOSE_METHOD_MODIFIER9538: &str = "1.2.840.10008.6.1.1248";
+    /// Fractionation-based Effective Dose Method Modifier (9539) (1.2.840.10008.6.1.1249)
     pub const FRACTIONATION_BASED_EFFECTIVE_DOSE_METHOD_MODIFIER9539: &str = "1.2.840.10008.6.1.1249";
+    /// Imaging Agent Administration Adverse Event (60) (1.2.840.10008.6.1.1250)
     pub const IMAGING_AGENT_ADMINISTRATION_ADVERSE_EVENT60: &str = "1.2.840.10008.6.1.1250";
+    /// Time Relative to Procedure (Retired) (61) (1.2.840.10008.6.1.1251)
     pub const TIME_RELATIVE_TO_PROCEDURE61_RETIRED: &str = "1.2.840.10008.6.1.1251";
+    /// Imaging Agent Administration Phase Type (62) (1.2.840.10008.6.1.1252)
     pub const IMAGING_AGENT_ADMINISTRATION_PHASE_TYPE62: &str = "1.2.840.10008.6.1.1252";
+    /// Imaging Agent Administration Mode (63) (1.2.840.10008.6.1.1253)
     pub const IMAGING_AGENT_ADMINISTRATION_MODE63: &str = "1.2.840.10008.6.1.1253";
+    /// Imaging Agent Administration Patient State (64) (1.2.840.10008.6.1.1254)
     pub const IMAGING_AGENT_ADMINISTRATION_PATIENT_STATE64: &str = "1.2.840.10008.6.1.1254";
+    /// Imaging Agent Administration Premedication (65) (1.2.840.10008.6.1.1255)
     pub const IMAGING_AGENT_ADMINISTRATION_PREMEDICATION65: &str = "1.2.840.10008.6.1.1255";
+    /// Imaging Agent Administration Medication (66) (1.2.840.10008.6.1.1256)
     pub const IMAGING_AGENT_ADMINISTRATION_MEDICATION66: &str = "1.2.840.10008.6.1.1256";
+    /// Imaging Agent Administration Completion Status (67) (1.2.840.10008.6.1.1257)
     pub const IMAGING_AGENT_ADMINISTRATION_COMPLETION_STATUS67: &str = "1.2.840.10008.6.1.1257";
+    /// Imaging Agent Administration Pharmaceutical Presentation Unit (68) (1.2.840.10008.6.1.1258)
     pub const IMAGING_AGENT_ADMINISTRATION_PHARMACEUTICAL_PRESENTATION_UNIT68: &str = "1.2.840.10008.6.1.1258";
+    /// Imaging Agent Administration Consumable (69) (1.2.840.10008.6.1.1259)
     pub const IMAGING_AGENT_ADMINISTRATION_CONSUMABLE69: &str = "1.2.840.10008.6.1.1259";
+    /// Flush (70) (1.2.840.10008.6.1.1260)
     pub const FLUSH70: &str = "1.2.840.10008.6.1.1260";
+    /// Imaging Agent Administration Injector Event Type (71) (1.2.840.10008.6.1.1261)
     pub const IMAGING_AGENT_ADMINISTRATION_INJECTOR_EVENT_TYPE71: &str = "1.2.840.10008.6.1.1261";
+    /// Imaging Agent Administration Step Type (72) (1.2.840.10008.6.1.1262)
     pub const IMAGING_AGENT_ADMINISTRATION_STEP_TYPE72: &str = "1.2.840.10008.6.1.1262";
+    /// Bolus Shaping Curve (73) (1.2.840.10008.6.1.1263)
     pub const BOLUS_SHAPING_CURVE73: &str = "1.2.840.10008.6.1.1263";
+    /// Imaging Agent Administration Consumable Catheter Type (74) (1.2.840.10008.6.1.1264)
     pub const IMAGING_AGENT_ADMINISTRATION_CONSUMABLE_CATHETER_TYPE74: &str = "1.2.840.10008.6.1.1264";
+    /// Low High or Equal (75) (1.2.840.10008.6.1.1265)
     pub const LOW_HIGH_OR_EQUAL75: &str = "1.2.840.10008.6.1.1265";
+    /// Premedication Type (76) (1.2.840.10008.6.1.1266)
     pub const PREMEDICATION_TYPE76: &str = "1.2.840.10008.6.1.1266";
+    /// Laterality with Median (245) (1.2.840.10008.6.1.1267)
     pub const LATERALITY_WITH_MEDIAN245: &str = "1.2.840.10008.6.1.1267";
+    /// Dermatology Anatomic Site (4029) (1.2.840.10008.6.1.1268)
     pub const DERMATOLOGY_ANATOMIC_SITE4029: &str = "1.2.840.10008.6.1.1268";
+    /// Quantitative Image Feature (218) (1.2.840.10008.6.1.1269)
     pub const QUANTITATIVE_IMAGE_FEATURE218: &str = "1.2.840.10008.6.1.1269";
+    /// Global Shape Descriptor (7477) (1.2.840.10008.6.1.1270)
     pub const GLOBAL_SHAPE_DESCRIPTOR7477: &str = "1.2.840.10008.6.1.1270";
+    /// Intensity Histogram Feature (7478) (1.2.840.10008.6.1.1271)
     pub const INTENSITY_HISTOGRAM_FEATURE7478: &str = "1.2.840.10008.6.1.1271";
+    /// Grey Level Distance Zone Based Feature (7479) (1.2.840.10008.6.1.1272)
     pub const GREY_LEVEL_DISTANCE_ZONE_BASED_FEATURE7479: &str = "1.2.840.10008.6.1.1272";
+    /// Neighbourhood Grey Tone Difference Based Feature (7500) (1.2.840.10008.6.1.1273)
     pub const NEIGHBOURHOOD_GREY_TONE_DIFFERENCE_BASED_FEATURE7500: &str = "1.2.840.10008.6.1.1273";
+    /// Neighbouring Grey Level Dependence Based Feature (7501) (1.2.840.10008.6.1.1274)
     pub const NEIGHBOURING_GREY_LEVEL_DEPENDENCE_BASED_FEATURE7501: &str = "1.2.840.10008.6.1.1274";
+    /// Cornea Measurement Method Descriptor (4242) (1.2.840.10008.6.1.1275)
     pub const CORNEA_MEASUREMENT_METHOD_DESCRIPTOR4242: &str = "1.2.840.10008.6.1.1275";
+    /// Segmented Radiotherapeutic Dose Measurement Device (7027) (1.2.840.10008.6.1.1276)
     pub const SEGMENTED_RADIOTHERAPEUTIC_DOSE_MEASUREMENT_DEVICE7027: &str = "1.2.840.10008.6.1.1276";
+    /// Clinical Course of Disease (6098) (1.2.840.10008.6.1.1277)
     pub const CLINICAL_COURSE_OF_DISEASE6098: &str = "1.2.840.10008.6.1.1277";
+    /// Racial Group (6099) (1.2.840.10008.6.1.1278)
     pub const RACIAL_GROUP6099: &str = "1.2.840.10008.6.1.1278";
+    /// Relative Laterality (246) (1.2.840.10008.6.1.1279)
     pub const RELATIVE_LATERALITY246: &str = "1.2.840.10008.6.1.1279";
+    /// Brain Lesion Segmentation Type With Necrosis (7168) (1.2.840.10008.6.1.1280)
     pub const BRAIN_LESION_SEGMENTATION_TYPE_WITH_NECROSIS7168: &str = "1.2.840.10008.6.1.1280";
+    /// Brain Lesion Segmentation Type Without Necrosis (7169) (1.2.840.10008.6.1.1281)
     pub const BRAIN_LESION_SEGMENTATION_TYPE_WITHOUT_NECROSIS7169: &str = "1.2.840.10008.6.1.1281";
+    /// Non-Acquisition Modality (32) (1.2.840.10008.6.1.1282)
     pub const NON_ACQUISITION_MODALITY32: &str = "1.2.840.10008.6.1.1282";
+    /// Modality (33) (1.2.840.10008.6.1.1283)
     pub const MODALITY33: &str = "1.2.840.10008.6.1.1283";
+    /// Laterality Left-Right Only (247) (1.2.840.10008.6.1.1284)
     pub const LATERALITY_LEFT_RIGHT_ONLY247: &str = "1.2.840.10008.6.1.1284";
+    /// Qualitative Evaluation Modifier Type (210) (1.2.840.10008.6.1.1285)
     pub const QUALITATIVE_EVALUATION_MODIFIER_TYPE210: &str = "1.2.840.10008.6.1.1285";
+    /// Qualitative Evaluation Modifier Value (211) (1.2.840.10008.6.1.1286)
     pub const QUALITATIVE_EVALUATION_MODIFIER_VALUE211: &str = "1.2.840.10008.6.1.1286";
+    /// Generic Anatomic Location Modifier (212) (1.2.840.10008.6.1.1287)
     pub const GENERIC_ANATOMIC_LOCATION_MODIFIER212: &str = "1.2.840.10008.6.1.1287";
+    /// Beam Limiting Device Type (9541) (1.2.840.10008.6.1.1288)
     pub const BEAM_LIMITING_DEVICE_TYPE9541: &str = "1.2.840.10008.6.1.1288";
+    /// Compensator Device Type (9542) (1.2.840.10008.6.1.1289)
     pub const COMPENSATOR_DEVICE_TYPE9542: &str = "1.2.840.10008.6.1.1289";
+    /// Radiotherapy Treatment Machine Mode (9543) (1.2.840.10008.6.1.1290)
     pub const RADIOTHERAPY_TREATMENT_MACHINE_MODE9543: &str = "1.2.840.10008.6.1.1290";
+    /// Radiotherapy Distance Reference Location (9544) (1.2.840.10008.6.1.1291)
     pub const RADIOTHERAPY_DISTANCE_REFERENCE_LOCATION9544: &str = "1.2.840.10008.6.1.1291";
+    /// Fixed Beam Limiting Device Type (9545) (1.2.840.10008.6.1.1292)
     pub const FIXED_BEAM_LIMITING_DEVICE_TYPE9545: &str = "1.2.840.10008.6.1.1292";
+    /// Radiotherapy Wedge Type (9546) (1.2.840.10008.6.1.1293)
     pub const RADIOTHERAPY_WEDGE_TYPE9546: &str = "1.2.840.10008.6.1.1293";
+    /// RT Beam Limiting Device Orientation Label (9547) (1.2.840.10008.6.1.1294)
     pub const RT_BEAM_LIMITING_DEVICE_ORIENTATION_LABEL9547: &str = "1.2.840.10008.6.1.1294";
+    /// General Accessory Device Type (9548) (1.2.840.10008.6.1.1295)
     pub const GENERAL_ACCESSORY_DEVICE_TYPE9548: &str = "1.2.840.10008.6.1.1295";
+    /// Radiation Generation Mode Type (9549) (1.2.840.10008.6.1.1296)
     pub const RADIATION_GENERATION_MODE_TYPE9549: &str = "1.2.840.10008.6.1.1296";
+    /// C-Arm Photon-Electron Delivery Rate Unit (9550) (1.2.840.10008.6.1.1297)
     pub const C_ARM_PHOTON_ELECTRON_DELIVERY_RATE_UNIT9550: &str = "1.2.840.10008.6.1.1297";
+    /// Treatment Delivery Device Type (9551) (1.2.840.10008.6.1.1298)
     pub const TREATMENT_DELIVERY_DEVICE_TYPE9551: &str = "1.2.840.10008.6.1.1298";
+    /// C-Arm Photon-Electron Dosimeter Unit (9552) (1.2.840.10008.6.1.1299)
     pub const C_ARM_PHOTON_ELECTRON_DOSIMETER_UNIT9552: &str = "1.2.840.10008.6.1.1299";
+    /// Treatment Point (9553) (1.2.840.10008.6.1.1300)
     pub const TREATMENT_POINT9553: &str = "1.2.840.10008.6.1.1300";
+    /// Equipment Reference Point (9554) (1.2.840.10008.6.1.1301)
     pub const EQUIPMENT_REFERENCE_POINT9554: &str = "1.2.840.10008.6.1.1301";
+    /// Radiotherapy Treatment Planning Person Role (9555) (1.2.840.10008.6.1.1302)
     pub const RADIOTHERAPY_TREATMENT_PLANNING_PERSON_ROLE9555: &str = "1.2.840.10008.6.1.1302";
+    /// Real Time Video Rendition Title (7070) (1.2.840.10008.6.1.1303)
     pub const REAL_TIME_VIDEO_RENDITION_TITLE7070: &str = "1.2.840.10008.6.1.1303";
+    /// Geometry Graphical Representation (219) (1.2.840.10008.6.1.1304)
     pub const GEOMETRY_GRAPHICAL_REPRESENTATION219: &str = "1.2.840.10008.6.1.1304";
+    /// Visual Explanation (217) (1.2.840.10008.6.1.1305)
     pub const VISUAL_EXPLANATION217: &str = "1.2.840.10008.6.1.1305";
+    /// Prostate Sector Anatomy from PI-RADS v2.1 (6304) (1.2.840.10008.6.1.1306)
     pub const PROSTATE_SECTOR_ANATOMY_FROM_PIRADSV216304: &str = "1.2.840.10008.6.1.1306";
+    /// Radiotherapy Robotic Node Set (9556) (1.2.840.10008.6.1.1307)
     pub const RADIOTHERAPY_ROBOTIC_NODE_SET9556: &str = "1.2.840.10008.6.1.1307";
+    /// Tomotherapeutic Dosimeter Unit (9557) (1.2.840.10008.6.1.1308)
     pub const TOMOTHERAPEUTIC_DOSIMETER_UNIT9557: &str = "1.2.840.10008.6.1.1308";
+    /// Tomotherapeutic Dose Rate Unit (9558) (1.2.840.10008.6.1.1309)
     pub const TOMOTHERAPEUTIC_DOSE_RATE_UNIT9558: &str = "1.2.840.10008.6.1.1309";
+    /// Robotic Delivery Device Dosimeter Unit (9559) (1.2.840.10008.6.1.1310)
     pub const ROBOTIC_DELIVERY_DEVICE_DOSIMETER_UNIT9559: &str = "1.2.840.10008.6.1.1310";
+    /// Robotic Delivery Device Dose Rate Unit (9560) (1.2.840.10008.6.1.1311)
     pub const ROBOTIC_DELIVERY_DEVICE_DOSE_RATE_UNIT9560: &str = "1.2.840.10008.6.1.1311";
+    /// Anatomic Structure (8134) (1.2.840.10008.6.1.1312)
     pub const ANATOMIC_STRUCTURE8134: &str = "1.2.840.10008.6.1.1312";
+    /// Mediastinum Finding or Feature (6148) (1.2.840.10008.6.1.1313)
     pub const MEDIASTINUM_FINDING_OR_FEATURE6148: &str = "1.2.840.10008.6.1.1313";
+    /// Mediastinum Anatomy (6149) (1.2.840.10008.6.1.1314)
     pub const MEDIASTINUM_ANATOMY6149: &str = "1.2.840.10008.6.1.1314";
+    /// Vascular Ultrasound Report Document Title (12100) (1.2.840.10008.6.1.1315)
     pub const VASCULAR_ULTRASOUND_REPORT_DOCUMENT_TITLE12100: &str = "1.2.840.10008.6.1.1315";
+    /// Organ Part (Non-Lateralized) (12130) (1.2.840.10008.6.1.1316)
     pub const ORGAN_PART_NON_LATERALIZED12130: &str = "1.2.840.10008.6.1.1316";
+    /// Organ Part (Lateralized) (12131) (1.2.840.10008.6.1.1317)
     pub const ORGAN_PART_LATERALIZED12131: &str = "1.2.840.10008.6.1.1317";
+    /// Treatment Termination Reason (9561) (1.2.840.10008.6.1.1318)
     pub const TREATMENT_TERMINATION_REASON9561: &str = "1.2.840.10008.6.1.1318";
+    /// Radiotherapy Treatment Delivery Person Role (9562) (1.2.840.10008.6.1.1319)
     pub const RADIOTHERAPY_TREATMENT_DELIVERY_PERSON_ROLE9562: &str = "1.2.840.10008.6.1.1319";
+    /// Radiotherapy Interlock Resolution (9563) (1.2.840.10008.6.1.1320)
     pub const RADIOTHERAPY_INTERLOCK_RESOLUTION9563: &str = "1.2.840.10008.6.1.1320";
+    /// Treatment Session Confirmation Assertion (9564) (1.2.840.10008.6.1.1321)
     pub const TREATMENT_SESSION_CONFIRMATION_ASSERTION9564: &str = "1.2.840.10008.6.1.1321";
+    /// Treatment Tolerance Violation Cause (9565) (1.2.840.10008.6.1.1322)
     pub const TREATMENT_TOLERANCE_VIOLATION_CAUSE9565: &str = "1.2.840.10008.6.1.1322";
+    /// Clinical Tolerance Violation Type (9566) (1.2.840.10008.6.1.1323)
     pub const CLINICAL_TOLERANCE_VIOLATION_TYPE9566: &str = "1.2.840.10008.6.1.1323";
+    /// Machine Tolerance Violation Type (9567) (1.2.840.10008.6.1.1324)
     pub const MACHINE_TOLERANCE_VIOLATION_TYPE9567: &str = "1.2.840.10008.6.1.1324";
+    /// Radiotherapy Treatment Interlock (9568) (1.2.840.10008.6.1.1325)
     pub const RADIOTHERAPY_TREATMENT_INTERLOCK9568: &str = "1.2.840.10008.6.1.1325";
+    /// Isocentric Patient Support Position Parameter (9569) (1.2.840.10008.6.1.1326)
     pub const ISOCENTRIC_PATIENT_SUPPORT_POSITION_PARAMETER9569: &str = "1.2.840.10008.6.1.1326";
+    /// RT Overridden Treatment Parameter (9570) (1.2.840.10008.6.1.1327)
     pub const RT_OVERRIDDEN_TREATMENT_PARAMETER9570: &str = "1.2.840.10008.6.1.1327";
+    /// EEG Lead (3030) (1.2.840.10008.6.1.1328)
     pub const EEG_LEAD3030: &str = "1.2.840.10008.6.1.1328";
+    /// Lead Location Near or in Muscle (3031) (1.2.840.10008.6.1.1329)
     pub const LEAD_LOCATION_NEAR_OR_IN_MUSCLE3031: &str = "1.2.840.10008.6.1.1329";
+    /// Lead Location Near Peripheral Nerve (3032) (1.2.840.10008.6.1.1330)
     pub const LEAD_LOCATION_NEAR_PERIPHERAL_NERVE3032: &str = "1.2.840.10008.6.1.1330";
+    /// EOG Lead (3033) (1.2.840.10008.6.1.1331)
     pub const EOG_LEAD3033: &str = "1.2.840.10008.6.1.1331";
+    /// Body Position Channel (3034) (1.2.840.10008.6.1.1332)
     pub const BODY_POSITION_CHANNEL3034: &str = "1.2.840.10008.6.1.1332";
+    /// EEG Annotation – Neurophysiologic Enumeration (3035) (1.2.840.10008.6.1.1333)
     pub const EEG_ANNOTATION_NEUROPHYSIOLOGIC_ENUMERATION3035: &str = "1.2.840.10008.6.1.1333";
+    /// EMG Annotation – Neurophysiological Enumeration (3036) (1.2.840.10008.6.1.1334)
     pub const EMG_ANNOTATION_NEUROPHYSIOLOGICAL_ENUMERATION3036: &str = "1.2.840.10008.6.1.1334";
+    /// EOG Annotation – Neurophysiological Enumeration (3037) (1.2.840.10008.6.1.1335)
     pub const EOG_ANNOTATION_NEUROPHYSIOLOGICAL_ENUMERATION3037: &str = "1.2.840.10008.6.1.1335";
+    /// Pattern Event (3038) (1.2.840.10008.6.1.1336)
     pub const PATTERN_EVENT3038: &str = "1.2.840.10008.6.1.1336";
+    /// Device-related and Environment-related Event (3039) (1.2.840.10008.6.1.1337)
     pub const DEVICE_RELATED_AND_ENVIRONMENT_RELATED_EVENT3039: &str = "1.2.840.10008.6.1.1337";
+    /// EEG Annotation - Neurological Monitoring Measurement (3040) (1.2.840.10008.6.1.1338)
     pub const EEG_ANNOTATION_NEUROLOGICAL_MONITORING_MEASUREMENT3040: &str = "1.2.840.10008.6.1.1338";
+    /// OB-GYN Ultrasound Report Document Title (12024) (1.2.840.10008.6.1.1339)
     pub const OBGYN_ULTRASOUND_REPORT_DOCUMENT_TITLE12024: &str = "1.2.840.10008.6.1.1339";
+    /// Automation of Measurement (7230) (1.2.840.10008.6.1.1340)
     pub const AUTOMATION_OF_MEASUREMENT7230: &str = "1.2.840.10008.6.1.1340";
+    /// OB-GYN Ultrasound Beam Path (12025) (1.2.840.10008.6.1.1341)
     pub const OBGYN_ULTRASOUND_BEAM_PATH12025: &str = "1.2.840.10008.6.1.1341";
+    /// Angle Measurement (7550) (1.2.840.10008.6.1.1342)
     pub const ANGLE_MEASUREMENT7550: &str = "1.2.840.10008.6.1.1342";
+    /// Generic Purpose of Reference to Images and Coordinates in Measurement (7551) (1.2.840.10008.6.1.1343)
     pub const GENERIC_PURPOSE_OF_REFERENCE_TO_IMAGES_AND_COORDINATES_IN_MEASUREMENT7551: &str = "1.2.840.10008.6.1.1343";
+    /// Generic Purpose of Reference to Images in Measurement (7552) (1.2.840.10008.6.1.1344)
     pub const GENERIC_PURPOSE_OF_REFERENCE_TO_IMAGES_IN_MEASUREMENT7552: &str = "1.2.840.10008.6.1.1344";
+    /// Generic Purpose of Reference to Coordinates in Measurement (7553) (1.2.840.10008.6.1.1345)
     pub const GENERIC_PURPOSE_OF_REFERENCE_TO_COORDINATES_IN_MEASUREMENT7553: &str = "1.2.840.10008.6.1.1345";
+    /// Fitzpatrick Skin Type (4401) (1.2.840.10008.6.1.1346)
     pub const FITZPATRICK_SKIN_TYPE4401: &str = "1.2.840.10008.6.1.1346";
+    /// History of Malignant Melanoma (4402) (1.2.840.10008.6.1.1347)
     pub const HISTORY_OF_MALIGNANT_MELANOMA4402: &str = "1.2.840.10008.6.1.1347";
+    /// History of Melanoma in Situ (4403) (1.2.840.10008.6.1.1348)
     pub const HISTORY_OF_MELANOMA_IN_SITU4403: &str = "1.2.840.10008.6.1.1348";
+    /// History of Non-Melanoma Skin Cancer (4404) (1.2.840.10008.6.1.1349)
     pub const HISTORY_OF_NON_MELANOMA_SKIN_CANCER4404: &str = "1.2.840.10008.6.1.1349";
+    /// Skin Disorder (4405) (1.2.840.10008.6.1.1350)
     pub const SKIN_DISORDER4405: &str = "1.2.840.10008.6.1.1350";
+    /// Patient Reported Lesion Characteristic (4406) (1.2.840.10008.6.1.1351)
     pub const PATIENT_REPORTED_LESION_CHARACTERISTIC4406: &str = "1.2.840.10008.6.1.1351";
+    /// Lesion Palpation Finding (4407) (1.2.840.10008.6.1.1352)
     pub const LESION_PALPATION_FINDING4407: &str = "1.2.840.10008.6.1.1352";
+    /// Lesion Visual Finding (4408) (1.2.840.10008.6.1.1353)
     pub const LESION_VISUAL_FINDING4408: &str = "1.2.840.10008.6.1.1353";
+    /// Skin Procedure (4409) (1.2.840.10008.6.1.1354)
     pub const SKIN_PROCEDURE4409: &str = "1.2.840.10008.6.1.1354";
+    /// Abdominopelvic Vessel (12125) (1.2.840.10008.6.1.1355)
     pub const ABDOMINOPELVIC_VESSEL12125: &str = "1.2.840.10008.6.1.1355";
+    /// Numeric Value Failure Qualifier (43) (1.2.840.10008.6.1.1356)
     pub const NUMERIC_VALUE_FAILURE_QUALIFIER43: &str = "1.2.840.10008.6.1.1356";
+    /// Numeric Value Unknown Qualifier (44) (1.2.840.10008.6.1.1357)
     pub const NUMERIC_VALUE_UNKNOWN_QUALIFIER44: &str = "1.2.840.10008.6.1.1357";
+    /// Couinaud Liver Segment (7170) (1.2.840.10008.6.1.1358)
     pub const COUINAUD_LIVER_SEGMENT7170: &str = "1.2.840.10008.6.1.1358";
+    /// Liver Segmentation Type (7171) (1.2.840.10008.6.1.1359)
     pub const LIVER_SEGMENTATION_TYPE7171: &str = "1.2.840.10008.6.1.1359";
+    /// Contraindications For XA Imaging (1201) (1.2.840.10008.6.1.1360)
     pub const CONTRAINDICATIONS_FOR_XA_IMAGING1201: &str = "1.2.840.10008.6.1.1360";
+    /// Neurophysiologic Stimulation Mode (3041) (1.2.840.10008.6.1.1361)
     pub const NEUROPHYSIOLOGIC_STIMULATION_MODE3041: &str = "1.2.840.10008.6.1.1361";
+    /// Reported Value Type (10072) (1.2.840.10008.6.1.1362)
     pub const REPORTED_VALUE_TYPE10072: &str = "1.2.840.10008.6.1.1362";
+    /// Value Timing (10073) (1.2.840.10008.6.1.1363)
     pub const VALUE_TIMING10073: &str = "1.2.840.10008.6.1.1363";
+    /// RDSR Frame of Reference Origin (10074) (1.2.840.10008.6.1.1364)
     pub const RDSR_FRAME_OF_REFERENCE_ORIGIN10074: &str = "1.2.840.10008.6.1.1364";
+    /// Microscopy Annotation Property Type (8135) (1.2.840.10008.6.1.1365)
     pub const MICROSCOPY_ANNOTATION_PROPERTY_TYPE8135: &str = "1.2.840.10008.6.1.1365";
+    /// Microscopy Measurement Type (8136) (1.2.840.10008.6.1.1366)
     pub const MICROSCOPY_MEASUREMENT_TYPE8136: &str = "1.2.840.10008.6.1.1366";
+    /// Prostate Reporting System (6310) (1.2.840.10008.6.1.1367)
     pub const PROSTATE_REPORTING_SYSTEM6310: &str = "1.2.840.10008.6.1.1367";
+    /// MR Signal Intensity (6311) (1.2.840.10008.6.1.1368)
     pub const MR_SIGNAL_INTENSITY6311: &str = "1.2.840.10008.6.1.1368";
+    /// Cross-sectional Scan Plane Orientation (6312) (1.2.840.10008.6.1.1369)
     pub const CROSS_SECTIONAL_SCAN_PLANE_ORIENTATION6312: &str = "1.2.840.10008.6.1.1369";
+    /// History of Prostate Disease (6313) (1.2.840.10008.6.1.1370)
     pub const HISTORY_OF_PROSTATE_DISEASE6313: &str = "1.2.840.10008.6.1.1370";
+    /// Prostate MRI Study Quality Finding (6314) (1.2.840.10008.6.1.1371)
     pub const PROSTATE_MRI_STUDY_QUALITY_FINDING6314: &str = "1.2.840.10008.6.1.1371";
+    /// Prostate MRI Series Quality Finding (6315) (1.2.840.10008.6.1.1372)
     pub const PROSTATE_MRI_SERIES_QUALITY_FINDING6315: &str = "1.2.840.10008.6.1.1372";
+    /// MR Imaging Artifact (6316) (1.2.840.10008.6.1.1373)
     pub const MR_IMAGING_ARTIFACT6316: &str = "1.2.840.10008.6.1.1373";
+    /// Prostate DCE MRI Quality Finding (6317) (1.2.840.10008.6.1.1374)
     pub const PROSTATE_DCEMRI_QUALITY_FINDING6317: &str = "1.2.840.10008.6.1.1374";
+    /// Prostate DWI MRI Quality Finding (6318) (1.2.840.10008.6.1.1375)
     pub const PROSTATE_DWIMRI_QUALITY_FINDING6318: &str = "1.2.840.10008.6.1.1375";
+    /// Abdominal Intervention Type (6319) (1.2.840.10008.6.1.1376)
     pub const ABDOMINAL_INTERVENTION_TYPE6319: &str = "1.2.840.10008.6.1.1376";
+    /// Abdominopelvic Intervention (6320) (1.2.840.10008.6.1.1377)
     pub const ABDOMINOPELVIC_INTERVENTION6320: &str = "1.2.840.10008.6.1.1377";
+    /// Prostate Cancer Diagnostic Procedure (6321) (1.2.840.10008.6.1.1378)
     pub const PROSTATE_CANCER_DIAGNOSTIC_PROCEDURE6321: &str = "1.2.840.10008.6.1.1378";
+    /// Prostate Cancer Family History (6322) (1.2.840.10008.6.1.1379)
     pub const PROSTATE_CANCER_FAMILY_HISTORY6322: &str = "1.2.840.10008.6.1.1379";
+    /// Prostate Cancer Therapy (6323) (1.2.840.10008.6.1.1380)
     pub const PROSTATE_CANCER_THERAPY6323: &str = "1.2.840.10008.6.1.1380";
+    /// Prostate MRI Assessment (6324) (1.2.840.10008.6.1.1381)
     pub const PROSTATE_MRI_ASSESSMENT6324: &str = "1.2.840.10008.6.1.1381";
+    /// Overall Assessment from PI-RADS® (6325) (1.2.840.10008.6.1.1382)
     pub const OVERALL_ASSESSMENT_FROM_PIRADS6325: &str = "1.2.840.10008.6.1.1382";
+    /// Image Quality Control Standard (6326) (1.2.840.10008.6.1.1383)
     pub const IMAGE_QUALITY_CONTROL_STANDARD6326: &str = "1.2.840.10008.6.1.1383";
+    /// Prostate Imaging Indication (6327) (1.2.840.10008.6.1.1384)
     pub const PROSTATE_IMAGING_INDICATION6327: &str = "1.2.840.10008.6.1.1384";
+    /// PI-RADS® v2 Lesion Assessment Category (6328) (1.2.840.10008.6.1.1385)
     pub const PIRADSV2_LESION_ASSESSMENT_CATEGORY6328: &str = "1.2.840.10008.6.1.1385";
+    /// PI-RADS® v2 T2WI PZ Lesion Assessment Category (6329) (1.2.840.10008.6.1.1386)
     pub const PIRADSV2_T2_WIPZ_LESION_ASSESSMENT_CATEGORY6329: &str = "1.2.840.10008.6.1.1386";
+    /// PI-RADS® v2 T2WI TZ Lesion Assessment Category (6330) (1.2.840.10008.6.1.1387)
     pub const PIRADSV2_T2_WITZ_LESION_ASSESSMENT_CATEGORY6330: &str = "1.2.840.10008.6.1.1387";
+    /// PI-RADS® v2 DWI Lesion Assessment Category (6331) (1.2.840.10008.6.1.1388)
     pub const PIRADSV2_DWI_LESION_ASSESSMENT_CATEGORY6331: &str = "1.2.840.10008.6.1.1388";
+    /// PI-RADS® v2 DCE Lesion Assessment Category (6332) (1.2.840.10008.6.1.1389)
     pub const PIRADSV2_DCE_LESION_ASSESSMENT_CATEGORY6332: &str = "1.2.840.10008.6.1.1389";
+    /// mpMRI Assessment Type (6333) (1.2.840.10008.6.1.1390)
     pub const MP_MRI_ASSESSMENT_TYPE6333: &str = "1.2.840.10008.6.1.1390";
+    /// mpMRI Assessment Type from PI-RADS® (6334) (1.2.840.10008.6.1.1391)
     pub const MP_MRI_ASSESSMENT_TYPE_FROM_PIRADS6334: &str = "1.2.840.10008.6.1.1391";
+    /// mpMRI Assessment Value (6335) (1.2.840.10008.6.1.1392)
     pub const MP_MRI_ASSESSMENT_VALUE6335: &str = "1.2.840.10008.6.1.1392";
+    /// MRI Abnormality (6336) (1.2.840.10008.6.1.1393)
     pub const MRI_ABNORMALITY6336: &str = "1.2.840.10008.6.1.1393";
+    /// mpMRI Prostate Abnormality from PI-RADS® (6337) (1.2.840.10008.6.1.1394)
     pub const MP_MRI_PROSTATE_ABNORMALITY_FROM_PIRADS6337: &str = "1.2.840.10008.6.1.1394";
+    /// mpMRI Benign Prostate Abnormality from PI-RADS® (6338) (1.2.840.10008.6.1.1395)
     pub const MP_MRI_BENIGN_PROSTATE_ABNORMALITY_FROM_PIRADS6338: &str = "1.2.840.10008.6.1.1395";
+    /// MRI Shape Characteristic (6339) (1.2.840.10008.6.1.1396)
     pub const MRI_SHAPE_CHARACTERISTIC6339: &str = "1.2.840.10008.6.1.1396";
+    /// Prostate MRI Shape Characteristic from PI-RADS® (6340) (1.2.840.10008.6.1.1397)
     pub const PROSTATE_MRI_SHAPE_CHARACTERISTIC_FROM_PIRADS6340: &str = "1.2.840.10008.6.1.1397";
+    /// MRI Margin Characteristic (6341) (1.2.840.10008.6.1.1398)
     pub const MRI_MARGIN_CHARACTERISTIC6341: &str = "1.2.840.10008.6.1.1398";
+    /// Prostate MRI Margin Characteristic from PI-RADS® (6342) (1.2.840.10008.6.1.1399)
     pub const PROSTATE_MRI_MARGIN_CHARACTERISTIC_FROM_PIRADS6342: &str = "1.2.840.10008.6.1.1399";
+    /// MRI Signal Characteristic (6343) (1.2.840.10008.6.1.1400)
     pub const MRI_SIGNAL_CHARACTERISTIC6343: &str = "1.2.840.10008.6.1.1400";
+    /// Prostate MRI Signal Characteristic from PI-RADS® (6344) (1.2.840.10008.6.1.1401)
     pub const PROSTATE_MRI_SIGNAL_CHARACTERISTIC_FROM_PIRADS6344: &str = "1.2.840.10008.6.1.1401";
+    /// MRI Enhancement Pattern (6345) (1.2.840.10008.6.1.1402)
     pub const MRI_ENHANCEMENT_PATTERN6345: &str = "1.2.840.10008.6.1.1402";
+    /// Prostate MRI Enhancement Pattern from PI-RADS® (6346) (1.2.840.10008.6.1.1403)
     pub const PROSTATE_MRI_ENHANCEMENT_PATTERN_FROM_PIRADS6346: &str = "1.2.840.10008.6.1.1403";
+    /// Prostate MRI Extra-prostatic Finding (6347) (1.2.840.10008.6.1.1404)
     pub const PROSTATE_MRI_EXTRA_PROSTATIC_FINDING6347: &str = "1.2.840.10008.6.1.1404";
+    /// Prostate MRI Assessment of Extra-prostatic Anatomic Site (6348) (1.2.840.10008.6.1.1405)
     pub const PROSTATE_MRI_ASSESSMENT_OF_EXTRA_PROSTATIC_ANATOMIC_SITE6348: &str = "1.2.840.10008.6.1.1405";
+    /// MR Coil Type (6349) (1.2.840.10008.6.1.1406)
     pub const MR_COIL_TYPE6349: &str = "1.2.840.10008.6.1.1406";
+    /// Endorectal Coil Fill Substance (6350) (1.2.840.10008.6.1.1407)
     pub const ENDORECTAL_COIL_FILL_SUBSTANCE6350: &str = "1.2.840.10008.6.1.1407";
+    /// Prostate Relational Measurement (6351) (1.2.840.10008.6.1.1408)
     pub const PROSTATE_RELATIONAL_MEASUREMENT6351: &str = "1.2.840.10008.6.1.1408";
+    /// Prostate Cancer Diagnostic Blood Lab Measurement (6352) (1.2.840.10008.6.1.1409)
     pub const PROSTATE_CANCER_DIAGNOSTIC_BLOOD_LAB_MEASUREMENT6352: &str = "1.2.840.10008.6.1.1409";
+    /// Prostate Imaging Types of Quality Control Standard (6353) (1.2.840.10008.6.1.1410)
     pub const PROSTATE_IMAGING_TYPES_OF_QUALITY_CONTROL_STANDARD6353: &str = "1.2.840.10008.6.1.1410";
+    /// Ultrasound Shear Wave Measurement (12308) (1.2.840.10008.6.1.1411)
     pub const ULTRASOUND_SHEAR_WAVE_MEASUREMENT12308: &str = "1.2.840.10008.6.1.1411";
+    /// Left Ventricle Myocardial Wall 16 Segment Model (Retired) (3780) (1.2.840.10008.6.1.1412)
     pub const LEFT_VENTRICLE_MYOCARDIAL_WALL16_SEGMENT_MODEL3780_RETIRED: &str = "1.2.840.10008.6.1.1412";
+    /// Left Ventricle Myocardial Wall 18 Segment Model (3781) (1.2.840.10008.6.1.1413)
     pub const LEFT_VENTRICLE_MYOCARDIAL_WALL18_SEGMENT_MODEL3781: &str = "1.2.840.10008.6.1.1413";
+    /// Left Ventricle Basal Wall 6 Segments (3782) (1.2.840.10008.6.1.1414)
     pub const LEFT_VENTRICLE_BASAL_WALL6_SEGMENTS3782: &str = "1.2.840.10008.6.1.1414";
+    /// Left Ventricle Midlevel Wall 6 Segments (3783) (1.2.840.10008.6.1.1415)
     pub const LEFT_VENTRICLE_MIDLEVEL_WALL6_SEGMENTS3783: &str = "1.2.840.10008.6.1.1415";
+    /// Left Ventricle Apical Wall 4 Segments (3784) (1.2.840.10008.6.1.1416)
     pub const LEFT_VENTRICLE_APICAL_WALL4_SEGMENTS3784: &str = "1.2.840.10008.6.1.1416";
+    /// Left Ventricle Apical Wall 6 Segments (3785) (1.2.840.10008.6.1.1417)
     pub const LEFT_VENTRICLE_APICAL_WALL6_SEGMENTS3785: &str = "1.2.840.10008.6.1.1417";
+    /// Patient Treatment Preparation Method (9571) (1.2.840.10008.6.1.1418)
     pub const PATIENT_TREATMENT_PREPARATION_METHOD9571: &str = "1.2.840.10008.6.1.1418";
+    /// Patient Shielding Device (9572) (1.2.840.10008.6.1.1419)
     pub const PATIENT_SHIELDING_DEVICE9572: &str = "1.2.840.10008.6.1.1419";
+    /// Patient Treatment Preparation Device (9573) (1.2.840.10008.6.1.1420)
     pub const PATIENT_TREATMENT_PREPARATION_DEVICE9573: &str = "1.2.840.10008.6.1.1420";
+    /// Patient Position Displacement Reference Point (9574) (1.2.840.10008.6.1.1421)
     pub const PATIENT_POSITION_DISPLACEMENT_REFERENCE_POINT9574: &str = "1.2.840.10008.6.1.1421";
+    /// Patient Alignment Device (9575) (1.2.840.10008.6.1.1422)
     pub const PATIENT_ALIGNMENT_DEVICE9575: &str = "1.2.840.10008.6.1.1422";
+    /// Reasons for RT Radiation Treatment Omission (9576) (1.2.840.10008.6.1.1423)
     pub const REASONS_FOR_RT_RADIATION_TREATMENT_OMISSION9576: &str = "1.2.840.10008.6.1.1423";
+    /// Patient Treatment Preparation Procedure (9577) (1.2.840.10008.6.1.1424)
     pub const PATIENT_TREATMENT_PREPARATION_PROCEDURE9577: &str = "1.2.840.10008.6.1.1424";
+    /// Motion Management Setup Device (9578) (1.2.840.10008.6.1.1425)
     pub const MOTION_MANAGEMENT_SETUP_DEVICE9578: &str = "1.2.840.10008.6.1.1425";
+    /// Core Echo Strain Measurement (12309) (1.2.840.10008.6.1.1426)
     pub const CORE_ECHO_STRAIN_MEASUREMENT12309: &str = "1.2.840.10008.6.1.1426";
+    /// Myocardial Strain Method (12310) (1.2.840.10008.6.1.1427)
     pub const MYOCARDIAL_STRAIN_METHOD12310: &str = "1.2.840.10008.6.1.1427";
+    /// Echo Measured Strain Property (12311) (1.2.840.10008.6.1.1428)
     pub const ECHO_MEASURED_STRAIN_PROPERTY12311: &str = "1.2.840.10008.6.1.1428";
+    /// Assessment from CAD-RADS™ (3020) (1.2.840.10008.6.1.1429)
     pub const ASSESSMENT_FROM_CADRADS3020: &str = "1.2.840.10008.6.1.1429";
+    /// CAD-RADS™ Stenosis Assessment Modifier (3021) (1.2.840.10008.6.1.1430)
     pub const CADRADS_STENOSIS_ASSESSMENT_MODIFIER3021: &str = "1.2.840.10008.6.1.1430";
+    /// CAD-RADS™ Assessment Modifier (3022) (1.2.840.10008.6.1.1431)
     pub const CADRADS_ASSESSMENT_MODIFIER3022: &str = "1.2.840.10008.6.1.1431";
+    /// RT Segment Material (9579) (1.2.840.10008.6.1.1432)
     pub const RT_SEGMENT_MATERIAL9579: &str = "1.2.840.10008.6.1.1432";
+    /// Vertebral Anatomic Structure (7602) (1.2.840.10008.6.1.1433)
     pub const VERTEBRAL_ANATOMIC_STRUCTURE7602: &str = "1.2.840.10008.6.1.1433";
+    /// Vertebra (7603) (1.2.840.10008.6.1.1434)
     pub const VERTEBRA7603: &str = "1.2.840.10008.6.1.1434";
+    /// Intervertebral Disc (7604) (1.2.840.10008.6.1.1435)
     pub const INTERVERTEBRAL_DISC7604: &str = "1.2.840.10008.6.1.1435";
+    /// Imaging Procedure (101) (1.2.840.10008.6.1.1436)
     pub const IMAGING_PROCEDURE101: &str = "1.2.840.10008.6.1.1436";
+    /// NICIP Short Code Imaging Procedure (103) (1.2.840.10008.6.1.1437)
     pub const NICIP_SHORT_CODE_IMAGING_PROCEDURE103: &str = "1.2.840.10008.6.1.1437";
+    /// NICIP SNOMED Imaging Procedure (104) (1.2.840.10008.6.1.1438)
     pub const NICIPSNOMED_IMAGING_PROCEDURE104: &str = "1.2.840.10008.6.1.1438";
+    /// ICD-10-PCS Imaging Procedure (105) (1.2.840.10008.6.1.1439)
     pub const ICD10_PCS_IMAGING_PROCEDURE105: &str = "1.2.840.10008.6.1.1439";
+    /// ICD-10-PCS Nuclear Medicine Procedure (106) (1.2.840.10008.6.1.1440)
     pub const ICD10_PCS_NUCLEAR_MEDICINE_PROCEDURE106: &str = "1.2.840.10008.6.1.1440";
+    /// ICD-10-PCS Radiation Therapy Procedure (107) (1.2.840.10008.6.1.1441)
     pub const ICD10_PCS_RADIATION_THERAPY_PROCEDURE107: &str = "1.2.840.10008.6.1.1441";
+    /// RT Segmentation Property Category (9580) (1.2.840.10008.6.1.1442)
     pub const RT_SEGMENTATION_PROPERTY_CATEGORY9580: &str = "1.2.840.10008.6.1.1442";
+    /// Radiotherapy Registration Mark (9581) (1.2.840.10008.6.1.1443)
     pub const RADIOTHERAPY_REGISTRATION_MARK9581: &str = "1.2.840.10008.6.1.1443";
+    /// Radiotherapy Dose Region (9582) (1.2.840.10008.6.1.1444)
     pub const RADIOTHERAPY_DOSE_REGION9582: &str = "1.2.840.10008.6.1.1444";
+    /// Anatomically Localized Lesion Segmentation Type (7199) (1.2.840.10008.6.1.1445)
     pub const ANATOMICALLY_LOCALIZED_LESION_SEGMENTATION_TYPE7199: &str = "1.2.840.10008.6.1.1445";
+    /// Reason for Removal from Operational Use (7031) (1.2.840.10008.6.1.1446)
     pub const REASON_FOR_REMOVAL_FROM_OPERATIONAL_USE7031: &str = "1.2.840.10008.6.1.1446";
+    /// General Ultrasound Report Document Title (12320) (1.2.840.10008.6.1.1447)
     pub const GENERAL_ULTRASOUND_REPORT_DOCUMENT_TITLE12320: &str = "1.2.840.10008.6.1.1447";
+    /// Elastography Site (12321) (1.2.840.10008.6.1.1448)
     pub const ELASTOGRAPHY_SITE12321: &str = "1.2.840.10008.6.1.1448";
+    /// Elastography Measurement Site (12322) (1.2.840.10008.6.1.1449)
     pub const ELASTOGRAPHY_MEASUREMENT_SITE12322: &str = "1.2.840.10008.6.1.1449";
+    /// Ultrasound Relevant Patient Condition (12323) (1.2.840.10008.6.1.1450)
     pub const ULTRASOUND_RELEVANT_PATIENT_CONDITION12323: &str = "1.2.840.10008.6.1.1450";
+    /// Shear Wave Detection Method (12324) (1.2.840.10008.6.1.1451)
     pub const SHEAR_WAVE_DETECTION_METHOD12324: &str = "1.2.840.10008.6.1.1451";
+    /// Liver Ultrasound Study Indication (12325) (1.2.840.10008.6.1.1452)
     pub const LIVER_ULTRASOUND_STUDY_INDICATION12325: &str = "1.2.840.10008.6.1.1452";
+    /// Analog Waveform Filter (3042) (1.2.840.10008.6.1.1453)
     pub const ANALOG_WAVEFORM_FILTER3042: &str = "1.2.840.10008.6.1.1453";
+    /// Digital Waveform Filter (3043) (1.2.840.10008.6.1.1454)
     pub const DIGITAL_WAVEFORM_FILTER3043: &str = "1.2.840.10008.6.1.1454";
+    /// Waveform Filter Lookup Table Input Frequency Unit (3044) (1.2.840.10008.6.1.1455)
     pub const WAVEFORM_FILTER_LOOKUP_TABLE_INPUT_FREQUENCY_UNIT3044: &str = "1.2.840.10008.6.1.1455";
+    /// Waveform Filter Lookup Table Output Magnitude Unit (3045) (1.2.840.10008.6.1.1456)
     pub const WAVEFORM_FILTER_LOOKUP_TABLE_OUTPUT_MAGNITUDE_UNIT3045: &str = "1.2.840.10008.6.1.1456";
+    /// Specific Observation Subject Class (272) (1.2.840.10008.6.1.1457)
     pub const SPECIFIC_OBSERVATION_SUBJECT_CLASS272: &str = "1.2.840.10008.6.1.1457";
+    /// Movable Beam Limiting Device Type (9540) (1.2.840.10008.6.1.1458)
     pub const MOVABLE_BEAM_LIMITING_DEVICE_TYPE9540: &str = "1.2.840.10008.6.1.1458";
+    /// Radiotherapy Acquisition WorkItem Subtasks (9260) (1.2.840.10008.6.1.1459)
     pub const RADIOTHERAPY_ACQUISITION_WORK_ITEM_SUBTASKS9260: &str = "1.2.840.10008.6.1.1459";
+    /// Patient Position Acquisition Radiation Source Locations (9261) (1.2.840.10008.6.1.1460)
     pub const PATIENT_POSITION_ACQUISITION_RADIATION_SOURCE_LOCATIONS9261: &str = "1.2.840.10008.6.1.1460";
+    /// Energy Derivation Types (9262) (1.2.840.10008.6.1.1461)
     pub const ENERGY_DERIVATION_TYPES9262: &str = "1.2.840.10008.6.1.1461";
+    /// KV Imaging Acquisition Techniques (9263) (1.2.840.10008.6.1.1462)
     pub const KV_IMAGING_ACQUISITION_TECHNIQUES9263: &str = "1.2.840.10008.6.1.1462";
+    /// MV Imaging Acquisition Techniques (9264) (1.2.840.10008.6.1.1463)
     pub const MV_IMAGING_ACQUISITION_TECHNIQUES9264: &str = "1.2.840.10008.6.1.1463";
+    /// Patient Position Acquisition - Projection Techniques (9265) (1.2.840.10008.6.1.1464)
     pub const PATIENT_POSITION_ACQUISITION_PROJECTION_TECHNIQUES9265: &str = "1.2.840.10008.6.1.1464";
+    /// Patient Position Acquisition – CT Techniques (9266) (1.2.840.10008.6.1.1465)
     pub const PATIENT_POSITION_ACQUISITION_CT_TECHNIQUES9266: &str = "1.2.840.10008.6.1.1465";
+    /// Patient Positioning Related Object Purposes (9267) (1.2.840.10008.6.1.1466)
     pub const PATIENT_POSITIONING_RELATED_OBJECT_PURPOSES9267: &str = "1.2.840.10008.6.1.1466";
+    /// Patient Position Acquisition Devices (9268) (1.2.840.10008.6.1.1467)
     pub const PATIENT_POSITION_ACQUISITION_DEVICES9268: &str = "1.2.840.10008.6.1.1467";
+    /// RT Radiation Meterset Units (9269) (1.2.840.10008.6.1.1468)
     pub const RT_RADIATION_METERSET_UNITS9269: &str = "1.2.840.10008.6.1.1468";
+    /// Acquisition Initiation Types (9270) (1.2.840.10008.6.1.1469)
     pub const ACQUISITION_INITIATION_TYPES9270: &str = "1.2.840.10008.6.1.1469";
+    /// RT Image Patient Position Acquisition Devices (9271) (1.2.840.10008.6.1.1470)
     pub const RT_IMAGE_PATIENT_POSITION_ACQUISITION_DEVICES9271: &str = "1.2.840.10008.6.1.1470";
+    /// Photoacoustic Illumination Method (11001) (1.2.840.10008.6.1.1471)
     pub const PHOTOACOUSTIC_ILLUMINATION_METHOD11001: &str = "1.2.840.10008.6.1.1471";
+    /// Acoustic Coupling Medium (11002) (1.2.840.10008.6.1.1472)
     pub const ACOUSTIC_COUPLING_MEDIUM11002: &str = "1.2.840.10008.6.1.1472";
+    /// Ultrasound Transducer Technology (11003) (1.2.840.10008.6.1.1473)
     pub const ULTRASOUND_TRANSDUCER_TECHNOLOGY11003: &str = "1.2.840.10008.6.1.1473";
+    /// Speed of Sound Correction Mechanisms (11004) (1.2.840.10008.6.1.1474)
     pub const SPEED_OF_SOUND_CORRECTION_MECHANISMS11004: &str = "1.2.840.10008.6.1.1474";
+    /// Photoacoustic Reconstruction Algorithm Family (11005) (1.2.840.10008.6.1.1475)
     pub const PHOTOACOUSTIC_RECONSTRUCTION_ALGORITHM_FAMILY11005: &str = "1.2.840.10008.6.1.1475";
+    /// Photoacoustic Imaged Property (11006) (1.2.840.10008.6.1.1476)
     pub const PHOTOACOUSTIC_IMAGED_PROPERTY11006: &str = "1.2.840.10008.6.1.1476";
+    /// X-Ray Radiation Dose Procedure Type Reported (10005) (1.2.840.10008.6.1.1477)
     pub const X_RAY_RADIATION_DOSE_PROCEDURE_TYPE_REPORTED10005: &str = "1.2.840.10008.6.1.1477";
+    /// Topical Treatment (4410) (1.2.840.10008.6.1.1478)
     pub const TOPICAL_TREATMENT4410: &str = "1.2.840.10008.6.1.1478";
+    /// Lesion Color (4411) (1.2.840.10008.6.1.1479)
     pub const LESION_COLOR4411: &str = "1.2.840.10008.6.1.1479";
+    /// Specimen Stain for Confocal Microscopy (4412) (1.2.840.10008.6.1.1480)
     pub const SPECIMEN_STAIN_FOR_CONFOCAL_MICROSCOPY4412: &str = "1.2.840.10008.6.1.1480";
+    /// RT ROI Image Acquisition Context (9272) (1.2.840.10008.6.1.1481)
     pub const RTROI_IMAGE_ACQUISITION_CONTEXT9272: &str = "1.2.840.10008.6.1.1481";
+    /// Lobe of Lung (6170) (1.2.840.10008.6.1.1482)
     pub const LOBE_OF_LUNG6170: &str = "1.2.840.10008.6.1.1482";
+    /// Zone of Lung (6171) (1.2.840.10008.6.1.1483)
     pub const ZONE_OF_LUNG6171: &str = "1.2.840.10008.6.1.1483";
+    /// Sleep Stage (3046) (1.2.840.10008.6.1.1484)
     pub const SLEEP_STAGE3046: &str = "1.2.840.10008.6.1.1484";
+    /// Patient Position Acquisition – MR Techniques (9273) (1.2.840.10008.6.1.1485)
     pub const PATIENT_POSITION_ACQUISITION_MR_TECHNIQUES9273: &str = "1.2.840.10008.6.1.1485";
+    /// RT Plan Radiotherapy Procedure Technique (9583) (1.2.840.10008.6.1.1486)
     pub const RT_PLAN_RADIOTHERAPY_PROCEDURE_TECHNIQUE9583: &str = "1.2.840.10008.6.1.1486";
+    /// Waveform Annotation Classification (3047) (1.2.840.10008.6.1.1487)
     pub const WAVEFORM_ANNOTATION_CLASSIFICATION3047: &str = "1.2.840.10008.6.1.1487";
+    /// Waveform Annotations Document Title  (3048) (1.2.840.10008.6.1.1488)
     pub const WAVEFORM_ANNOTATIONS_DOCUMENT_TITLE3048: &str = "1.2.840.10008.6.1.1488";
+    /// EEG Procedure  (3049) (1.2.840.10008.6.1.1489)
     pub const EEG_PROCEDURE3049: &str = "1.2.840.10008.6.1.1489";
+    /// Patient Consciousness  (3050) (1.2.840.10008.6.1.1490)
     pub const PATIENT_CONSCIOUSNESS3050: &str = "1.2.840.10008.6.1.1490";
+    /// Follicle Type (12010) (1.2.840.10008.6.1.1491)
     pub const FOLLICLE_TYPE12010: &str = "1.2.840.10008.6.1.1491";
+    /// Breast Tissue Segmentation Type (7163) (1.2.840.10008.6.1.1492)
     pub const BREAST_TISSUE_SEGMENTATION_TYPE7163: &str = "1.2.840.10008.6.1.1492";
+    /// Implanted Device (3779) (1.2.840.10008.6.1.1493)
     pub const IMPLANTED_DEVICE3779: &str = "1.2.840.10008.6.1.1493";
+    /// Similarity Measure (281) (1.2.840.10008.6.1.1494)
     pub const SIMILARITY_MEASURE281: &str = "1.2.840.10008.6.1.1494";
+    /// Waveform Acquisition Modality (34) (1.2.840.10008.6.1.1495)
     pub const WAVEFORM_ACQUISITION_MODALITY34: &str = "1.2.840.10008.6.1.1495";
+    /// En Face Processing Algorithm Family (4274) (1.2.840.10008.6.1.1496)
     pub const EN_FACE_PROCESSING_ALGORITHM_FAMILY4274: &str = "1.2.840.10008.6.1.1496";
+    /// Anterior Eye Segmentation Surface (4275) (1.2.840.10008.6.1.1497)
     pub const ANTERIOR_EYE_SEGMENTATION_SURFACE4275: &str = "1.2.840.10008.6.1.1497";
+    /// Fetal Echocardiography Image View (12312) (1.2.840.10008.6.1.1498)
     pub const FETAL_ECHOCARDIOGRAPHY_IMAGE_VIEW12312: &str = "1.2.840.10008.6.1.1498";
+    /// Cardiac Ultrasound Fetal Arrhythmia Measurements (12313) (1.2.840.10008.6.1.1499)
     pub const CARDIAC_ULTRASOUND_FETAL_ARRHYTHMIA_MEASUREMENTS12313: &str = "1.2.840.10008.6.1.1499";
+    /// Common Fetal Echocardiography Measurements (12314) (1.2.840.10008.6.1.1500)
     pub const COMMON_FETAL_ECHOCARDIOGRAPHY_MEASUREMENTS12314: &str = "1.2.840.10008.6.1.1500";
+    /// Head and Neck Primary Anatomic Structure (4061) (1.2.840.10008.6.1.1501)
     pub const HEAD_AND_NECK_PRIMARY_ANATOMIC_STRUCTURE4061: &str = "1.2.840.10008.6.1.1501";
+    /// VL View (4062) (1.2.840.10008.6.1.1502)
     pub const VL_VIEW4062: &str = "1.2.840.10008.6.1.1502";
+    /// VL Dental View (4063) (1.2.840.10008.6.1.1503)
     pub const VL_DENTAL_VIEW4063: &str = "1.2.840.10008.6.1.1503";
+    /// VL View Modifier (4064) (1.2.840.10008.6.1.1504)
     pub const VL_VIEW_MODIFIER4064: &str = "1.2.840.10008.6.1.1504";
+    /// VL Dental View Modifier (4065) (1.2.840.10008.6.1.1505)
     pub const VL_DENTAL_VIEW_MODIFIER4065: &str = "1.2.840.10008.6.1.1505";
+    /// Orthognathic Functional Condition (4066) (1.2.840.10008.6.1.1506)
     pub const ORTHOGNATHIC_FUNCTIONAL_CONDITION4066: &str = "1.2.840.10008.6.1.1506";
+    /// Orthodontic Finding by Inspection (4067) (1.2.840.10008.6.1.1507)
     pub const ORTHODONTIC_FINDING_BY_INSPECTION4067: &str = "1.2.840.10008.6.1.1507";
+    /// Orthodontic Observable Entity (4068) (1.2.840.10008.6.1.1508)
     pub const ORTHODONTIC_OBSERVABLE_ENTITY4068: &str = "1.2.840.10008.6.1.1508";
+    /// Dental Occlusion (4069) (1.2.840.10008.6.1.1509)
     pub const DENTAL_OCCLUSION4069: &str = "1.2.840.10008.6.1.1509";
+    /// Orthodontic Treatment Progress (4070) (1.2.840.10008.6.1.1510)
     pub const ORTHODONTIC_TREATMENT_PROGRESS4070: &str = "1.2.840.10008.6.1.1510";
+    /// General Photography Device (4071) (1.2.840.10008.6.1.1511)
     pub const GENERAL_PHOTOGRAPHY_DEVICE4071: &str = "1.2.840.10008.6.1.1511";
+    /// Devices for the Purpose of Dental Photography (4072) (1.2.840.10008.6.1.1512)
     pub const DEVICES_FOR_THE_PURPOSE_OF_DENTAL_PHOTOGRAPHY4072: &str = "1.2.840.10008.6.1.1512";
+    /// CTDI Phantom Device (4053) (1.2.840.10008.6.1.1513)
     pub const CTDI_PHANTOM_DEVICE4053: &str = "1.2.840.10008.6.1.1513";
+    /// Diagnostic Imaging Procedure without IV Contrast (108) (1.2.840.10008.6.1.1514)
     pub const DIAGNOSTIC_IMAGING_PROCEDURE_WITHOUT_IV_CONTRAST108: &str = "1.2.840.10008.6.1.1514";
+    /// Diagnostic Imaging Procedure with IV Contrast (109) (1.2.840.10008.6.1.1515)
     pub const DIAGNOSTIC_IMAGING_PROCEDURE_WITH_IV_CONTRAST109: &str = "1.2.840.10008.6.1.1515";
+    /// Structural Heart Procedure (12331) (1.2.840.10008.6.1.1516)
     pub const STRUCTURAL_HEART_PROCEDURE12331: &str = "1.2.840.10008.6.1.1516";
+    /// Structural Heart Device (12332) (1.2.840.10008.6.1.1517)
     pub const STRUCTURAL_HEART_DEVICE12332: &str = "1.2.840.10008.6.1.1517";
+    /// Structural Heart Measurement (12333) (1.2.840.10008.6.1.1518)
     pub const STRUCTURAL_HEART_MEASUREMENT12333: &str = "1.2.840.10008.6.1.1518";
+    /// Aortic Valve Structural Measurement (12334) (1.2.840.10008.6.1.1519)
     pub const AORTIC_VALVE_STRUCTURAL_MEASUREMENT12334: &str = "1.2.840.10008.6.1.1519";
+    /// Mitral Valve Structural Measurement (12335) (1.2.840.10008.6.1.1520)
     pub const MITRAL_VALVE_STRUCTURAL_MEASUREMENT12335: &str = "1.2.840.10008.6.1.1520";
+    /// Tricuspid Valve Structural Measurement (12336) (1.2.840.10008.6.1.1521)
     pub const TRICUSPID_VALVE_STRUCTURAL_MEASUREMENT12336: &str = "1.2.840.10008.6.1.1521";
+    /// Structural Heart Echo Measurement (12337) (1.2.840.10008.6.1.1522)
     pub const STRUCTURAL_HEART_ECHO_MEASUREMENT12337: &str = "1.2.840.10008.6.1.1522";
+    /// Left Atrial Appendage Closure Measurement (12338) (1.2.840.10008.6.1.1523)
     pub const LEFT_ATRIAL_APPENDAGE_CLOSURE_MEASUREMENT12338: &str = "1.2.840.10008.6.1.1523";
+    /// Structural Heart Procedure Anatomic Site (12339) (1.2.840.10008.6.1.1524)
     pub const STRUCTURAL_HEART_PROCEDURE_ANATOMIC_SITE12339: &str = "1.2.840.10008.6.1.1524";
+    /// Indication for Structural Heart Procedure (12341) (1.2.840.10008.6.1.1525)
     pub const INDICATION_FOR_STRUCTURAL_HEART_PROCEDURE12341: &str = "1.2.840.10008.6.1.1525";
+    /// Bradycardiac Agent (12342) (1.2.840.10008.6.1.1526)
     pub const BRADYCARDIAC_AGENT12342: &str = "1.2.840.10008.6.1.1526";
+    /// Transesophageal Echocardiography Scan Plane (12343) (1.2.840.10008.6.1.1527)
     pub const TRANSESOPHAGEAL_ECHOCARDIOGRAPHY_SCAN_PLANE12343: &str = "1.2.840.10008.6.1.1527";
+    /// Structural Heart Measurement Report Document Title (12344) (1.2.840.10008.6.1.1528)
     pub const STRUCTURAL_HEART_MEASUREMENT_REPORT_DOCUMENT_TITLE12344: &str = "1.2.840.10008.6.1.1528";
+    /// Person Gender Identity (7458) (1.2.840.10008.6.1.1529)
     pub const PERSON_GENDER_IDENTITY7458: &str = "1.2.840.10008.6.1.1529";
+    /// Category of Sex Parameters for Clinical Use (7459) (1.2.840.10008.6.1.1530)
     pub const CATEGORY_OF_SEX_PARAMETERS_FOR_CLINICAL_USE7459: &str = "1.2.840.10008.6.1.1530";
+    /// Third Person Pronoun Set (7448) (1.2.840.10008.6.1.1531)
     pub const THIRD_PERSON_PRONOUN_SET7448: &str = "1.2.840.10008.6.1.1531";
+    /// Cardiac Structure Calcification Qualitative Evaluation (12345) (1.2.840.10008.6.1.1532)
     pub const CARDIAC_STRUCTURE_CALCIFICATION_QUALITATIVE_EVALUATION12345: &str = "1.2.840.10008.6.1.1532";
+    /// Visual Field Measurements (4280) (1.2.840.10008.6.1.1533)
     pub const VISUAL_FIELD_MEASUREMENTS4280: &str = "1.2.840.10008.6.1.1533";
+    /// Optic Disc Key Measurements (4281) (1.2.840.10008.6.1.1534)
     pub const OPTIC_DISC_KEY_MEASUREMENTS4281: &str = "1.2.840.10008.6.1.1534";
+    /// Retinal Sector Methods (4282) (1.2.840.10008.6.1.1535)
     pub const RETINAL_SECTOR_METHODS4282: &str = "1.2.840.10008.6.1.1535";
+    /// RNFL Sector Measurements (4283) (1.2.840.10008.6.1.1536)
     pub const RNFL_SECTOR_MEASUREMENTS4283: &str = "1.2.840.10008.6.1.1536";
+    /// RNFL Clockface Measurements (4284) (1.2.840.10008.6.1.1537)
     pub const RNFL_CLOCKFACE_MEASUREMENTS4284: &str = "1.2.840.10008.6.1.1537";
+    /// Macular Thickness Key Measurements (4285) (1.2.840.10008.6.1.1538)
     pub const MACULAR_THICKNESS_KEY_MEASUREMENTS4285: &str = "1.2.840.10008.6.1.1538";
+    /// Ganglion Cell Measurement Extent (4286) (1.2.840.10008.6.1.1539)
     pub const GANGLION_CELL_MEASUREMENT_EXTENT4286: &str = "1.2.840.10008.6.1.1539";
+    /// Ganglion Cell Key Measurements (4287) (1.2.840.10008.6.1.1540)
     pub const GANGLION_CELL_KEY_MEASUREMENTS4287: &str = "1.2.840.10008.6.1.1540";
+    /// Ganglion Cell Sector Measurements (4288) (1.2.840.10008.6.1.1541)
     pub const GANGLION_CELL_SECTOR_MEASUREMENTS4288: &str = "1.2.840.10008.6.1.1541";
+    /// Ganglion Cell Sector Methods (4289) (1.2.840.10008.6.1.1542)
     pub const GANGLION_CELL_SECTOR_METHODS4289: &str = "1.2.840.10008.6.1.1542";
+    /// Endothelial Cell Count Measurements (4290) (1.2.840.10008.6.1.1543)
     pub const ENDOTHELIAL_CELL_COUNT_MEASUREMENTS4290: &str = "1.2.840.10008.6.1.1543";
+    /// Ophthalmic Image ROI Measurements (4291) (1.2.840.10008.6.1.1544)
     pub const OPHTHALMIC_IMAGE_ROI_MEASUREMENTS4291: &str = "1.2.840.10008.6.1.1544";
+    /// RT Plan Approval Assertion (9584) (1.2.840.10008.6.1.1545)
     pub const RT_PLAN_APPROVAL_ASSERTION9584: &str = "1.2.840.10008.6.1.1545";
+    /// Estimated Delivery Date Method (12026) (1.2.840.10008.6.1.1546)
     pub const ESTIMATED_DELIVERY_DATE_METHOD12026: &str = "1.2.840.10008.6.1.1546";
+    /// RT Dose Calculation Algorithm Family (9585) (1.2.840.10008.6.1.1547)
     pub const RT_DOSE_CALCULATION_ALGORITHM_FAMILY9585: &str = "1.2.840.10008.6.1.1547";
+    /// Dose Index for Dose Calibration (10012) (1.2.840.10008.6.1.1548)
     pub const DOSE_INDEX_FOR_DOSE_CALIBRATION10012: &str = "1.2.840.10008.6.1.1548";
+    /// Ultrasound Attenuation Imaging Site (12036) (1.2.840.10008.6.1.1549)
     pub const ULTRASOUND_ATTENUATION_IMAGING_SITE12036: &str = "1.2.840.10008.6.1.1549";
+    /// Fetal Anatomy Survey Assessment (12040) (1.2.840.10008.6.1.1550)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT12040: &str = "1.2.840.10008.6.1.1550";
+    /// Fetal Anatomy Survey Assessment - Head (12041) (1.2.840.10008.6.1.1551)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_HEAD12041: &str = "1.2.840.10008.6.1.1551";
+    /// Fetal Anatomy Survey Assessment - Face and Neck (12042) (1.2.840.10008.6.1.1552)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_FACE_AND_NECK12042: &str = "1.2.840.10008.6.1.1552";
+    /// Fetal Anatomy Survey Assessment - Chest (12043) (1.2.840.10008.6.1.1553)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_CHEST12043: &str = "1.2.840.10008.6.1.1553";
+    /// Fetal Anatomy Survey Assessment - Heart (12044) (1.2.840.10008.6.1.1554)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_HEART12044: &str = "1.2.840.10008.6.1.1554";
+    /// Fetal Anatomy Survey Assessment - Abdomen and Pelvis (12045) (1.2.840.10008.6.1.1555)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_ABDOMEN_AND_PELVIS12045: &str = "1.2.840.10008.6.1.1555";
+    /// Fetal Anatomy Survey Assessment - Spine (12046) (1.2.840.10008.6.1.1556)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_SPINE12046: &str = "1.2.840.10008.6.1.1556";
+    /// Fetal Anatomy Survey Assessment - Extremities (12047) (1.2.840.10008.6.1.1557)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_EXTREMITIES12047: &str = "1.2.840.10008.6.1.1557";
+    /// Fetal Anatomy Survey Assessment - Maternal (12048) (1.2.840.10008.6.1.1558)
     pub const FETAL_ANATOMY_SURVEY_ASSESSMENT_MATERNAL12048: &str = "1.2.840.10008.6.1.1558";
+    /// Fetal Anatomy Survey Practice Guideline (12049) (1.2.840.10008.6.1.1559)
     pub const FETAL_ANATOMY_SURVEY_PRACTICE_GUIDELINE12049: &str = "1.2.840.10008.6.1.1559";
+    /// Sensitive Content Category (900) (1.2.840.10008.6.1.1560)
     pub const SENSITIVE_CONTENT_CATEGORY900: &str = "1.2.840.10008.6.1.1560";
+    /// Sensitive Content Detail (901) (1.2.840.10008.6.1.1561)
     pub const SENSITIVE_CONTENT_DETAIL901: &str = "1.2.840.10008.6.1.1561";
+    /// Application Type Code (406) (1.2.840.10008.6.1.1562)
     pub const APPLICATION_TYPE_CODE406: &str = "1.2.840.10008.6.1.1562";
+    /// X-Ray Modulation Type (10035) (1.2.840.10008.6.1.1563)
     pub const X_RAY_MODULATION_TYPE10035: &str = "1.2.840.10008.6.1.1563";
+    /// Radiotherapy Dose Real World Units (9586) (1.2.840.10008.6.1.1564)
     pub const RADIOTHERAPY_DOSE_REAL_WORLD_UNITS9586: &str = "1.2.840.10008.6.1.1564";
+    /// Radiotherapy Dose Interpreted Type Codes (9587) (1.2.840.10008.6.1.1565)
     pub const RADIOTHERAPY_DOSE_INTERPRETED_TYPE_CODES9587: &str = "1.2.840.10008.6.1.1565";
+    /// Radiotherapy Dose Interpreted Type Modifier Codes (9588) (1.2.840.10008.6.1.1566)
     pub const RADIOTHERAPY_DOSE_INTERPRETED_TYPE_MODIFIER_CODES9588: &str = "1.2.840.10008.6.1.1566";
+    /// Radiotherapy Dose Intent Codes (9589) (1.2.840.10008.6.1.1567)
     pub const RADIOTHERAPY_DOSE_INTENT_CODES9589: &str = "1.2.840.10008.6.1.1567";
+    /// Quality Segmentation Property Type (7164) (1.2.840.10008.6.1.1568)
     pub const QUALITY_SEGMENTATION_PROPERTY_TYPE7164: &str = "1.2.840.10008.6.1.1568";
+    /// Ultrasound Z-Score Population Index (12027) (1.2.840.10008.6.1.1569)
     pub const ULTRASOUND_Z_SCORE_POPULATION_INDEX12027: &str = "1.2.840.10008.6.1.1569";
+    /// Fetal Ultrasound Z-Score Reference Authority (12028) (1.2.840.10008.6.1.1570)
     pub const FETAL_ULTRASOUND_Z_SCORE_REFERENCE_AUTHORITY12028: &str = "1.2.840.10008.6.1.1570";
+    /// Metal Artifact Reduction Algorithm Family (10036) (1.2.840.10008.6.1.1571)
     pub const METAL_ARTIFACT_REDUCTION_ALGORITHM_FAMILY10036: &str = "1.2.840.10008.6.1.1571";
 }

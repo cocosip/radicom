@@ -1,4 +1,4 @@
-//! DICOM XML export (XML-01; docs/architecture.md §12).
+//! DICOM XML export (XML-01).
 //!
 //! One-way export to fo-dicom's `NativeDicomModel` shape:
 //!
@@ -153,7 +153,7 @@ fn write_values(out: &mut String, element: &DicomElement, depth: usize) -> Resul
     }
     Ok(())
 }
-/// The text of every value component, `\`-joined (§12.1).
+/// The text of every value component, `\`-joined.
 fn text_form(element: &DicomElement, vr: Vr) -> Result<String, Error> {
     match element.value().as_buffer() {
         // A byte-backed string VR (e.g. an unloaded BulkDataURI) is text, not a
@@ -224,7 +224,7 @@ fn raw_units_text(raw: &radicom::model::buffer::SharedBuffer, vr: Vr) -> Result<
     Ok(parts.join("\\"))
 }
 
-/// Writes PN as the Native DICOM Model shape (§12.1, PS3.19 / PS3.18 F.3.1):
+/// Writes PN as the Native DICOM Model shape (PS3.19 / PS3.18 F.3.1):
 /// one `<PersonName number="n">` per value (VM `\`-separated), each carrying
 /// `<Alphabetic>`/`<Ideographic>`/`<Phonetic>` groups of named component
 /// elements `<FamilyName>`/`<GivenName>`/`<MiddleName>`/`<NamePrefix>`/`<NameSuffix>`.
@@ -301,7 +301,7 @@ fn write_inline_binary(
     Ok(())
 }
 
-/// Writes a sequence attribute with its items nested as `<Item>` (§12.1).
+/// Writes a sequence attribute with its items nested as `<Item>`.
 fn write_sequence(out: &mut String, sequence: &DicomSequence, depth: usize) -> Result<(), Error> {
     indent(out, depth);
     write_attribute_open(out, sequence.tag(), Vr::Sq)?;
@@ -330,7 +330,7 @@ fn escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // XML 1.0 Char production: #x9 | #xA | #xD | [#x20-#xD7FF] | ...
+            // XML 1.0 Char production: #x9 | #xA | #xD | [#x20-#xD7FF] |...
             '\u{9}' | '\u{A}' | '\u{D}' => out.push(ch),
             ch if (ch as u32) < 0x20 || ch == '\u{FFFE}' || ch == '\u{FFFF}' => {
                 out.push('\u{FFFD}')
@@ -532,7 +532,7 @@ mod tests {
     }
 
     /// The export must be well-formed XML, not just well-formed-looking text:
-    /// parse it back and walk the element tree (docs §8: XML snapshot tests).
+    /// parse it back and walk the element tree (docs: XML snapshot tests).
     #[test]
     fn the_export_parses_as_well_formed_xml() {
         use quick_xml::events::Event;

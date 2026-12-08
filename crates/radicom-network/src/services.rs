@@ -1,4 +1,4 @@
-//! Services: C-ECHO and C-STORE (SRV-02/03; docs/architecture.md §11).
+//! Services: C-ECHO and C-STORE (SRV-02/03).
 //!
 //! Providers are the SCP-side hooks. The built-in `VerificationProvider`
 //! answers C-ECHO; everything else is user code.
@@ -23,11 +23,12 @@ pub struct AssociationInfo {
     pub called_ae: String,
 }
 
-/// A C-ECHO request (§11.4).
+/// A C-ECHO request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CEchoRequest {
     /// Message ID; zero asks high-level send APIs to allocate one.
     pub message_id: u16,
+    /// The Verification SOP Class UID the peer should answer for.
     pub affected_sop_class_uid: String,
 }
 
@@ -53,15 +54,19 @@ impl CEchoRequest {
     }
 }
 
-/// A C-ECHO response (§11.4).
+/// A C-ECHO response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CEchoResponse {
+    /// `(0000,0120) Message ID Being Responded To` copied from the request.
     pub message_id_being_responded_to: u16,
+    /// The status code, typically `0x0000` for a successful verification.
     pub status: u16,
+    /// The Verification SOP Class UID echoed back, or empty when omitted.
     pub affected_sop_class_uid: String,
 }
 
 impl CEchoResponse {
+    /// A Success response echoing the request's Message ID and class UID.
     pub fn success(request: &CEchoRequest) -> Self {
         CEchoResponse {
             message_id_being_responded_to: request.message_id,
@@ -70,6 +75,7 @@ impl CEchoResponse {
         }
     }
 
+    /// A response carrying `code` as its status, e.g. `SOP_CLASS_NOT_SUPPORTED`.
     pub fn failure(request: &CEchoRequest, code: u16) -> Self {
         CEchoResponse {
             message_id_being_responded_to: request.message_id,
@@ -78,6 +84,7 @@ impl CEchoResponse {
         }
     }
 
+    /// The CEchoRsp command for this response; no dataset follows.
     pub fn to_command(&self) -> Command {
         let mut command =
             Command::request(CommandField::CEchoRsp, self.message_id_being_responded_to);
@@ -89,6 +96,7 @@ impl CEchoResponse {
         command
     }
 
+    /// Reads a response off the wire, requiring the Status field.
     pub fn from_command(command: &Command) -> Result<Self> {
         if command.field != CommandField::CEchoRsp {
             return Err(NetworkError::protocol("not a C-ECHO response"));
@@ -107,22 +115,28 @@ impl CEchoResponse {
         })
     }
 
+    /// Classifies the status code into success, pending, cancel or failure.
     pub fn state(&self) -> StatusState {
         crate::dimse::classify(self.status)
     }
 }
 
-/// A C-STORE request (§11.4).
+/// A C-STORE request.
 #[derive(Debug, Clone)]
 pub struct CStoreRequest {
     /// Message ID; zero asks high-level send APIs to allocate one.
     pub message_id: u16,
+    /// `(0000,0002) Affected SOP Class UID` of the instance.
     pub affected_sop_class_uid: String,
+    /// `(0000,1000) Affected SOP Instance UID` of the instance.
     pub affected_sop_instance_uid: String,
+    /// The requested `(0000,0700) Priority` of the storage operation.
     pub priority: crate::dimse::Priority,
+    /// The instance to hand to the SCP; it supplies the dataset bytes.
     pub file: DicomFile,
-    /// Set when the SCP is receiving a C-MOVE sub-operation (§11.4).
+    /// Set when the SCP is receiving a C-MOVE sub-operation.
     pub move_originator_ae_title: Option<String>,
+    /// `(0000,1030) Move Originator Message ID`, for a C-MOVE sub-operation.
     pub move_originator_message_id: Option<u16>,
 }
 
@@ -155,17 +169,23 @@ impl CStoreRequest {
     }
 }
 
-/// A C-STORE response (§11.4).
+/// A C-STORE response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CStoreResponse {
+    /// `(0000,0120) Message ID Being Responded To` copied from the request.
     pub message_id_being_responded_to: u16,
+    /// The storage outcome, typically `0x0000` when the instance was stored.
     pub status: u16,
+    /// Affected SOP Class UID echoed back, or empty when not supplied.
     pub affected_sop_class_uid: String,
+    /// Affected SOP Instance UID echoed back, or empty when not supplied.
     pub affected_sop_instance_uid: String,
+    /// `(0000,0902) Error Comment`, only set for failures and capped at LO.
     pub error_comment: Option<String>,
 }
 
 impl CStoreResponse {
+    /// A Success response copying the request's Message ID and UIDs.
     pub fn success(request: &CStoreRequest) -> Self {
         CStoreResponse {
             message_id_being_responded_to: request.message_id,
@@ -176,7 +196,7 @@ impl CStoreResponse {
         }
     }
 
-    /// A failure whose comment is truncated to the LO limit (§11.4).
+    /// A failure whose comment is truncated to the LO limit.
     pub fn failure(request: &CStoreRequest, code: u16, comment: impl Into<String>) -> Self {
         CStoreResponse {
             message_id_being_responded_to: request.message_id,
@@ -187,6 +207,7 @@ impl CStoreResponse {
         }
     }
 
+    /// The CStoreRsp command for this response; no dataset follows.
     pub fn to_command(&self) -> Command {
         let mut command =
             Command::request(CommandField::CStoreRsp, self.message_id_being_responded_to);
@@ -201,6 +222,7 @@ impl CStoreResponse {
         command
     }
 
+    /// Reads a response off the wire, requiring the Message ID and Status fields.
     pub fn from_command(command: &Command) -> Result<Self> {
         if command.field != CommandField::CStoreRsp {
             return Err(NetworkError::protocol("not a C-STORE response"));
@@ -229,19 +251,20 @@ impl CStoreResponse {
         })
     }
 
+    /// Classifies the status code into success, pending, cancel or failure.
     pub fn state(&self) -> StatusState {
         crate::dimse::classify(self.status)
     }
 }
 
-/// The SCP-side hook set (§11.4).
+/// The SCP-side hook set.
 #[async_trait]
 pub trait ServiceProvider: Send + Sync {
-    /// Abstract syntaxes this provider serves; drives PC negotiation (§11.4).
+    /// Abstract syntaxes this provider serves; drives PC negotiation.
     ///
     /// A C-GET provider must also list the storage classes it will push back,
     /// because those presentation contexts are what the reverse C-STORE
-    /// sub-operations travel on (§11.4).
+    /// sub-operations travel on.
     fn supported_sop_classes(&self) -> Vec<String>;
 
     /// Answers C-ECHO.
@@ -260,7 +283,7 @@ pub trait ServiceProvider: Send + Sync {
     }
 
     /// Answers a C-FIND with a stream of Pending items and one terminal
-    /// response (§11.4). The default refuses, so a provider opts in explicitly.
+    /// response. The default refuses, so a provider opts in explicitly.
     fn on_c_find<'a>(
         &'a self,
         request: &'a crate::cfind::CFindRequest,
@@ -274,7 +297,7 @@ pub trait ServiceProvider: Send + Sync {
     }
 
     /// Answers a C-MOVE with a stream of Pending progress and one terminal
-    /// response (§11.4).
+    /// response.
     ///
     /// The provider resolves the destination AE title and pushes the instances
     /// itself with [`crate::cmove::store_to_destination`]; the engine only
@@ -291,7 +314,7 @@ pub trait ServiceProvider: Send + Sync {
         }))
     }
 
-    /// Answers a C-GET (§11.4).
+    /// Answers a C-GET.
     ///
     /// The provider yields instances; the engine turns each into a reverse
     /// C-STORE sub-operation on the same association, so a provider never
@@ -310,7 +333,7 @@ pub trait ServiceProvider: Send + Sync {
         }))
     }
 
-    /// Answers an N-EVENT-REPORT (§11.4). Defaults to unsupported.
+    /// Answers an N-EVENT-REPORT. Defaults to unsupported.
     async fn on_n_event_report(
         &self,
         _request: &crate::nservice::NServiceRequest,
@@ -320,7 +343,7 @@ pub trait ServiceProvider: Send + Sync {
         ))
     }
 
-    /// Answers an N-GET (§11.4). Defaults to unsupported.
+    /// Answers an N-GET. Defaults to unsupported.
     async fn on_n_get(
         &self,
         _request: &crate::nservice::NServiceRequest,
@@ -330,7 +353,7 @@ pub trait ServiceProvider: Send + Sync {
         ))
     }
 
-    /// Answers an N-SET (§11.4). Defaults to unsupported.
+    /// Answers an N-SET. Defaults to unsupported.
     async fn on_n_set(
         &self,
         _request: &crate::nservice::NServiceRequest,
@@ -340,7 +363,7 @@ pub trait ServiceProvider: Send + Sync {
         ))
     }
 
-    /// Answers an N-ACTION (§11.4). Defaults to unsupported.
+    /// Answers an N-ACTION. Defaults to unsupported.
     async fn on_n_action(
         &self,
         _request: &crate::nservice::NServiceRequest,
@@ -353,10 +376,10 @@ pub trait ServiceProvider: Send + Sync {
     /// N-EVENT-REPORT requests to push after an N-ACTION response (H2).
     ///
     /// Mirrors fo-dicom `IDicomNEventReportRequestProvider
-    /// .OnSendNEventReportRequestAsync`: the SCP of the service class answers
+    ///.OnSendNEventReportRequestAsync`: the SCP of the service class answers
     /// N-ACTION, then reports the resulting event to the SCU on the *same*
     /// association. The engine assigns each request's message ID and sends it
-    /// only when this side holds the service class's SCP role (§11.2 — the
+    /// only when this side holds the service class's SCP role (— the
     /// acceptor by default; with role selection the `AcceptedContexts::can_scu`
     /// predicate decides). A peer that rejected the report's status is not
     /// treated as a failure of the N-ACTION, which was already answered.
@@ -369,7 +392,7 @@ pub trait ServiceProvider: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Answers an N-CREATE (§11.4). Defaults to unsupported.
+    /// Answers an N-CREATE. Defaults to unsupported.
     async fn on_n_create(
         &self,
         _request: &crate::nservice::NServiceRequest,
@@ -379,7 +402,7 @@ pub trait ServiceProvider: Send + Sync {
         ))
     }
 
-    /// Answers an N-DELETE (§11.4). Defaults to unsupported.
+    /// Answers an N-DELETE. Defaults to unsupported.
     async fn on_n_delete(
         &self,
         _request: &crate::nservice::NServiceRequest,
@@ -536,7 +559,7 @@ pub trait ServiceProvider: Send + Sync {
     }
 }
 
-/// The built-in Verification SCP: answers C-ECHO with Success (§11.4).
+/// The built-in Verification SCP: answers C-ECHO with Success.
 #[derive(Debug, Clone, Default)]
 pub struct VerificationProvider;
 
@@ -579,6 +602,7 @@ impl FileStoreProvider {
         }
     }
 
+    /// The directory received instances are written into.
     pub fn directory(&self) -> &std::path::Path {
         &self.directory
     }
@@ -617,7 +641,7 @@ fn store_file_name(instance_uid: &str) -> String {
     if cleaned.is_empty() {
         return "instance".to_string();
     }
-    // The peer controls this string: `CON` (or `NUL`, `COM1`, ...) would open a
+    // The peer controls this string: `CON` (or `NUL`, `COM1`,...) would open a
     // device instead of a file, so the stem is prefixed to keep it a plain name.
     if is_windows_device_name(&cleaned) {
         return format!("_{cleaned}");
@@ -653,7 +677,7 @@ impl ServiceProvider for FileStoreProvider {
         let directory = self.directory.clone();
         let file = request.file.clone();
         let name = store_file_name(&request.affected_sop_instance_uid);
-        // the write is blocking file IO: keep it off the runtime worker (§6)
+        // the write is blocking file IO: keep it off the runtime worker
         let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             std::fs::create_dir_all(&directory)?;
             let target = directory.join(format!("{name}.dcm"));
@@ -682,7 +706,7 @@ impl ServiceProvider for FileStoreProvider {
     }
 }
 
-/// Transfer syntaxes a C-STORE request offers (§11.2).
+/// Transfer syntaxes a C-STORE request offers.
 ///
 /// The instance's own syntax plus any additional ones, with Implicit VR LE
 /// force-included unless the caller opts out.

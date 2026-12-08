@@ -1,12 +1,12 @@
-//! Directory scanner feeding a DICOMDIR builder (MEDIA-03; docs/architecture.md §12).
+//! Directory scanner feeding a DICOMDIR builder (MEDIA-03).
 //!
 //! A recursive directory walk with an optional glob filter, progress/file
 //! events and a configurable depth / error policy. The output feeds a
 //! `DicomDirectory` (the `DicomDirectoryBuilder` in the spec).
 //!
 //! The walk is **synchronous** because the core `radicom` crate has no async
-//! runtime (tokio is isolated in `radicom-network`, per architecture §"heavy
-//! deps isolated"). This is the normal split: a caller in an async context runs
+//! runtime (tokio is isolated in `radicom-network`, its only async consumer).
+//! This is the normal split: a caller in an async context runs
 //! the scan on a blocking thread and forwards the events, rather than pulling a
 //! runtime into the data-model crate. The event stream is the same either way.
 
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-/// What the scanner does when a directory entry cannot be read (§12.2).
+/// What the scanner does when a directory entry cannot be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScanErrorPolicy {
     /// Record the error and keep walking (the safe default).
@@ -28,7 +28,7 @@ pub enum ScanErrorPolicy {
     Stop,
 }
 
-/// Scan configuration (§12.2).
+/// Scan configuration.
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
     /// Maximum recursion depth; `0` scans only the root, `None` is unlimited.
@@ -76,19 +76,33 @@ impl ScanControl {
     }
 }
 
-/// A progress or file event during a scan (§12.2).
+/// A progress or file event during a scan.
 #[derive(Debug, Clone)]
 pub enum ScanEvent {
     /// Emitted after each matched file with running totals.
-    Progress { scanned: usize, matched: usize },
+    Progress {
+        /// Files seen so far, before the glob filter.
+        scanned: usize,
+        /// Files matched so far.
+        matched: usize,
+    },
     /// Emitted for each matched file, before it is opened.
-    File { path: PathBuf, index: usize },
+    File {
+        /// Path of the matched file.
+        path: PathBuf,
+        /// Zero-based index of the file among those matched so far.
+        index: usize,
+    },
     /// Emitted once after a scan completes successfully.
-    Complete { summary: ScanSummary },
+    Complete {
+        /// Totals for the completed scan.
+        summary: ScanSummary,
+    },
 }
 
-/// Receives scan events (§12.2). Implement to stream progress or collect files.
+/// Receives scan events. Implement to stream progress or collect files.
 pub trait ScanVisitor {
+    /// Handles one event; called on the thread running the scan.
     fn on_event(&mut self, event: ScanEvent);
 }
 
@@ -102,7 +116,7 @@ where
     }
 }
 
-/// Result summary of a scan (§12.2).
+/// Result summary of a scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanSummary {
     /// Directories visited.
@@ -117,7 +131,7 @@ pub struct ScanSummary {
     pub stopped: bool,
 }
 
-/// Scans `root` and feeds matched files to `on_match` (§12.2).
+/// Scans `root` and feeds matched files to `on_match`.
 ///
 /// `on_match` is called with the file path and may return an error to abort
 /// (used to wire the DICOMDIR builder). Events go to `visitor`.
@@ -294,7 +308,7 @@ fn handle_error(
     }
 }
 
-/// A DICOMDIR builder driven by the scanner (§12.2).
+/// A DICOMDIR builder driven by the scanner.
 ///
 /// Collects matched files, then turns them into a `DicomDirectory` in one pass.
 pub struct DicomDirectoryBuilder {
@@ -304,6 +318,7 @@ pub struct DicomDirectoryBuilder {
 }
 
 impl DicomDirectoryBuilder {
+    /// Creates a builder whose directory gets `file_set_id` as (0004,1130).
     pub fn new(file_set_id: impl Into<String>) -> Self {
         DicomDirectoryBuilder {
             file_set_id: file_set_id.into(),
@@ -342,7 +357,7 @@ impl DicomDirectoryBuilder {
         )
     }
 
-    /// Builds the directory, attaching an icon to every record (§12.2).
+    /// Builds the directory, attaching an icon to every record.
     pub fn build_with_icon<E>(
         self,
         mut file_id: impl FnMut(&Path) -> PathBuf,
@@ -392,7 +407,7 @@ where
     Ok(directory)
 }
 
-/// A glob matcher for a single file name supporting `*` and `?` (§12.2).
+/// A glob matcher for a single file name supporting `*` and `?`.
 ///
 /// The pattern is always applied to one file name, never a full path: `*`
 /// matches any run of characters (including none), `?` matches exactly one
@@ -405,6 +420,7 @@ pub struct Glob {
 }
 
 impl Glob {
+    /// Compiles a single-file-name glob pattern; an empty pattern is an error.
     pub fn new(pattern: &str) -> Result<Glob, Error> {
         if pattern.is_empty() {
             return Err(Error::File(crate::error::FileError::Other(
@@ -544,7 +560,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(summary.files_seen, 3, "all files seen");
-        assert_eq!(summary.files_matched, 2, "only .dcm matched");
+        assert_eq!(summary.files_matched, 2, "only.dcm matched");
         assert_eq!(seen.len(), 2);
         let _ = fs::remove_dir_all(dir);
     }
@@ -818,7 +834,7 @@ mod tests {
         }
         let directory = builder
             .build::<Error>(|path| {
-                // PS3.10 §8.2: a File ID is 1-8 characters of A-Z, 0-9, _.
+                // PS3.10 : a File ID is 1-8 characters of A-Z, 0-9, _.
                 let stem = path
                     .file_stem()
                     .and_then(|stem| stem.to_str())
@@ -984,7 +1000,7 @@ mod tests {
 
     #[test]
     fn a_file_that_parses_but_cannot_be_recorded_fails_the_build() {
-        // docs §12.2: a file that parses but cannot be recorded is always an
+        // docs: a file that parses but cannot be recorded is always an
         // error — never a fabricated record and never a panic.
         let dir = temp_dir("build-type1");
         let mut dataset = crate::model::dataset::Dataset::new();

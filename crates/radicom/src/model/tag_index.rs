@@ -1,4 +1,4 @@
-//! Tag interning index (TAG-04; docs/architecture.md §1).
+//! Tag interning index (TAG-04).
 //!
 //! `Tag` holds no allocation (`private_creator: None` for a public tag), so a
 //! freshly constructed tag is already as cheap as an interned one: the reader

@@ -1,5 +1,5 @@
 //! Codec interface contract, parameters and registry
-//! (CODEC-01..03/05; docs/architecture.md §9).
+//! (CODEC-01..03/05).
 //!
 //! The core ships **zero codecs** (divergence D10). Every implementation —
 //! JPEG family, JPEG-LS, J2K, HTJ2K and DICOM RLE — lives in radicom-codecs
@@ -15,7 +15,7 @@ use crate::model::transfer_syntax::TransferSyntax;
 use crate::pixel::{PixelData, PixelDataRef};
 use std::sync::{Arc, LazyLock, RwLock};
 
-// -- parameters (CODEC-02, §9.1) -----------------------------------------
+// -- parameters (CODEC-02) -----------------------------------------
 
 /// Chroma sample factor for JPEG encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -32,10 +32,15 @@ pub enum SampleFactor {
 pub struct JpegParams {
     /// 0..=100.
     pub quality: u32,
+    /// Smoothing factor forwarded to the encoder.
     pub smoothing_factor: u32,
+    /// Whether the encoder converts colour samples to RGB before writing.
     pub convert_colorspace_to_rgb: bool,
+    /// Chroma sample factor used when encoding colour data.
     pub sample_factor: SampleFactor,
+    /// Sample predictor passed to the encoder; `1` is the default.
     pub predictor: u32,
+    /// Point transform applied to the output samples.
     pub point_transform: u32,
     /// Restart interval in MCUs (T.81 DRI); `0` emits no DRI and no `RSTm`.
     pub restart_interval: u16,
@@ -62,9 +67,13 @@ pub struct J2kParams {
     pub irreversible: bool,
     /// Compression ratio.
     pub rate: u32,
+    /// Additional compression ratio levels; empty by default.
     pub rate_levels: Vec<u32>,
+    /// Whether the encoder may apply the multi-component transform.
     pub allow_mct: bool,
+    /// Whether encoding rewrites the Photometric Interpretation to match the output.
     pub update_photometric_interpretation: bool,
+    /// Whether signed samples are encoded as unsigned.
     pub encode_signed_as_unsigned: bool,
 }
 
@@ -84,21 +93,31 @@ impl Default for J2kParams {
 /// Progression order for HTJ2K.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProgressionOrder {
+    /// LRCP: layer, resolution, component, precinct.
     #[default]
     Lrcp,
+    /// RLCP: resolution, layer, component, precinct.
     Rlcp,
+    /// RPCL: resolution, precinct, component, layer.
     Rpcl,
+    /// PCRL: precinct, component, resolution, layer.
     Pcrl,
+    /// CPRL: component, precinct, resolution, layer.
     Cprl,
 }
 
 /// HTJ2K parameters.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HtJ2kParams {
+    /// `true` = irreversible 9/7, `false` = reversible 5/3.
     pub irreversible: bool,
+    /// Number of wavelet decomposition levels.
     pub decompositions: u32,
+    /// Whether the encoder applies the multi-component colour transform.
     pub employ_color_transform: bool,
+    /// Progression order of the codestream.
     pub progression_order: ProgressionOrder,
+    /// Whether to insert TLM (tile-part length) markers.
     pub insert_tlm_markers: bool,
     /// Irreversible quality, 1 (lowest) to 100 (highest); 0 selects the
     /// encoder's default step table.
@@ -128,7 +147,9 @@ pub struct JpegLsParams {
     pub interleave_mode: u32,
     /// 0 = none, 1 = HP1, 2 = HP2, 3 = HP3.
     pub color_transformation: u32,
+    /// JPEG-LS preset coding parameters.
     pub preset_coding_params: u32,
+    /// Whether the encoder resets its context models.
     pub reset_contexts: bool,
     /// Restart interval in MCUs (T.87 DRI); `0` emits no DRI and no `RSTm`.
     pub restart_interval: u16,
@@ -137,11 +158,16 @@ pub struct JpegLsParams {
 /// Codec parameters, one variant per codec family.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum CodecParams {
+    /// No parameters; the codec's own defaults apply.
     #[default]
     None,
+    /// JPEG (Process 1/2&4) parameters.
     Jpeg(JpegParams),
+    /// JPEG 2000 parameters.
     Jpeg2000(J2kParams),
+    /// HTJ2K parameters.
     HtJpeg2000(HtJ2kParams),
+    /// JPEG-LS parameters.
     JpegLs(JpegLsParams),
 }
 
@@ -154,6 +180,7 @@ impl CodecParams {
         }
     }
 
+    /// The JPEG 2000 variant's parameters, if this is a JPEG 2000 parameter set.
     pub fn as_j2k(&self) -> Option<&J2kParams> {
         match self {
             CodecParams::Jpeg2000(p) => Some(p),
@@ -161,6 +188,7 @@ impl CodecParams {
         }
     }
 
+    /// The HTJ2K variant's parameters, if this is an HTJ2K parameter set.
     pub fn as_htj2k(&self) -> Option<&HtJ2kParams> {
         match self {
             CodecParams::HtJpeg2000(p) => Some(p),
@@ -168,6 +196,7 @@ impl CodecParams {
         }
     }
 
+    /// The JPEG-LS variant's parameters, if this is a JPEG-LS parameter set.
     pub fn as_jpegls(&self) -> Option<&JpegLsParams> {
         match self {
             CodecParams::JpegLs(p) => Some(p),
@@ -176,7 +205,7 @@ impl CodecParams {
     }
 }
 
-// -- codec trait (CODEC-01, §9.1) ----------------------------------------
+// -- codec trait (CODEC-01) ----------------------------------------
 
 /// A codec for one transfer syntax. Implementations live in
 /// radicom-codecs only.
@@ -213,10 +242,11 @@ pub trait Codec: Send + Sync {
     ) -> Result<(), Error>;
 }
 
-// -- registry (CODEC-03, §9.1) ---------------------------------------------
+// -- registry (CODEC-03) ---------------------------------------------
 
 /// Resolves transfer syntaxes to codecs.
 pub trait CodecRegistry: Send + Sync {
+    /// True when a codec is registered for `syntax`.
     fn has_codec(&self, syntax: &TransferSyntax) -> bool;
 
     /// True when both sides are non-encapsulated, or a codec exists for

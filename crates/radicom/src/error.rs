@@ -1,4 +1,4 @@
-//! Error hierarchy (feature INF-01, architecture §5).
+//! Error hierarchy (feature INF-01, architecture).
 //!
 //! Every error carries context where available (tag, VR, value fragment,
 //! byte position). Network errors are subtyped so reconnect policies can
@@ -19,35 +19,62 @@ impl fmt::Display for TagRef {
 /// Data-level failures (dataset reads/writes, value conversion).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DataError {
+    /// A dataset lookup found no element under the requested tag.
     #[error("tag {tag} not found")]
-    TagNotFound { tag: TagRef },
+    TagNotFound {
+        /// The tag that was looked up.
+        tag: TagRef,
+    },
+    /// An insert tried to store a tag the dataset already holds.
     #[error("tag {tag} already exists")]
-    TagAlreadyExists { tag: TagRef },
+    TagAlreadyExists {
+        /// The tag that is already present.
+        tag: TagRef,
+    },
+    /// A typed accessor found a value whose VR differs from the one it reads.
     #[error("tag {tag}: value of {expected} expected, found {found}")]
     UnexpectedType {
+        /// The element that was read.
         tag: TagRef,
+        /// The VR the accessor requires.
         expected: &'static str,
+        /// The VR the stored value actually carries.
         found: &'static str,
     },
+    /// A value lookup used an index the element's value list does not have.
     #[error("tag {tag}: value index {index} out of range (count {count})")]
     IndexOutOfRange {
+        /// The element that was indexed.
         tag: TagRef,
+        /// The requested value index.
         index: usize,
+        /// Number of values the element holds.
         count: usize,
     },
+    /// A dictionary-style private tag found no free private creator block.
     #[error("tag {tag}: private creator block exhausted")]
-    PrivateTagResolution { tag: TagRef },
+    PrivateTagResolution {
+        /// The private tag that could not be bound to a creator.
+        tag: TagRef,
+    },
+    /// A value could not be decoded or encoded under the active character set.
     // CORE-25: the tag's display form is derived from `tag`, not stored twice.
     #[error(
         "charset error: {message} (tag: {})",
         .tag.map(|t| t.to_string()).unwrap_or_else(|| "none".into())
     )]
     Encoding {
+        /// The element being converted, or `None` when none is attributable.
         tag: Option<TagRef>,
+        /// What went wrong decoding or encoding the text.
         message: String,
     },
+    /// A data failure reported as free-form text rather than a dedicated kind.
     #[error("{message}")]
-    Other { message: String },
+    Other {
+        /// The failure description.
+        message: String,
+    },
 }
 
 impl DataError {
@@ -64,21 +91,29 @@ impl DataError {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{tag} {vr}: content \"{content}\" does not validate: {reason}")]
 pub struct ValidationFailure {
+    /// The element whose value failed.
     pub tag: TagRef,
+    /// The value's VR code, such as `SH`.
     pub vr: &'static str,
+    /// The offending value text.
     pub content: String,
+    /// Why the value is not conformant.
     pub reason: String,
 }
 
 /// File-level failures (open/save, format detection, meta information).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileError {
+    /// The file could not be recognized or split into meta and dataset.
     #[error("invalid DICOM file: {0}")]
     InvalidFormat(String),
+    /// The detected on-disk format has no supported encoding for saving.
     #[error("format {0} cannot be saved")]
     FormatNotSaveable(String),
+    /// The file meta information a save or replace needs is absent.
     #[error("missing file meta information: {0}")]
     MissingMeta(String),
+    /// A file failure reported as free-form text.
     #[error("{0}")]
     Other(String),
 }
@@ -86,12 +121,31 @@ pub enum FileError {
 /// Parser failures carry the byte position where parsing failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReaderError {
+    /// The stream is not structured as the parser expects at `position`.
     #[error("invalid DICOM stream at byte offset {position}: {message}")]
-    Invalid { message: String, position: u64 },
+    Invalid {
+        /// What the parser found instead of a valid construct.
+        message: String,
+        /// Byte offset where the parse failed.
+        position: u64,
+    },
+    /// Sequence nesting went past the configured depth cap.
     #[error("sequence nesting deeper than {limit} at byte offset {position}")]
-    TooDeep { limit: u32, position: u64 },
+    TooDeep {
+        /// The maximum nesting depth that was exceeded.
+        limit: u32,
+        /// Byte offset at which the overflow was detected.
+        position: u64,
+    },
+    /// The source ended before a value of the declared length was available.
     #[error("unexpected end of stream at byte offset {position} (needed {needed} more bytes)")]
-    Eof { position: u64, needed: u64 },
+    Eof {
+        /// Byte offset of the read that ran out of bytes.
+        position: u64,
+        /// Number of bytes the read required.
+        needed: u64,
+    },
+    /// A parse failure reported as free-form text.
     #[error("{0}")]
     Other(String),
 }
@@ -102,15 +156,28 @@ pub enum ReaderError {
 pub struct WriterError(pub String);
 
 /// Codec/transcoder failures. The single error channel across the
-/// radicom ↔ radicom-codecs boundary (docs/architecture.md §9.1).
+/// radicom ↔ radicom-codecs boundary.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CodecError {
+    /// No codec was registered for the given transfer syntax UID.
     #[error("no codec registered for transfer syntax {0}")]
     NotRegistered(String),
+    /// The codec cannot convert between the two transfer syntaxes.
     #[error("cannot transcode {from} to {to}")]
-    UnsupportedTranscode { from: String, to: String },
+    UnsupportedTranscode {
+        /// Transfer syntax UID of the input.
+        from: String,
+        /// Transfer syntax UID of the requested output.
+        to: String,
+    },
+    /// A registered codec failed while encoding or decoding.
     #[error("codec {codec}: {message}")]
-    Operation { codec: String, message: String },
+    Operation {
+        /// Name of the codec that failed.
+        codec: String,
+        /// The codec's failure message.
+        message: String,
+    },
 }
 
 /// Pixel data / imaging failures.
@@ -121,20 +188,28 @@ pub struct ImagingError(pub String);
 /// Top-level error type for the whole library.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// A dataset-level failure.
     #[error(transparent)]
     Data(#[from] DataError),
+    /// A value failed validation.
     #[error("validation failed: {0}")]
     Validation(#[from] ValidationFailure),
+    /// A file-level failure.
     #[error(transparent)]
     File(#[from] FileError),
+    /// A parse failure.
     #[error(transparent)]
     Reader(#[from] ReaderError),
+    /// A serialization failure.
     #[error(transparent)]
     Writer(#[from] WriterError),
+    /// A codec or transcoding failure.
     #[error(transparent)]
     Codec(#[from] CodecError),
+    /// A pixel data or imaging failure.
     #[error(transparent)]
     Imaging(#[from] ImagingError),
+    /// An I/O failure from the underlying reader or writer.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
 }

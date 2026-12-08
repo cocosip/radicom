@@ -1,4 +1,4 @@
-//! The dataset container (DS-01..05, DS-09; docs/architecture.md §3).
+//! The dataset container (DS-01..05, DS-09).
 
 use crate::error::{DataError, Error, TagRef};
 use crate::model::buffer::SharedBuffer;
@@ -79,6 +79,7 @@ impl Dataset {
         }
     }
 
+    /// Empty dataset that will be encoded with `ts`.
     pub fn with_transfer_syntax(ts: Arc<TransferSyntax>) -> Self {
         Dataset {
             items: BTreeMap::new(),
@@ -89,6 +90,7 @@ impl Dataset {
         }
     }
 
+    /// The transfer syntax this dataset is encoded with.
     pub fn transfer_syntax(&self) -> Arc<TransferSyntax> {
         self.transfer_syntax.clone()
     }
@@ -105,10 +107,12 @@ impl Dataset {
         }
     }
 
+    /// Whether values are validated when they are set.
     pub fn validation_enabled(&self) -> bool {
         self.validate
     }
 
+    /// Turns value validation on or off.
     pub fn set_validation(&mut self, on: bool) {
         self.validate = on;
     }
@@ -133,10 +137,12 @@ impl Dataset {
         self.fallback_encodings = encodings;
     }
 
+    /// Number of items stored at this level.
     pub fn len(&self) -> usize {
         self.items.len()
     }
 
+    /// True when no item is stored at this level.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -166,11 +172,13 @@ impl Dataset {
             .filter(move |item| masked.matches(item.tag().group(), item.tag().element()))
     }
 
+    /// True when an item exists under `tag`.
     pub fn contains(&self, tag: &Tag) -> bool {
         let tag = self.normalize_read(tag);
         self.items.contains_key(&tag)
     }
 
+    /// The stored item for `tag`, or `None` when the tag is absent.
     pub fn item(&self, tag: &Tag) -> Option<&DicomItem> {
         let tag = self.normalize_read(tag);
         self.items.get(&tag)
@@ -220,12 +228,13 @@ impl Dataset {
         self.get::<String>(tag)
     }
 
+    /// `Option` tier of [`Self::get_str`]: any failure → `None`.
     pub fn try_get_str(&self, tag: impl AsRef<Tag>) -> Option<String> {
         self.try_get(tag)
     }
 
     /// Borrowing string view for callers that only parse or compare the value
-    /// (photometric interpretation, frame count, ...). Avoids the `String`
+    /// (photometric interpretation, frame count,...). Avoids the `String`
     /// allocation of [`Self::try_get_str`]; returns `None` for non-string VRs.
     pub fn try_get_str_ref(&self, tag: impl AsRef<Tag>) -> Option<&str> {
         let tag = self.normalize_read(tag.as_ref());
@@ -280,6 +289,7 @@ impl Dataset {
         }
     }
 
+    /// `Option` tier of [`Self::get_sequence`]: missing or mistyped → `None`.
     pub fn try_get_sequence(&self, tag: impl AsRef<Tag>) -> Option<&DicomSequence> {
         self.get_sequence(tag).ok()
     }
@@ -581,15 +591,18 @@ impl Dataset {
         }
     }
 
+    /// Removes the item under `tag`, returning it when it was present.
     pub fn remove(&mut self, tag: impl AsRef<Tag>) -> Option<DicomItem> {
         let tag = self.normalize_read(tag.as_ref());
         self.items.remove(&tag)
     }
 
+    /// Keeps only the items for which `pred` returns true.
     pub fn retain(&mut self, mut pred: impl FnMut(&DicomItem) -> bool) {
         self.items.retain(|_, item| pred(item));
     }
 
+    /// Removes every item and clears the cached private creator blocks.
     pub fn clear(&mut self) {
         self.items.clear();
         self.private_blocks
@@ -847,7 +860,7 @@ impl Dataset {
         // dictionary offers the `US\SS` alternatives, select SS (CM-01).
         let pick_ss = negative && dict_vr == Vr::Us && vrs.contains(&Vr::Ss);
         // A numeric value written to a binary attribute (Pixel Data, OB/OW/UN,
-        // ...) must take the dictionary's binary VR: the value's IS/DS hint is
+        //...) must take the dictionary's binary VR: the value's IS/DS hint is
         // only text and cannot represent those bytes (CM-12).
         if let Some(p) = preferred {
             if known && is_numeric_hint(p) && is_binary_vr(dict_vr) {
@@ -930,7 +943,7 @@ impl Dataset {
 /// numeric VR.
 ///
 /// Only numeric hints are interchangeable with numeric VRs. A string hint on a
-/// binary tag (`OB`, `OW`, `AT`, ...) must stay the caller's choice, because the
+/// binary tag (`OB`, `OW`, `AT`,...) must stay the caller's choice, because the
 /// value cannot be silently re-encoded.
 fn numeric_hint_fits(hint: Vr, dict_vr: Vr) -> bool {
     use Vr::*;
@@ -961,13 +974,21 @@ fn is_binary_vr(vr: Vr) -> bool {
 /// Implement it for structured enter/exit events, or pass a
 /// `FnMut(&DicomElement)` closure when only elements matter.
 pub trait DatasetWalker {
+    /// Called for every element, in ascending tag order.
     fn on_element(&mut self, element: &DicomElement);
+    /// Called when entering a sequence, before any of its items.
     fn on_sequence_begin(&mut self, _sequence: &DicomSequence) {}
+    /// Called on entering one sequence item, before its contents.
     fn on_sequence_item_begin(&mut self, _item: &Dataset) {}
+    /// Called after the last item content, on leaving one sequence item.
     fn on_sequence_item_end(&mut self, _item: &Dataset) {}
+    /// Called after the sequence's last item.
     fn on_sequence_end(&mut self, _sequence: &DicomSequence) {}
+    /// Called when entering an encapsulated fragment sequence.
     fn on_fragments_begin(&mut self, _fragments: &DicomFragmentSequence) {}
+    /// Called for each fragment buffer of a fragment sequence.
     fn on_fragment(&mut self, _fragments: &DicomFragmentSequence, _buffer: &SharedBuffer) {}
+    /// Called after the last fragment.
     fn on_fragments_end(&mut self, _fragments: &DicomFragmentSequence) {}
 }
 
@@ -2114,6 +2135,7 @@ impl Dataset {
         Ok(chrono::NaiveDateTime::new(date, time))
     }
 
+    /// `Option` tier of [`Self::get_datetime`]: any failure → `None`.
     pub fn try_get_datetime(
         &self,
         date_tag: impl AsRef<Tag>,

@@ -1,4 +1,4 @@
-//! Icon generation for DICOMDIR records (MEDIA-02; docs/architecture.md §12).
+//! Icon generation for DICOMDIR records (MEDIA-02).
 //!
 //! A DICOMDIR image record may carry an `IconImageSequence` (0088,0200) holding
 //! a small (≤128×128), 8-bit MONOCHROME2 preview of the image. This module
@@ -18,7 +18,7 @@ use crate::model::tag::Tag;
 use crate::model::vr::Vr;
 use crate::pixel::PixelDataRef;
 
-/// The largest icon dimension DICOM allows (§12.2, PS3.3 C.7.6.1.1.6).
+/// The largest icon dimension DICOM allows (PS3.3 C.7.6.1.1.6).
 pub const MAX_ICON_SIZE: u32 = 128;
 
 /// Builds an icon dataset for a source image, or `None` when unsupported.
@@ -35,7 +35,7 @@ pub trait IconGenerator {
         -> Result<Option<Dataset>, Error>;
 }
 
-/// The built-in generator: ≤128×128, 8-bit MONOCHROME2 (§12.2).
+/// The built-in generator: ≤128×128, 8-bit MONOCHROME2.
 #[derive(Debug, Clone, Default)]
 pub struct BasicIconGenerator;
 
@@ -224,7 +224,7 @@ fn icon_dimensions(width: u32, height: u32) -> (u32, u32) {
     (w, h)
 }
 
-/// Box-averages the source into the target size (§12.2, a simple downscale).
+/// Box-averages the source into the target size (a simple downscale).
 ///
 /// `offset`/`scale` map the averaged stored value to 8 bits: unsigned samples
 /// use the full stored range (offset 0), signed samples their actual min/max.
@@ -264,7 +264,7 @@ fn downsample(
     out
 }
 
-/// Assembles the icon dataset: 8-bit MONOCHROME2, one frame (§12.2).
+/// Assembles the icon dataset: 8-bit MONOCHROME2, one frame.
 fn icon_dataset(
     _src_w: u32,
     _src_h: u32,

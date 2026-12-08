@@ -1,4 +1,4 @@
-//! DICOMDIR — the Media Storage Directory (MEDIA-01; docs/architecture.md §12).
+//! DICOMDIR — the Media Storage Directory (MEDIA-01).
 //!
 //! A DICOMDIR is a normal DICOM file whose dataset holds a flat
 //! `DirectoryRecordSequence` (0004,1220). The hierarchy is expressed by record
@@ -6,7 +6,7 @@
 //! `OffsetOfReferencedLowerLevelDirectoryEntity` (0004,1420) the first child,
 //! and `OffsetOfFirstRootDirectoryRecord` (0004,1200) the first root record.
 //!
-//! Writing encodes the directory once (§12.2): the offsets start as fixed-width
+//! Writing encodes the directory once: the offsets start as fixed-width
 //! placeholders, the record items and offset attributes are located in the
 //! encoded bytes, and the values are patched in place. No pre-measure pass is
 //! needed, so every string value is charset-encoded only when it is written.
@@ -30,7 +30,7 @@ pub use scanner::{
     ScanErrorPolicy, ScanEvent, ScanOptions, ScanSummary, ScanVisitor,
 };
 
-/// Tags of the media storage directory (§12.2).
+/// Tags of the media storage directory.
 pub mod tags {
     use crate::model::tag::Tag;
 
@@ -77,23 +77,30 @@ pub mod tags {
     pub const SOP_INSTANCE_UID: Tag = Tag::SOP_INSTANCE_UID;
 }
 
-/// The SOP class of a media storage directory (§12.2).
+/// The SOP class of a media storage directory.
 pub const MEDIA_STORAGE_DIRECTORY_SOP_CLASS: &str = crate::uids::MEDIA_STORAGE_DIRECTORY_STORAGE;
 
-/// Directory record types recognised at the leaf level (§12.2, PS3.3 F.5.1).
+/// Directory record types (PS3.3 F.5.1).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RecordType {
+    /// PATIENT: the root record holding one patient's studies.
     Patient,
+    /// STUDY: one study of the patient.
     Study,
+    /// SERIES: one series of the study.
     Series,
+    /// IMAGE: one image instance of the series.
     Image,
+    /// SR DOCUMENT: one Structured Report instance of the series.
     SrDocument,
+    /// PRESENTATION: one presentation state instance of the series.
     Presentation,
     /// Any other record type, kept verbatim so unknown trees round-trip.
     Other(String),
 }
 
 impl RecordType {
+    /// The DICOM CS text of this record type.
     pub fn as_str(&self) -> &str {
         match self {
             RecordType::Patient => "PATIENT",
@@ -106,6 +113,7 @@ impl RecordType {
         }
     }
 
+    /// Parses a Directory Record Type CS text; an unknown name is kept verbatim.
     pub fn parse(text: &str) -> Self {
         match text.trim() {
             "PATIENT" => RecordType::Patient,
@@ -119,16 +127,19 @@ impl RecordType {
     }
 }
 
-/// The storage categories a leaf record can index (§12.2).
+/// The storage categories a leaf record can index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageCategory {
+    /// A single image instance.
     Image,
+    /// A Structured Report document.
     SrDocument,
+    /// A presentation state object.
     Presentation,
 }
 
 impl StorageCategory {
-    /// Maps a file's SOP class to the record type that indexes it (§12.2).
+    /// Maps a file's SOP class to the record type that indexes it.
     ///
     /// The UID *constants* below come from the generated table, so they cannot
     /// drift, but the list of SR and presentation-state classes is maintained by
@@ -182,6 +193,7 @@ impl StorageCategory {
         }
     }
 
+    /// The directory record type that indexes this category.
     pub fn record_type(self) -> RecordType {
         match self {
             StorageCategory::Image => RecordType::Image,
@@ -191,15 +203,17 @@ impl StorageCategory {
     }
 }
 
-/// One directory record, plus the parent the tree view uses (§12.2).
+/// One directory record, plus the parent the tree view uses.
 #[derive(Debug, Clone)]
 pub struct DirectoryRecord {
+    /// The record's dataset, one DirectoryRecordSequence item.
     pub dataset: Dataset,
     /// Parent record index; `None` for a root record.
     pub parent: Option<usize>,
 }
 
 impl DirectoryRecord {
+    /// The record type from (0004,1430); `Other` with empty text when absent.
     pub fn record_type(&self) -> RecordType {
         self.dataset
             .try_get_str_ref(tags::RECORD_TYPE)
@@ -217,26 +231,32 @@ impl DirectoryRecord {
         Some(path)
     }
 
+    /// (0004,1510) Referenced SOP Class UID in File, trimmed.
     pub fn sop_class_uid(&self) -> Option<String> {
         trimmed(&self.dataset, tags::REFERENCED_SOP_CLASS)
     }
 
+    /// (0004,1511) Referenced SOP Instance UID in File, trimmed.
     pub fn sop_instance_uid(&self) -> Option<String> {
         trimmed(&self.dataset, tags::REFERENCED_SOP_INSTANCE)
     }
 
+    /// (0004,1512) Referenced Transfer Syntax UID in File, trimmed.
     pub fn transfer_syntax_uid(&self) -> Option<String> {
         trimmed(&self.dataset, tags::REFERENCED_TRANSFER_SYNTAX)
     }
 
+    /// (0010,0020) Patient ID of the record, trimmed.
     pub fn patient_id(&self) -> Option<String> {
         trimmed(&self.dataset, tags::PATIENT_ID)
     }
 
+    /// (0020,000D) Study Instance UID of the record, trimmed.
     pub fn study_uid(&self) -> Option<String> {
         trimmed(&self.dataset, tags::STUDY_INSTANCE_UID)
     }
 
+    /// (0020,000E) Series Instance UID of the record, trimmed.
     pub fn series_uid(&self) -> Option<String> {
         trimmed(&self.dataset, tags::SERIES_INSTANCE_UID)
     }
@@ -266,7 +286,7 @@ pub struct DicomDirectoryEntry {
     pub instance: usize,
 }
 
-/// A media storage directory: the file plus its record list (§12.2).
+/// A media storage directory: the file plus its record list.
 ///
 /// Records are stored in the order they appear in the sequence; `parent`
 /// carries the hierarchy, so sibling order is the order of insertion.
@@ -344,7 +364,7 @@ fn build_children_map(records: &[DirectoryRecord]) -> HashMap<usize, Vec<usize>>
 }
 
 impl DicomDirectory {
-    /// Creates an empty directory with `file_set_id` (§12.2 step 3).
+    /// Creates an empty directory with `file_set_id` (step 3).
     ///
     /// The File-set ID is optional (PS3.3 F.3.2: Type 2), so an empty string is
     /// legal.
@@ -399,7 +419,7 @@ impl DicomDirectory {
         })
     }
 
-    /// Opens and stitches an existing DICOMDIR (§12.2).
+    /// Opens and stitches an existing DICOMDIR.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Error> {
         let path = path.as_ref();
         let bytes = std::fs::read(path)
@@ -407,13 +427,13 @@ impl DicomDirectory {
         Self::from_bytes(&bytes)
     }
 
-    /// Parses a DICOMDIR from bytes (§12.2).
+    /// Parses a DICOMDIR from bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let mut file = DicomFile::from_bytes(bytes, &ReadOptions::default())?;
         // The record positions are scanned out of the *source* bytes, so its
         // byte order must be captured before the dataset is normalized below.
         let little_endian = file.dataset.transfer_syntax().endian() == Endian::Little;
-        // PS3.10 §8.1: the media directory is always Explicit VR Little Endian.
+        // PS3.10 : the media directory is always Explicit VR Little Endian.
         // Normalizing on load keeps a re-save conformant even when the source
         // used another transfer syntax.
         if file.dataset.transfer_syntax().uid() != syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid()
@@ -451,10 +471,12 @@ impl DicomDirectory {
         })
     }
 
+    /// The backing DICOMDIR file: its file meta and its dataset.
     pub fn file(&self) -> &DicomFile {
         &self.file
     }
 
+    /// Every directory record, in (0004,1220) sequence order.
     pub fn records(&self) -> &[DirectoryRecord] {
         &self.records
     }
@@ -464,11 +486,12 @@ impl DicomDirectory {
         &self.roots
     }
 
+    /// (0004,1130) File-set ID, trimmed.
     pub fn file_set_id(&self) -> Option<String> {
         trimmed(&self.file.dataset, tags::FILE_SET_ID)
     }
 
-    /// Direct children of `index`, in sibling order (§12.2).
+    /// Direct children of `index`, in sibling order.
     pub fn children(&self, index: usize) -> Vec<usize> {
         self.children_by_parent
             .get(&index)
@@ -476,7 +499,7 @@ impl DicomDirectory {
             .unwrap_or_default()
     }
 
-    /// Every record in depth-first order with its depth (§12.2).
+    /// Every record in depth-first order with its depth.
     ///
     /// A corrupt directory whose offset links form a cycle is walked safely
     /// (each record is emitted at most once) instead of recursing forever.
@@ -511,7 +534,7 @@ impl DicomDirectory {
         out
     }
 
-    /// Validates the record tree (§12.2): a valid FileSetID (it may be empty —
+    /// Validates the record tree): a valid FileSetID (it may be empty —
     /// Type 2), every parent/root index in range, roots without a parent, no
     /// cycles, and no record unreachable from a root. A DICOMDIR parsed from
     /// untrusted bytes can violate any of these.
@@ -581,15 +604,17 @@ impl DicomDirectory {
             .find_level(RecordType::Patient, patient_id)
     }
 
+    /// The index of the STUDY record with `study_uid`.
     pub fn find_study(&self, study_uid: &str) -> Option<usize> {
         self.record_index.find_level(RecordType::Study, study_uid)
     }
 
+    /// The index of the SERIES record with `series_uid`.
     pub fn find_series(&self, series_uid: &str) -> Option<usize> {
         self.record_index.find_level(RecordType::Series, series_uid)
     }
 
-    /// Adds `file` to the hierarchy under `referenced_file_id` (§12.2).
+    /// Adds `file` to the hierarchy under `referenced_file_id`.
     ///
     /// The PATIENT, STUDY and SERIES records are found by key or created, then
     /// the leaf record is appended with its `(0004,1510..1512)` references.
@@ -612,7 +637,7 @@ impl DicomDirectory {
     }
 
     /// Like [`add_file`](Self::add_file) but also attaches an icon built by
-    /// `generator` as `(0088,0200) IconImageSequence` (§12.2, MEDIA-02).
+    /// `generator` as `(0088,0200) IconImageSequence` (MEDIA-02).
     pub fn add_file_with_icon(
         &mut self,
         file: &DicomFile,
@@ -726,7 +751,7 @@ impl DicomDirectory {
         // names keep their encoding (DicomDirectory.cs:719-727).
         copy_specific_character_set(&mut record, dataset);
 
-        // optional preview (§3.4): built from a clone so the source is untouched.
+        // optional preview: built from a clone so the source is untouched.
         // A generator failure only costs the preview — fo-dicom's
         // AddIconSequence swallows every exception, because a missing icon must
         // never abort a directory build.
@@ -792,7 +817,7 @@ impl DicomDirectory {
     }
 
     /// Refreshes the record sequence and writes fixed-width placeholder offsets
-    /// (§12.2). The real values are patched into the single encoding by
+    ///. The real values are patched into the single encoding by
     /// [`Self::to_bytes`]; a `UL` keeps its width, so a zero placeholder cannot
     /// shift anything else.
     fn rebuild(&mut self) -> Result<(), Error> {
@@ -907,14 +932,14 @@ impl DicomDirectory {
         );
     }
 
-    /// Saves the directory, rebuilding the offsets first (§12.2).
+    /// Saves the directory, rebuilding the offsets first.
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
         let bytes = self.to_bytes()?;
         std::fs::write(path, bytes)
             .map_err(|e| Error::File(FileError::Other(format!("write: {e}"))))
     }
 
-    /// Serializes the directory, rebuilding the offsets first (§12.2).
+    /// Serializes the directory, rebuilding the offsets first.
     ///
     /// One encode: the offsets are written as zero placeholders (a `UL` keeps its
     /// width), the record items and the offset attributes are located in the
@@ -1016,7 +1041,7 @@ fn copy_specific_character_set(record: &mut Dataset, source: &Dataset) {
     }
 }
 
-/// Attributes copied from the file into a level record (§12.2).
+/// Attributes copied from the file into a level record.
 fn identifying_attributes(kind: &RecordType) -> &'static [(Tag, Vr)] {
     const PATIENT: &[(Tag, Vr)] = &[
         (tags::PATIENT_NAME, Vr::Pn),
@@ -1136,8 +1161,8 @@ fn required(dataset: &Dataset, tag: Tag, what: &str) -> Result<String, Error> {
 
 /// `\`-separated File ID from a path, validated against the File ID grammar.
 ///
-/// PS3.10 §8.2: each File ID component is 1-8 characters drawn from `A-Z`,
-/// `0-9` and `_`; §8.5 caps a File ID at 8 components. A path that cannot be
+/// PS3.10: each File ID component is 1-8 characters drawn from `A-Z`,
+/// `0-9` and `_`; caps a File ID at 8 components. A path that cannot be
 /// expressed as a conformant File ID is rejected instead of being written into
 /// the DICOMDIR verbatim.
 ///
@@ -1167,14 +1192,14 @@ fn path_to_file_id(path: &Path) -> Result<String, Error> {
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
         {
             return Err(record_error(format!(
-                "Referenced File ID component {part:?} must be 1-8 characters of A-Z, 0-9 or _ (PS3.10 §8.2)"
+        "Referenced File ID component {part:?} must be 1-8 characters of A-Z, 0-9 or _ (PS3.10)"
             )));
         }
         components.push(part);
     }
     if components.len() > 8 {
         return Err(record_error(format!(
-            "Referenced File ID {} must have 1-8 components (PS3.10 §8.5)",
+            "Referenced File ID {} must have 1-8 components (PS3.10)",
             path.display()
         )));
     }
@@ -1211,7 +1236,7 @@ struct EncodedOffsets {
 }
 
 /// Locates the directory-record items and the four offset attributes in an
-/// encoded DICOMDIR (§12.2).
+/// encoded DICOMDIR.
 ///
 /// This is a structural walk, not a byte search: elements are skipped by their
 /// own headers, so a tag-looking value is never mistaken for an element, and an
@@ -1368,13 +1393,13 @@ fn write_u32(bytes: &mut [u8], at: usize, value: u32, little_endian: bool) {
     bytes[at..at + 4].copy_from_slice(&raw);
 }
 
-/// Rebuilds the hierarchy from the record offsets (§12.2).
+/// Rebuilds the hierarchy from the record offsets.
 ///
 /// Offsets are byte positions inside the file, so the tree is stitched from
 /// the positions the records actually occupy in `bytes`. The stored links are
 /// `parent → child`; inverting them gives the tree view. A link that names an
 /// unknown offset is ignored rather than failing the load, which keeps dirty
-/// DICOMDIRs readable (§12.2 tolerance).
+/// DICOMDIRs readable (tolerance).
 fn stitch(
     bytes: &[u8],
     dataset: &Dataset,
@@ -1396,7 +1421,7 @@ fn stitch(
         // are record indices, not offsets. A stored value that happens to land in
         // 0..count (a deflated payload, or a layout-incompatible source with more
         // records than the smallest offset) would then name the wrong record.
-        // Keep the records in file order and flatten the hierarchy (§12.2); only
+        // Keep the records in file order and flatten the hierarchy; only
         // a directory that *stores* links is worth the warning.
         if has_stored_links(dataset, &items) {
             tracing::warn!(
@@ -1431,7 +1456,7 @@ fn stitch(
     };
 
     // The hierarchy is the sibling chain (next) rooted at each parent's first
-    // child (lower) (§12.2). Walk it once from every offset that no other
+    // child (lower). Walk it once from every offset that no other
     // record points at, which yields parent links and roots together.
     let mut parents: Vec<Option<usize>> = vec![None; items.len()];
     let pointed: Vec<bool> = {
@@ -1510,7 +1535,7 @@ fn has_stored_links(dataset: &Dataset, items: &[Dataset]) -> bool {
         .any(|tag| dataset.get::<u32>(tag).is_ok_and(|offset| offset != 0))
 }
 
-/// Positions of the record items in `bytes`, in sequence order (§12.2), plus
+/// Positions of the record items in `bytes`, in sequence order, plus
 /// whether they were matched exactly (false for the item-order fallback).
 ///
 /// Tests only the item positions named by stored links to avoid scanning value
@@ -1577,7 +1602,7 @@ fn record_offsets(
 /// Sequence, in sequence order.
 ///
 /// The scan follows the source's byte order (a DICOMDIR is Explicit VR Little
-/// Endian per PS3.10 §8.1, but non-conformant big-endian sources are readable).
+/// Endian per PS3.10, but non-conformant big-endian sources are readable).
 /// Nested sequences (icons) are skipped by their own header, whichever length
 /// form they use. Returns `None` when the bytes are not the expected layout.
 fn record_sequence_item_offsets(bytes: &[u8], little_endian: bool) -> Option<Vec<u32>> {
@@ -1796,7 +1821,7 @@ mod tests {
         let empty = DicomDirectory::new("");
         assert_eq!(empty.file_set_id().as_deref(), Some(""));
         assert!(empty.validate().is_ok(), "an empty File-set ID validates");
-        // ... while the CS rules (16 characters, [A-Z0-9_ ]) still apply.
+        //... while the CS rules (16 characters, [A-Z0-9_ ]) still apply.
         assert!(DicomDirectory::try_new("SEVENTEEN_CHARS_X").is_err());
         assert!(DicomDirectory::try_new("lower case").is_err());
         assert!(DicomDirectory::try_new("A_VALID_ID").is_ok());
@@ -2519,7 +2544,7 @@ mod tests {
 
     #[test]
     fn a_big_endian_dicomdir_keeps_its_hierarchy() {
-        // PS3.10 §8.1 pins the media directory to Explicit VR Little Endian, but
+        // PS3.10 pins the media directory to Explicit VR Little Endian, but
         // a non-conformant big-endian source must still load with its tree: the
         // record positions are scanned out of the source bytes in its byte order.
         let mut dir = DicomDirectory::new("MYFS");
@@ -2562,7 +2587,7 @@ mod tests {
     #[test]
     fn a_deflated_directory_keeps_file_order_and_flattens_the_tree() {
         // A deflated payload has no byte positions the stored offsets can name,
-        // so the records cannot be stitched (§12.2). Enough records also make
+        // so the records cannot be stitched. Enough records also make
         // some absolute offsets small enough to be mistaken for record indices;
         // trusting them used to invent parents and skip roots, corrupting the
         // tree instead of flattening it.
@@ -2958,7 +2983,7 @@ mod tests {
 
     #[test]
     fn written_offsets_point_at_the_next_sibling_and_first_child() {
-        // §12.3(b): asserting `offset != 0` proves a number was written, not that
+        //(b): asserting `offset != 0` proves a number was written, not that
         // it names the right record. Compare against item positions recovered
         // independently from the record-type values.
         let mut dir = DicomDirectory::new("MYFS");
@@ -3066,13 +3091,13 @@ mod tests {
 
     #[test]
     fn nonconformant_file_ids_are_rejected() {
-        // PS3.10 §8.2: lowercase letters, the dot of a file name and a
+        // PS3.10 : lowercase letters, the dot of a file name and a
         // component longer than 8 characters are all invalid File IDs.
         for bad in ["img.dcm", "Img0001", "TOOLONGCOMPONENT", "A/B/c"] {
             let error = path_to_file_id(Path::new(bad)).unwrap_err();
             assert!(error.to_string().contains("File ID"), "{bad}: got {error}");
         }
-        // §8.5: at most 8 components.
+        //: at most 8 components.
         let deep = (0..9).map(|_| "A").collect::<Vec<_>>().join("/");
         assert!(path_to_file_id(Path::new(&deep)).is_err());
         assert!(path_to_file_id(Path::new("../A")).is_err());
@@ -3177,7 +3202,7 @@ mod tests {
 
     #[test]
     fn a_corrupt_lower_offset_is_tolerated() {
-        // a dirty DICOMDIR names an offset that does not exist (§12.2 tolerance)
+        // a dirty DICOMDIR names an offset that does not exist (tolerance)
         let mut dir = DicomDirectory::new("MYFS");
         dir.add_file(&instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.5"), "A")
             .unwrap();
@@ -3234,7 +3259,7 @@ mod tests {
 
     #[test]
     fn a_file_id_is_split_the_same_on_every_host() {
-        // PS3.10 §8.2 separates the components of (0004,1500) with "\", so both
+        // PS3.10 separates the components of (0004,1500) with "\", so both
         // spellings must produce the same File ID on every host; splitting with
         // `Path::components` accepted "\" only where it is a host separator.
         // A duplicated File ID is rejected, so each spelling gets its own
@@ -3273,7 +3298,7 @@ mod tests {
                 "{id} must be rejected"
             );
         }
-        // §8.5 caps a File ID at 8 components
+        // caps a File ID at 8 components
         let deep = instance("P1", "1.2.3", "1.2.4", CT, "1.2.10");
         assert!(
             dir.add_file_entry(&deep, "A/B/C/D/E/F/G/H/I").is_err(),

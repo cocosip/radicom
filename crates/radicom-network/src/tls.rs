@@ -1,4 +1,4 @@
-//! TLS transport (NET-01; docs/architecture.md §11).
+//! TLS transport (NET-01).
 //!
 //! TLS wraps the same async byte stream the plain path uses, so the protocol
 //! engine is unchanged: only the connection setup differs. The feature is
@@ -24,7 +24,9 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedP
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TlsVersion {
     #[default]
+    /// TLS 1.2 or newer; the default.
     Tls12,
+    /// TLS 1.3 only.
     Tls13,
 }
 
@@ -564,6 +566,9 @@ impl tokio_rustls::rustls::client::danger::ServerCertVerifier for NoVerification
         Ok(tokio_rustls::rustls::client::danger::HandshakeSignatureValid::assertion())
     }
 
+    // rustls 0.23.48 deprecates `default_provider` for its post-quantum key-exchange defaults;
+    // this call site reads only the signature algorithms, which are unaffected.
+    #[allow(deprecated)]
     fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
         tokio_rustls::rustls::crypto::ring::default_provider()
             .signature_verification_algorithms

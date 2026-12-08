@@ -3,7 +3,9 @@
 /// DICOM uses little- and big-endian encodings selected per transfer syntax.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Endian {
+    /// Least-significant byte first.
     Little,
+    /// Most-significant byte first.
     Big,
 }
 
@@ -17,6 +19,7 @@ impl Endian {
         }
     }
 
+    /// True when this is the platform's native byte order, so no swap is needed.
     pub fn is_native(self) -> bool {
         self == Endian::native()
     }

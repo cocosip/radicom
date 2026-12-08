@@ -1,4 +1,4 @@
-//! Multi-planar reconstruction core (REND-09; docs/architecture.md §10).
+//! Multi-planar reconstruction core (REND-09).
 //!
 //! Stacks native grayscale slices into a [`VolumeData`] and resamples an
 //! arbitrary plane through it with trilinear interpolation (bilinear in-plane,
@@ -141,7 +141,7 @@ impl VolumeData {
     /// ImagePositionPatient) cannot be placed in the volume and is skipped; any
     /// other failure — an unreadable or short frame — is an error, because
     /// dropping it would silently build a volume from an incomplete stack
-    /// (docs §10).
+    /// (docs).
     pub fn from_datasets(datasets: &[Dataset]) -> Result<VolumeData, Error> {
         let mut images: Vec<ImageData> = Vec::new();
         for dataset in datasets {
@@ -232,7 +232,7 @@ impl VolumeData {
     /// exactly as before and each sample still goes through
     /// [`FrameGeometry::transform_patient_to_image`]'s arithmetic (only the
     /// per-slice geometry checks are hoisted out of the pixel loop, because
-    /// [`ImageData::from_dataset_frame`] rejects slices without usable geometry).
+    /// [`ImageData::from_dataset_frame`] rejects slices without usable geometry.
     /// Precomputing a combined affine here would not be bit-identical: the
     /// per-pixel point is accumulated in f64, so re-associating it into
     /// `base + step * row` changes the low bits (see the randomized reference
@@ -450,7 +450,7 @@ impl Slice {
 
     /// Renders the raw sample values as **host-order** bytes of
     /// `bytes_per_pixel` width (fo-dicom `RenderRawData`): 1 byte truncates,
-    /// 2 bytes host order. In-memory pixel buffers are host order (§9.1), so
+    /// 2 bytes host order. In-memory pixel buffers are host order, so
     /// `store_as_dicom` can pass these straight to `PixelData::add_frame`.
     /// Signed samples are written two's-complement (review #7).
     pub fn render_raw_data(&self, bytes_per_pixel: u8, signed: bool) -> Vec<u8> {
@@ -481,7 +481,7 @@ impl Slice {
 fn read_grayscale(dataset: &Dataset, frame: u32) -> Result<Vec<f64>, Error> {
     let pixel = PixelDataRef::from_dataset(dataset)?;
     // usize arithmetic: 65535 x 65535 x 3 samples overflows a u32 (the render
-    // paths do the same, docs §10).
+    // paths do the same, docs).
     let slots =
         pixel.width() as usize * pixel.height() as usize * pixel.samples_per_pixel() as usize;
     let frame = pixel.get_frame(frame)?;
@@ -496,7 +496,7 @@ fn read_grayscale(dataset: &Dataset, frame: u32) -> Result<Vec<f64>, Error> {
         signed,
     );
 
-    // Numeric first, text second (docs §10): RescaleSlope/Intercept are DS, but
+    // Numeric first, text second (docs): RescaleSlope/Intercept are DS, but
     // some writers store them as FL/FD overrides, which a text-only read misses.
     let slope = super::first_number(dataset, Tag::RESCALE_SLOPE).unwrap_or(1.0);
     let intercept = super::first_number(dataset, Tag::RESCALE_INTERCEPT).unwrap_or(0.0);
@@ -562,8 +562,11 @@ pub(crate) use crate::model::vr::format_ds;
 /// The orthogonal plane a new [`Stack`] is cut along (fo-dicom `StackType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StackType {
+    /// Axial planes: rows along +X, columns along +Y, stepping down Z.
     Axial,
+    /// Coronal planes: rows along +X, columns along -Z, stepping along +Y.
     Coronal,
+    /// Sagittal planes: rows along +Y, columns along -Z, stepping along +X.
     Sagittal,
 }
 
@@ -664,6 +667,7 @@ pub struct DicomGenerator {
 }
 
 impl DicomGenerator {
+    /// Wraps the common dataset every generated instance is cloned from.
     pub fn new(common_dataset: Dataset) -> Self {
         DicomGenerator { common_dataset }
     }
@@ -1091,7 +1095,7 @@ mod tests {
     fn a_slice_that_cannot_be_decoded_fails_the_volume() {
         // A geometry-less slice is legitimately absent from the volume, but a
         // frame that has geometry and cannot be decoded must not be dropped:
-        // that would build a volume from an incomplete stack (docs §10).
+        // that would build a volume from an incomplete stack (docs).
         let mut short = axial_slice(1.0, 20);
         short.insert_or_update(crate::model::item::DicomItem::Element(
             crate::model::element::DicomElement::new_bytes(
@@ -1570,7 +1574,7 @@ mod tests {
     /// Builds a randomized volume and its slices: oblique orientation, odd size,
     /// positions stepped along the normal (some single-slice volumes included).
     fn randomized_volume(state: &mut u64, volume_index: usize) -> VolumeData {
-        let size = 3 + (volume_index as u16 % 5) * 2; // 3, 5, 7, ...
+        let size = 3 + (volume_index as u16 % 5) * 2; // 3, 5, 7,...
         let a = next_unit(state) * std::f64::consts::TAU;
         let row = unit([a.cos() * 0.9, a.sin() * 0.9, next_unit(state) - 0.5]);
         let seed_col = [-a.sin(), a.cos(), next_unit(state) - 0.5];

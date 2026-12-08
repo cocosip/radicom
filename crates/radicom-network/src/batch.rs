@@ -11,29 +11,45 @@ use std::sync::Arc;
 /// The DIMSE family represented by a queued request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestKind {
+    /// C-ECHO verification request.
     Echo,
+    /// C-STORE storage request, in either of its two forms.
     Store,
+    /// C-FIND query request.
     Find,
+    /// C-GET retrieval request.
     Get,
+    /// C-MOVE retrieval request.
     Move,
+    /// Any of the N-service requests (N-GET, N-SET, N-ACTION,...).
     NService,
 }
 
 /// An owned heterogeneous request for one association queue.
 #[derive(Debug, Clone)]
 pub enum DicomRequest {
+    /// A C-ECHO verification request.
     Echo(CEchoRequest),
+    /// A C-STORE for a shared file handle; the remaining command fields are
+    /// derived from the file when it is sent.
     Store {
+        /// The file to store, shared so that cloning the request does not copy it.
         file: Arc<DicomFile>,
     },
     /// A complete C-STORE DIMSE request, including command fields.
     StoreRequest(Box<CStoreRequest>),
+    /// A C-FIND query request.
     Find(CFindRequest),
+    /// A C-GET retrieval request.
     Get {
+        /// The C-GET request itself.
         request: CGetRequest,
+        /// Storage SOP classes the sender may push back as sub-operations.
         storage_sop_classes: Vec<String>,
     },
+    /// A C-MOVE retrieval request.
     Move(CMoveRequest),
+    /// An N-service request.
     NService(NServiceRequest),
 }
 
@@ -61,6 +77,7 @@ impl DicomRequest {
         }
     }
 
+    /// Returns the DIMSE family of this request.
     pub fn kind(&self) -> RequestKind {
         match self {
             Self::Echo(_) => RequestKind::Echo,
@@ -184,32 +201,45 @@ impl DicomRequestQueue {
 /// One response emitted by the mixed request scheduler.
 #[derive(Debug, Clone)]
 pub enum DicomResponse {
+    /// The C-ECHO response.
     CEcho(CEchoResponse),
+    /// A C-STORE response, including reverse sub-operation responses.
     CStore(CStoreResponse),
+    /// One C-FIND response; a query emits one per matching entity plus a final.
     CFind(CFindResponse),
+    /// One C-GET response, carrying the running sub-operation counters.
     CGet(CGetResponse),
+    /// One C-MOVE response, carrying the running sub-operation counters.
     CMove(CMoveResponse),
+    /// An N-service response.
     NService(NServiceResponse),
 }
 
 /// A response associated with its queued request.
 #[derive(Debug, Clone)]
 pub struct DicomResponseEvent {
+    /// Zero-based queue position of the request this response answers.
     pub request_index: usize,
+    /// `(0000,0120) Message ID Being Responded To` of the response.
     pub message_id: u16,
+    /// The decoded response itself.
     pub response: DicomResponse,
+    /// Whether this response ends the request (final response or failure).
     pub is_final: bool,
 }
 
 impl DicomResponseEvent {
+    /// Returns the queue position of the request this response answers.
     pub fn request_index(&self) -> usize {
         self.request_index
     }
 
+    /// Returns the Message ID echoed by the peer for this response.
     pub fn message_id(&self) -> u16 {
         self.message_id
     }
 
+    /// Returns whether this response terminates the request.
     pub fn is_final(&self) -> bool {
         self.is_final
     }

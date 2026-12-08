@@ -1,4 +1,4 @@
-//! Dataset writer and length calculator (WR-01..03; docs/architecture.md §7).
+//! Dataset writer and length calculator (WR-01..03).
 //!
 //! Writing and length computation share one set of header/length helpers so
 //! an explicit-length sequence can never disagree with its own byte count.
@@ -19,7 +19,7 @@ use crate::model::transfer_syntax::TransferSyntax;
 use crate::model::vr::Vr;
 use std::io::Write;
 
-/// Writing switches (WR-03, docs/architecture.md §7).
+/// Writing switches (WR-03).
 #[derive(Debug, Clone)]
 pub struct WriteOptions {
     /// Emit defined lengths for sequences instead of delimiters.
@@ -49,7 +49,7 @@ struct Charsets {
     first: &'static encoding_rs::Encoding,
     alternates: Vec<&'static encoding_rs::Encoding>,
     /// ISO 2022 designation the declared first term requires (PS3.5
-    /// §6.1.2.5.3); `None` for the default repertoire and UTF-8.
+    ///); `None` for the default repertoire and UTF-8.
     first_designator: Option<&'static [u8]>,
     /// True when the first term is ISO_IR 6 / ISO 2022 IR 6, whose wire form is
     /// strict 7-bit ASCII even though encoding_rs maps `ASCII` to windows-1252.
@@ -94,7 +94,7 @@ impl Charsets {
             return inherit();
         };
         let text = element.text_value();
-        // PS3.5 §6.1.2.5.4 / CP-965: a leading empty term declares the default
+        // PS3.5 / CP-965: a leading empty term declares the default
         // repertoire (not "inherit the parent"); the remaining terms are the
         // alternates an escape may switch into.
         let mut terms = text.split('\\').map(str::trim);
@@ -139,10 +139,12 @@ struct MeasuredItem {
 /// DICOM dataset writer (WR-01).
 #[derive(Debug, Clone, Default)]
 pub struct DicomWriter {
+    /// Write options applied to every dataset this writer encodes.
     pub options: WriteOptions,
 }
 
 impl DicomWriter {
+    /// A writer that encodes with `options`.
     pub fn new(options: WriteOptions) -> Self {
         DicomWriter { options }
     }
@@ -246,7 +248,7 @@ impl DicomWriter {
     }
 
     /// Whether `seq` is written with a defined length: an explicit-length
-    /// private SQ only exists in Explicit VR (fo-dicom rule, §8).
+    /// private SQ only exists in Explicit VR (fo-dicom rule).
     fn sequence_has_defined_length(&self, seq: &DicomSequence, syntax: &TransferSyntax) -> bool {
         (self.options.explicit_length_sequences && !seq.tag().is_private())
             || (seq.tag().is_private() && syntax.is_explicit_vr())
@@ -354,7 +356,7 @@ impl DicomWriter {
         out: &mut ByteTargetWriter<W>,
     ) -> Result<u64, Error> {
         // Private SQs are explicit-length only in Explicit VR (fo-dicom rule,
-        // §8). Under Implicit VR there is no VR on the wire, so a defined-length
+        //). Under Implicit VR there is no VR on the wire, so a defined-length
         // private SQ would be read back as opaque UN bytes (IO; needs-verification
         // item); writing it with undefined length lets the reader's T4 private
         // probe recover the sequence. Only then is the body length needed
@@ -952,7 +954,7 @@ fn check_duplicate_tag(previous: &mut Option<(u16, u16)>, tag: &Tag) -> Result<(
 }
 
 fn io_err(e: std::io::Error) -> Error {
-    // A failed target write is a writer error, not a reader one (§13 keeps the
+    // A failed target write is a writer error, not a reader one (keeps the
     // two paths distinguishable).
     Error::Writer(crate::error::WriterError(e.to_string()))
 }

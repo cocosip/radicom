@@ -3,17 +3,21 @@
 /// An inclusive `min-max` range (DICOM date/time query ranges).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Range<T> {
+    /// Inclusive lower bound.
     pub min: T,
+    /// Inclusive upper bound.
     pub max: T,
 }
 
 impl<T> Range<T> {
+    /// Creates a range from its inclusive lower and upper bounds.
     pub const fn new(min: T, max: T) -> Self {
         Range { min, max }
     }
 }
 
 impl<T: PartialOrd<T> + Clone> Range<T> {
+    /// True when `value` lies within the inclusive bounds.
     pub fn contains(&self, value: &T) -> bool {
         value >= &self.min && value <= &self.max
     }

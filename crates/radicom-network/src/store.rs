@@ -1,4 +1,4 @@
-//! C-STORE receive path (SRV-03; docs/architecture.md §11).
+//! C-STORE receive path (SRV-03).
 //!
 //! The receiver streams the inbound dataset PDVs into a temporary file (H3,
 //! fo-dicom `DicomService.CreateCStoreReceiveStream`) and parses that file into
@@ -26,12 +26,12 @@ use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Where an incoming instance is put before the provider sees it (§11.2).
+/// Where an incoming instance is put before the provider sees it.
 ///
 /// The default parses the already-buffered bytes directly: the C-STORE receiver
 /// has the whole dataset in memory before the sink is consulted, so writing a
 /// temporary file only to parse the same bytes back doubles the work without
-/// bounding memory (audit P-3/§3.1).
+/// bounding memory (audit P-3/).
 #[derive(Debug, Clone, Default)]
 pub enum StoreSink {
     /// Spool to a temporary file that is removed once the instance is done
@@ -47,6 +47,7 @@ pub enum StoreSink {
 /// A received instance plus the spooled path when one was used.
 #[derive(Debug)]
 pub struct ReceivedInstance {
+    /// The parsed instance.
     pub file: DicomFile,
     /// The spooled file, when the sink kept it (only [`StoreSink::SpoolToDir`]).
     pub path: Option<PathBuf>,
@@ -464,10 +465,10 @@ fn decode_limited(
     Ok(dataset)
 }
 
-/// The status for a dataset that disagrees with its C-STORE command (§11.4).
+/// The status for a dataset that disagrees with its C-STORE command.
 pub const DATASET_MISMATCH: u16 = status::STORAGE_DATA_SET_DOES_NOT_MATCH_SOP_CLASS;
 
-/// Checks the received dataset against the C-STORE command (§11.4, NET-23).
+/// Checks the received dataset against the C-STORE command (NET-23).
 ///
 /// PS3.4 §F.1 requires the SOP Class UID and SOP Instance UID in the dataset to
 /// equal the ones in the command. A peer that disagrees gets 0xA900 and the
@@ -496,7 +497,7 @@ pub fn dataset_mismatch(request: &CStoreRequest) -> Option<String> {
     None
 }
 
-/// Builds the [`CStoreRequest`] from a received command and its dataset (§11.4).
+/// Builds the [`CStoreRequest`] from a received command and its dataset.
 pub fn c_store_request_from_message(
     command: &Command,
     instance: ReceivedInstance,
@@ -555,7 +556,7 @@ pub fn store_failure_status(error: &NetworkError) -> u16 {
     }
 }
 
-/// Maps a provider failure onto a C-STORE response (§11.4).
+/// Maps a provider failure onto a C-STORE response.
 ///
 /// The connection survives: a rejected instance becomes a failure status with
 /// a truncated comment, never a disconnect.

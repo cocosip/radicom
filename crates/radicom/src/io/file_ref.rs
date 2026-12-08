@@ -1,4 +1,4 @@
-//! File and directory references, and temporary files (IO-01; docs/architecture.md §7).
+//! File and directory references, and temporary files (IO-01).
 //!
 //! A [`PathFile`] is a file that can be opened, created, moved, deleted and
 //! range-read. A [`DirectoryRef`] enumerates a directory's entries with an
@@ -27,6 +27,7 @@ pub struct PathFile {
 }
 
 impl PathFile {
+    /// A reference to the file at `path`; nothing is opened or created.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         PathFile { path: path.into() }
     }
@@ -94,10 +95,12 @@ pub struct DirectoryRef {
 }
 
 impl DirectoryRef {
+    /// A reference to the directory at `path`; nothing is read here.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         DirectoryRef { path: path.into() }
     }
 
+    /// The directory's path.
     pub fn path(&self) -> &Path {
         &self.path
     }

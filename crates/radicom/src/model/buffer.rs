@@ -1,4 +1,4 @@
-//! Byte buffer abstraction (BUF-01, BUF-02; docs/architecture.md §7).
+//! Byte buffer abstraction (BUF-01, BUF-02).
 //!
 //! All large values are buffer references, never immediate copies. This
 //! module ships the memory-domain implementations; file/stream windows and
@@ -40,7 +40,7 @@ pub trait ByteBuffer: Send + Sync + std::fmt::Debug {
     }
 
     /// The bulk-data URI this buffer stands for, when it is a [`BulkDataUri`]
-    /// (JSON `BulkDataURI` carrier, docs/architecture.md §12.1). Defaults to `None`.
+    /// (JSON `BulkDataURI` carrier). Defaults to `None`.
     fn bulk_uri(&self) -> Option<&str> {
         None
     }
@@ -125,7 +125,7 @@ fn copy_chunked(
 }
 
 /// A reference to bytes that live outside the dataset, addressed by URI
-/// (fo-dicom `BulkDataUriByteBuffer`; JSON `BulkDataURI` carrier, docs/architecture.md §12.1).
+/// (fo-dicom `BulkDataUriByteBuffer`; JSON `BulkDataURI` carrier).
 ///
 /// The data itself is not fetched here — the buffer only carries the URI and,
 /// when the caller supplied it, an already-materialized fallback so consumers
@@ -154,6 +154,7 @@ impl BulkDataUri {
         }
     }
 
+    /// The bulk-data URI as given.
     pub fn uri(&self) -> &str {
         &self.uri
     }
@@ -196,6 +197,7 @@ pub type SharedBuffer = Arc<dyn ByteBuffer>;
 pub struct MemoryBuffer(Bytes);
 
 impl MemoryBuffer {
+    /// Wraps owned bytes.
     pub fn new(bytes: impl Into<Bytes>) -> Self {
         MemoryBuffer(bytes.into())
     }
@@ -227,6 +229,7 @@ impl ByteBuffer for MemoryBuffer {
 pub struct EmptyBuffer;
 
 impl EmptyBuffer {
+    /// The shared empty buffer, allocated once per process.
     pub fn shared() -> SharedBuffer {
         static EMPTY: std::sync::OnceLock<SharedBuffer> = std::sync::OnceLock::new();
         EMPTY.get_or_init(|| Arc::new(EmptyBuffer)).clone()
@@ -255,6 +258,7 @@ pub struct RangeBuffer {
 }
 
 impl RangeBuffer {
+    /// Windows `len` bytes of `inner` starting at `offset`.
     pub fn new(inner: SharedBuffer, offset: u64, len: u64) -> Self {
         debug_assert!(
             offset
@@ -270,18 +274,22 @@ impl RangeBuffer {
         }
     }
 
+    /// Byte offset of the window inside the inner buffer.
     pub fn offset(&self) -> u64 {
         self.offset
     }
 
+    /// Length of the window in bytes.
     pub fn len(&self) -> u64 {
         self.len
     }
 
+    /// True when the window is zero bytes long.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// The buffer this window refers to.
     pub fn inner(&self) -> &SharedBuffer {
         &self.inner
     }
@@ -372,6 +380,7 @@ pub struct CompositeBuffer {
 }
 
 impl CompositeBuffer {
+    /// Concatenates `parts` in order.
     pub fn new(parts: Vec<SharedBuffer>) -> Self {
         let mut end = 0u64;
         let ends = parts
@@ -388,6 +397,7 @@ impl CompositeBuffer {
         }
     }
 
+    /// The concatenated buffers, in order.
     pub fn parts(&self) -> &[SharedBuffer] {
         &self.parts
     }
@@ -493,6 +503,7 @@ pub struct EndianBuffer {
 }
 
 impl EndianBuffer {
+    /// Swaps `unit`-wide groups of `inner`.
     pub fn new(inner: SharedBuffer, unit: usize) -> Self {
         EndianBuffer {
             inner,
@@ -501,10 +512,12 @@ impl EndianBuffer {
         }
     }
 
+    /// Width of the swapped group in bytes.
     pub fn unit(&self) -> usize {
         self.unit
     }
 
+    /// The buffer this view wraps.
     pub fn inner(&self) -> &SharedBuffer {
         &self.inner
     }
@@ -545,7 +558,7 @@ impl ByteBuffer for EndianBuffer {
     }
 
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        // Bounds are an InvalidInput on both paths (§6); only the underlying
+        // Bounds are an InvalidInput on both paths; only the underlying
         // read may report an EOF.
         let range = checked_range(offset, buf.len(), self.size())?;
         if let Some(cached) = self.swapped.get() {
@@ -616,6 +629,7 @@ pub struct EvenLengthBuffer {
 }
 
 impl EvenLengthBuffer {
+    /// Pads `inner` to an even length when it is odd.
     pub fn new(inner: SharedBuffer) -> Self {
         EvenLengthBuffer {
             inner,
@@ -745,14 +759,17 @@ impl FileWindow {
         }
     }
 
+    /// Byte offset of the window in the file.
     pub fn offset(&self) -> u64 {
         self.offset
     }
 
+    /// Length of the window in bytes.
     pub fn len(&self) -> u64 {
         self.len
     }
 
+    /// True when the window is zero bytes long.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

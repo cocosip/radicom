@@ -1,4 +1,4 @@
-//! Data dictionary (DICT-01, DICT-02, DICT-03; docs/architecture.md §2).
+//! Data dictionary (DICT-01, DICT-02, DICT-03).
 
 use crate::error::{DataError, Error};
 use crate::model::private_creator::PrivateCreator;
@@ -20,11 +20,18 @@ pub struct DictionaryEntry {
     pub tag: Tag,
     /// Present for repeating-group entries: `(group_mask, element_mask)`.
     pub mask: Option<(u16, u16)>,
+    /// Private creator the entry belongs to; `None` for standard entries.
     pub creator: Option<Arc<PrivateCreator>>,
+    /// Attribute name as spelled in the dictionary, e.g. `Patient's Name`.
     pub name: &'static str,
+    /// PS3.6 keyword for the attribute, e.g. `PatientName`.
     pub keyword: &'static str,
+    /// Value representations the attribute may use; the first is the default
+    /// when no explicit VR is available.
     pub vrs: Box<[Vr]>,
+    /// Value multiplicity constraint on the number of values.
     pub vm: Vm,
+    /// Whether the attribute is retired from the standard.
     pub retired: bool,
 }
 
@@ -70,7 +77,7 @@ static ALL_VRS: Lazy<Box<[Vr]>> = Lazy::new(|| {
 
 impl DictionaryEntry {
     /// Fallback entry for tags unknown to the dictionary: accepts any VR,
-    /// VM 1-n (spec §2 step 4). `UN` comes first so a value written without an
+    /// VM 1-n (spec step 4). `UN` comes first so a value written without an
     /// explicit VR resolves through `Dataset::resolve_vr`: text becomes `LO`
     /// rather than `AE`, whose 16-byte limit and restricted alphabet would
     /// silently truncate/reject it.
@@ -273,7 +280,7 @@ impl Dictionary {
         Ok(dict)
     }
 
-    /// Interns a creator string so equal names share one instance (§3).
+    /// Interns a creator string so equal names share one instance.
     pub fn intern_creator(&self, name: &str) -> Arc<PrivateCreator> {
         let mut creators = self.creators.lock().expect("creator lock");
         creators
@@ -388,6 +395,7 @@ impl Dictionary {
 
 /// A runtime-built dictionary entry (from XML loading), creator included.
 pub struct RuntimeEntry {
+    /// The built entry, shared so it can outlive the loading pass.
     pub entry: Arc<DictionaryEntry>,
 }
 

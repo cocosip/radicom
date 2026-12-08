@@ -8,15 +8,16 @@
 //! { "00100010": { "vr": "PN", "Value": [{ "Alphabetic": "Doe^John" }] } }
 //! ```
 //!
-//! Fragment sequences are deliberately not representable (§12.1 of
-//! docs/architecture.md §12): they return an error that suggests
-//! transcoding, matching fo-dicom.
+//! Fragment sequences are deliberately not representable: they return an
+//! error that suggests transcoding, matching fo-dicom.
 //!
 //! One deliberate divergence from fo-dicom's `JsonDicomConverter` defaults:
 //! `NumberMode::PreferablyAsNumber` is the default here, not `AsNumber`. An
 //! IS/DS value is written as a number only when the number's own text form is
 //! identical, so `"0001"` stays a string where fo-dicom writes `1`; this keeps
 //! the JSON lossless. `NumberMode::AsNumber` matches fo-dicom's behaviour.
+
+#![deny(missing_docs)]
 
 use base64::Engine as _;
 use radicom::model::buffer::{MemoryBuffer, SharedBuffer};
@@ -37,23 +38,45 @@ use std::io::Write as _;
 use std::sync::Arc;
 pub use xml::dataset_to_xml;
 
-/// Errors of the JSON model (§12.1).
+/// Errors of the JSON model.
 #[derive(Debug, thiserror::Error)]
 pub enum JsonError {
+    /// An attribute carries a fragment sequence, which the JSON model cannot
+    /// represent: transcode the pixel data to a native syntax first.
     #[error("fragment sequences cannot be represented in DICOM JSON; transcode the pixel data to a native syntax first")]
     Fragments,
+    /// An attribute object has no `"vr"` property; `tag` is its 8-hex key.
     #[error("attribute {tag} has no \"vr\" property")]
-    MissingVr { tag: String },
+    MissingVr {
+        /// 8-hex key of the attribute object.
+        tag: String,
+    },
+    /// An attribute object names a VR this crate does not know.
     #[error("attribute {tag} has unknown VR \"{vr}\"")]
-    UnknownVr { tag: String, vr: String },
+    UnknownVr {
+        /// 8-hex key of the attribute object.
+        tag: String,
+        /// The `"vr"` value as written.
+        vr: String,
+    },
+    /// An attribute value could not be decoded; `reason` is the VR-level cause.
     #[error("attribute {tag} has a malformed value: {reason}")]
-    Malformed { tag: String, reason: String },
+    Malformed {
+        /// 8-hex key of the attribute object.
+        tag: String,
+        /// Why the value could not be decoded.
+        reason: String,
+    },
+    /// The document is not valid JSON, or the output could not be written.
     #[error("invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
+    /// A deferred bulk-data value could not be read.
     #[error("deferred value read failed: {0}")]
     Io(#[from] std::io::Error),
+    /// A DICOM feature has no JSON form; the message names it.
     #[error("{0}")]
     Unsupported(&'static str),
+    /// The dataset itself failed to convert (element access or validation).
     #[error("dataset error: {0}")]
     Dataset(#[from] radicom::Error),
 }
@@ -61,7 +84,7 @@ pub enum JsonError {
 /// Result alias for the JSON crate.
 pub type Result<T> = std::result::Result<T, JsonError>;
 
-/// How IS/DS/SV/UV values are written (§12.1).
+/// How IS/DS/SV/UV values are written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NumberMode {
     /// Always a JSON number when the value parses, else the string.
@@ -82,7 +105,7 @@ pub enum NumberMode {
 /// materialises the value; `None` or a blank URI falls back to `InlineBinary`.
 pub type BulkDataUriProvider = dyn Fn(&Tag, &SharedBuffer) -> Option<String> + Send + Sync;
 
-/// Serialization options (§12.1).
+/// Serialization options.
 #[derive(Clone)]
 pub struct JsonOptions {
     /// Non-standard: use attribute keywords instead of tags as keys. Only
@@ -92,7 +115,9 @@ pub struct JsonOptions {
     /// `autoValidate`). The crate-wide validation switch still applies, so a
     /// scope that disabled validation keeps parsing tolerant.
     pub validate_on_read: bool,
+    /// How IS/DS/SV/UV values are written (see [`NumberMode`]).
     pub numbers: NumberMode,
+    /// Pretty-print the output (two-space indentation) instead of the compact form.
     pub format_indented: bool,
     /// Non-standard: also emit each attribute's dictionary keyword as a
     /// `"keyword"` property (fo-dicom `WriteKeyword`). Unknown, masked and
@@ -136,7 +161,7 @@ impl Default for JsonOptions {
     }
 }
 
-/// The 8-character hex key of a tag (§12.1).
+/// The 8-character hex key of a tag.
 pub fn tag_key(tag: &Tag) -> String {
     tag.to_json_string()
 }
@@ -155,12 +180,12 @@ fn parse_tag_key(key: &str) -> Option<Tag> {
         .filter(|tag| tag.private_creator().is_none())
 }
 
-/// Serializes a dataset to DICOM JSON (§12.1).
+/// Serializes a dataset to DICOM JSON.
 pub fn dataset_to_json(dataset: &Dataset, options: &JsonOptions) -> Result<String> {
     write_json(std::slice::from_ref(dataset), options, false)
 }
 
-/// Serializes a collection of datasets as a DICOM JSON array (§12.1).
+/// Serializes a collection of datasets as a DICOM JSON array.
 pub fn datasets_to_json(datasets: &[Dataset], options: &JsonOptions) -> Result<String> {
     write_json(datasets, options, true)
 }
@@ -249,7 +274,7 @@ impl<F: Formatter> TextWriter<'_, F> {
         })
     }
 
-    /// Writes one attribute object directly (§12.1): its value carrier, then
+    /// Writes one attribute object directly: its value carrier, then
     /// the optional `keyword`/`name` annotations, then `vr` — the sorted key
     /// order of the map this used to build.
     fn attribute(&mut self, item: &DicomItem) -> Result<()> {
@@ -401,7 +426,7 @@ fn json_index(value: &Value) -> usize {
     value.as_u64().expect("dataset item index") as usize
 }
 
-/// Writes the quoted 8-hex-digit tag key (§12.1) without allocating.
+/// Writes the quoted 8-hex-digit tag key without allocating.
 fn write_hex_key(bytes: &mut Vec<u8>, tag: &Tag) {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let value = (u32::from(tag.group()) << 16) | u32::from(tag.element());
@@ -431,7 +456,7 @@ fn has_duplicate_hex_key(dataset: &Dataset) -> bool {
     false
 }
 
-/// Serializes a dataset to a JSON value tree (§12.1).
+/// Serializes a dataset to a JSON value tree.
 ///
 /// Group-length elements `(GGGG,0000)` are skipped, here and in every nested
 /// item: PS3.18 Annex F has no representation for them and they are redundant
@@ -502,7 +527,7 @@ fn key_for(tag: &Tag, options: &JsonOptions) -> String {
 fn sequence_fields(sequence: &DicomSequence) -> Map<String, Value> {
     let mut object = Map::new();
     object.insert("vr".to_string(), Value::String("SQ".to_string()));
-    // an empty sequence carries no Value, like fo-dicom (§12.1, PS3.18 Annex F)
+    // an empty sequence carries no Value, like fo-dicom (PS3.18 Annex F)
     if !sequence.items().is_empty() {
         object.insert("Value".to_string(), Value::Null);
     }
@@ -525,7 +550,7 @@ fn sequence_to_value(
     Ok(fields)
 }
 
-/// True for VRs carried as a base64 `InlineBinary` (§12.1).
+/// True for VRs carried as a base64 `InlineBinary`.
 pub(crate) fn is_binary(vr: Vr) -> bool {
     matches!(
         vr,
@@ -571,10 +596,10 @@ fn element_to_value(element: &DicomElement, options: &JsonOptions) -> Result<Map
     Ok(fields)
 }
 
-/// One element's value carrier, decided before any bytes are written (§12.1:
+/// One element's value carrier, decided before any bytes are written (:
 /// a value lives in exactly one of `Value`, `InlineBinary` or `BulkDataURI`).
 enum Carrier<'a> {
-    /// `{"vr": ...}` only: an empty value, an empty binary value or a
+    /// `{"vr":...}` only: an empty value, an empty binary value or a
     /// length-0 SQ stored as an element.
     None,
     BulkDataUri(String),
@@ -606,7 +631,7 @@ fn element_fields<'a>(
 }
 
 /// Decides an element's value carrier: the `vr` property is always present,
-/// then at most one carrier (§12.1).
+/// then at most one carrier.
 fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Result<Carrier<'a>> {
     let vr = element.vr();
 
@@ -625,7 +650,7 @@ fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Resu
     }
 
     // A non-memory value of an allow-listed VR goes out as a URI when the caller
-    // names one and is never materialised for it (§12.1). An empty value has
+    // names one and is never materialised for it. An empty value has
     // nothing to defer and a blank URI is not a carrier, so both fall through.
     // This covers string-backed VRs too (DS/IS/...), not just the binary ones.
     if allows_bulk_data_uri(vr) {
@@ -645,7 +670,7 @@ fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Resu
 
     if is_binary(vr) {
         if let Some(buffer) = element.value().as_buffer() {
-            // an empty binary value carries no carrier at all (§12.1)
+            // an empty binary value carries no carrier at all
             if buffer.size() > 0 {
                 return Ok(Carrier::InlineBinary(buffer));
             }
@@ -655,19 +680,19 @@ fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Resu
 
     if vr == Vr::Sq {
         // an SQ stored as an element (a length-0 sequence) serializes as a bare
-        // {"vr":"SQ"}, with no Value array (§12.1)
+        // {"vr":"SQ"}, with no Value array
         return Ok(Carrier::None);
     }
 
     let values = element_values(element, vr, options)?;
-    // an empty element omits Value entirely (§12.1)
+    // an empty element omits Value entirely
     if values.is_empty() {
         return Ok(Carrier::None);
     }
     Ok(Carrier::Values(values))
 }
 
-/// Builds the `Value` array for a non-binary element (§12.1).
+/// Builds the `Value` array for a non-binary element.
 fn element_values(element: &DicomElement, vr: Vr, options: &JsonOptions) -> Result<Vec<Value>> {
     // bytes that are not a binary VR come from a parsed element (e.g. US);
     // strings are the other possible representation
@@ -701,7 +726,7 @@ fn element_values(element: &DicomElement, vr: Vr, options: &JsonOptions) -> Resu
                 }
             })
             .collect()),
-        // A zero-length component is `null`, not `""` (§12.1, PS3.18 Annex F),
+        // A zero-length component is `null`, not `""` (PS3.18 Annex F),
         // for the numeric VRs too — dropping it would silently change the VM.
         Vr::Is | Vr::Ds => Ok(text
             .split('\\')
@@ -723,7 +748,7 @@ fn element_values(element: &DicomElement, vr: Vr, options: &JsonOptions) -> Resu
             .map(|part| parse_int_value(part, vr))
             .collect()),
         Vr::Fl | Vr::Fd => Ok(text.split('\\').map(parse_float_value).collect()),
-        // a zero-length component is `null`, not `""` (§12.1, PS3.18 Annex F)
+        // a zero-length component is `null`, not `""` (PS3.18 Annex F)
         _ => Ok(text
             .split(|c| c == '\\' && vr.is_multi_value())
             .map(|part| {
@@ -780,7 +805,7 @@ fn raw_value_array(
                 return Ok(Vec::new());
             }
             // PN must use the three-group object form even when byte-backed
-            // (§12.1, PS3.18 Annex F.3.1) — a plain string array is not PN.
+            // (PS3.18 Annex F.3.1) — a plain string array is not PN.
             if vr == Vr::Pn {
                 return Ok(text
                     .split('\\')
@@ -793,7 +818,7 @@ fn raw_value_array(
                     })
                     .collect());
             }
-            // a zero-length component is `null`, not `""` (§12.1, PS3.18 Annex
+            // a zero-length component is `null`, not `""` (PS3.18 Annex
             // F), exactly like the Str-backed path above: dropping it would
             // silently change the element's VM
             text.split(|c| c == '\\' && vr.is_multi_value())
@@ -922,13 +947,13 @@ fn parse_float_value(part: &str) -> Value {
         .unwrap_or_else(|| Value::String(part.to_string()))
 }
 
-/// IS/DS/SV/UV rendering (§12.1).
+/// IS/DS/SV/UV rendering.
 fn numeric_value(part: &str, mode: NumberMode) -> Value {
     let trimmed = part.trim();
     match mode {
         NumberMode::AsString => Value::String(part.to_string()),
         NumberMode::AsNumber => match trimmed.parse::<f64>() {
-            // NaN and infinities always stay strings (§12.1)
+            // NaN and infinities always stay strings
             Ok(value) if value.is_finite() => integer_aware_number(trimmed, value)
                 .unwrap_or_else(|| Value::String(part.to_string())),
             _ => Value::String(part.to_string()),
@@ -996,7 +1021,7 @@ fn integer_aware_number(text: &str, value: f64) -> Option<Value> {
     Number::from_f64(value).map(Value::Number)
 }
 
-/// PN as the three-group object (§12.1).
+/// PN as the three-group object.
 fn person_name_value(text: &str) -> Value {
     let name = PersonName::parse(text);
     let mut object = Map::new();
@@ -1087,18 +1112,18 @@ fn parse_json(json: &str) -> serde_json::Result<Value> {
     serde_json::from_str(&strip_json_comments(json))
 }
 
-/// Deserializes a dataset from DICOM JSON (§12.1).
+/// Deserializes a dataset from DICOM JSON.
 ///
 /// With [`JsonOptions::validate_on_read`] the result is run through
 /// [`Dataset::validate`], which checks every value against its VR rules and
 /// value multiplicity, recursing into sequences — the equivalent of fo-dicom's
-/// `autoValidate`. Without it, reading stays tolerant (§12.1).
+/// `autoValidate`. Without it, reading stays tolerant.
 pub fn json_to_dataset(json: &str, options: &JsonOptions) -> Result<Dataset> {
     let value = parse_json(json)?;
     let mut dataset = value_to_dataset(&value)?;
     if options.validate_on_read {
         // Honour the global/scope validation switch: a scope that disabled
-        // validation keeps reading tolerant (docs §5). `Dataset::validate` is
+        // validation keeps reading tolerant (docs). `Dataset::validate` is
         // itself on-demand and not scope-aware, so gate it here.
         if radicom::validation::should_validate(true) {
             dataset.validate()?;
@@ -1109,7 +1134,7 @@ pub fn json_to_dataset(json: &str, options: &JsonOptions) -> Result<Dataset> {
     Ok(dataset)
 }
 
-/// Deserializes a DICOM JSON array into a collection of datasets (§12.1).
+/// Deserializes a DICOM JSON array into a collection of datasets.
 pub fn json_to_datasets(json: &str, options: &JsonOptions) -> Result<Vec<Dataset>> {
     let value = parse_json(json)?;
     let Value::Array(values) = value else {
@@ -1133,7 +1158,7 @@ pub fn json_to_datasets(json: &str, options: &JsonOptions) -> Result<Vec<Dataset
         .collect()
 }
 
-/// Deserializes a dataset from a JSON value tree (§12.1).
+/// Deserializes a dataset from a JSON value tree.
 ///
 /// Reading is tolerant: the dataset is built with write-time validation off,
 /// like fo-dicom's `ReadJsonDataset` `.NotValidated()`; call
@@ -1145,13 +1170,13 @@ pub fn value_to_dataset(value: &Value) -> Result<Dataset> {
         ));
     };
     let mut dataset = Dataset::new();
-    // JSON without autoValidate is read-tolerant (§12.1), also matching the
+    // JSON without autoValidate is read-tolerant, also matching the
     // datasets the DICOM parser produces (fo-dicom `NotValidated`).
     dataset.set_validation(false);
 
     for (key, attribute) in object {
         let Some(tag) = parse_tag_key(key) else {
-            // unknown keys (keywords, private extensions) are skipped (§12.1)
+            // unknown keys (keywords, private extensions) are skipped
             continue;
         };
         let item = attribute_to_item(tag, attribute)?;
@@ -1226,7 +1251,7 @@ fn attribute_to_item(tag: Tag, attribute: &Value) -> Result<DicomItem> {
             reason: "an attribute must be an object".to_string(),
         });
     };
-    // "vr" may sit at any property position (§12.1)
+    // "vr" may sit at any property position
     let Some(vr_code) = object.get("vr").and_then(Value::as_str) else {
         return Err(JsonError::MissingVr {
             tag: tag.to_json_string(),
@@ -1325,7 +1350,7 @@ fn attribute_to_item(tag: Tag, attribute: &Value) -> Result<DicomItem> {
 
     let values: &[Value] = match object.get("Value") {
         Some(Value::Array(values)) => values,
-        // an attribute without a carrier is an empty element (§12.1) — except an
+        // an attribute without a carrier is an empty element — except an
         // SQ, which is an empty sequence, not a length-0 element
         None | Some(Value::Null) => {
             if vr == Vr::Sq {
@@ -1499,7 +1524,7 @@ fn check_value_vr(vr: Vr, tag: &Tag) -> Result<()> {
     })
 }
 
-/// Joins the JSON values into the `\`-separated internal text form (§12.1).
+/// Joins the JSON values into the `\`-separated internal text form.
 fn values_to_text(vr: Vr, values: &[Value], tag: &Tag) -> Result<String> {
     let mut parts = Vec::with_capacity(values.len());
     for value in values {
@@ -1518,7 +1543,7 @@ fn value_to_text(vr: Vr, value: &Value, tag: &Tag) -> Result<String> {
             Ok(text.clone())
         }
         Value::Number(number) => Ok(number.to_string()),
-        // PN groups (§12.1): missing leading groups keep their `=` placeholders
+        // PN groups: missing leading groups keep their `=` placeholders
         Value::Object(object) if vr == Vr::Pn => {
             let parts: Vec<String> = ["Alphabetic", "Ideographic", "Phonetic"]
                 .iter()
@@ -2259,7 +2284,7 @@ mod tests {
 
     #[test]
     fn duplicate_properties_take_the_last_value() {
-        // serde_json itself keeps the last duplicate, which is the rule (§12.1)
+        // serde_json itself keeps the last duplicate, which is the rule
         let json = r#"{"00100020":{"vr":"LO","Value":["first"]},"00100020":{"vr":"LO","Value":["second"]}}"#;
         let ds = json_to_dataset(json, &JsonOptions::default()).unwrap();
         assert_eq!(ds.get_str(Tag::PATIENT_ID).unwrap(), "second");
@@ -2292,7 +2317,7 @@ mod tests {
     fn validate_on_read_checks_values_against_their_vr() {
         // CS allows upper case only; this value is not valid CS
         let json = r#"{"00080060":{"vr":"CS","Value":["lower case"]}}"#;
-        // reading is tolerant by default (§12.1)
+        // reading is tolerant by default
         assert!(json_to_dataset(json, &JsonOptions::default()).is_ok());
 
         let strict = JsonOptions {
@@ -2691,13 +2716,13 @@ mod tests {
             }),
             (
                 r#"{"00280010":{"vr":"US","Value":["abc"]}}"#,
-                |e| matches!(e, JsonError::Malformed { tag, .. } if !tag.is_empty()),
+                |e| matches!(e, JsonError::Malformed { tag,.. } if !tag.is_empty()),
             ),
             // One InlineBinary can only carry one value; an array of two would
             // silently lose the second (PS3.18 F.2.2).
             (
                 r#"{"7FE00010":{"vr":"OB","InlineBinary":["AQI=","AwQ="]}}"#,
-                |e| matches!(e, JsonError::Malformed { reason, .. } if reason.contains("exactly one")),
+                |e| matches!(e, JsonError::Malformed { reason,.. } if reason.contains("exactly one")),
             ),
         ];
         for (json, predicate) in cases {

@@ -1,4 +1,4 @@
-//! C-GET (SRV-05; docs/architecture.md §11).
+//! C-GET (SRV-05).
 //!
 //! A C-GET asks the SCP to send instances back on the *same* association. The
 //! SCP issues C-STORE sub-operations there, so the SCU must answer them while
@@ -16,13 +16,14 @@ use radicom::model::dataset::Dataset;
 use radicom::model::tag::Tag;
 use radicom::model::vr::Vr;
 
-/// A C-GET request (§11.4).
+/// A C-GET request.
 #[derive(Debug, Clone)]
 pub struct CGetRequest {
     /// Message ID; zero asks high-level send APIs to allocate one.
     pub message_id: u16,
     /// The retrieve model's abstract syntax, derived from level + root.
     pub sop_class_uid: String,
+    /// The requested `(0000,0700) Priority`; constructors use Medium.
     pub priority: Priority,
     /// The Identifier: matching keys, level included.
     pub identifier: Dataset,
@@ -128,17 +129,24 @@ impl CGetRequest {
     }
 }
 
-/// A C-GET response (§11.4).
+/// A C-GET response.
 ///
 /// Instances arrive as reverse C-STORE sub-operations. A terminal response may
 /// carry an Identifier listing the failed SOP Instance UIDs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CGetResponse {
+    /// `(0000,0120) Message ID Being Responded To` copied from the request.
     pub message_id_being_responded_to: u16,
+    /// Affected SOP Class UID echoed back, or empty when omitted.
     pub affected_sop_class_uid: String,
+    /// The status code: Pending for progress, then Success, Warning or failure.
     pub status: u16,
+    /// `(0000,1020) Number of Remaining Sub-operations`, sent while Pending or
+    /// Cancel.
     pub remaining: u16,
+    /// The completed/failed/warning sub-operation counters.
     pub summary: SubOperationSummary,
+    /// `(0000,0902) Error Comment`, only set for failures and capped at LO.
     pub error_comment: Option<String>,
     /// SOP instances whose C-STORE sub-operations failed.
     pub failed_sop_instance_uids: Vec<String>,
@@ -184,14 +192,18 @@ impl CGetResponse {
         }
     }
 
+    /// True when more responses (and reverse C-STOREs) follow this one.
     pub fn is_pending(&self) -> bool {
         self.state() == StatusState::Pending
     }
 
+    /// Classifies the status code into success, pending, cancel or failure.
     pub fn state(&self) -> StatusState {
         crate::dimse::classify(self.status)
     }
 
+    /// The CGetRsp command for this response; a failed-instance Identifier, if
+    /// any, travels as the dataset.
     pub fn to_command(&self) -> Command {
         let mut command =
             Command::request(CommandField::CGetRsp, self.message_id_being_responded_to);
@@ -242,6 +254,7 @@ impl CGetResponse {
             .unwrap_or_default();
     }
 
+    /// Parses a response, requiring Status and every counter while Pending.
     pub fn from_command(command: &Command) -> Result<Self> {
         if command.field != CommandField::CGetRsp {
             return Err(NetworkError::protocol("not a C-GET response"));
@@ -292,7 +305,7 @@ impl CGetResponse {
     }
 }
 
-/// What a C-GET provider yields (§11.4).
+/// What a C-GET provider yields.
 ///
 /// The engine owns the socket, so the provider cannot send a C-STORE itself:
 /// it hands the instance over and the engine performs the sub-operation. A

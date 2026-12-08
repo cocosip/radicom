@@ -1,9 +1,11 @@
-//! Person Name (PN) component model (ELEM-01; docs/architecture.md §3).
+//! Person Name (PN) component model (ELEM-01).
 //!
 //! Value shape: up to three `=`-separated groups (alphabetic, ideographic,
 //! phonetic), each with up to five `^`-separated components:
 //! `Family^Given^Middle^Prefix^Suffix`.
 
+/// A Person Name (PN) value: alphabetic, ideographic and phonetic groups,
+/// each holding up to five components.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct PersonName {
     groups: [Option<String>; 3],
@@ -23,7 +25,7 @@ impl PersonName {
 
     fn component(&self, group: usize, index: usize) -> Option<&str> {
         // `group` comes from the public `component_by_name`, so an out-of-range
-        // index is a caller error, not a panic (§13).
+        // index is a caller error, not a panic.
         self.groups
             .get(group)?
             .as_deref()
@@ -40,15 +42,19 @@ impl PersonName {
     pub fn family(&self) -> Option<&str> {
         self.component(0, 0)
     }
+    /// Given-name component of the alphabetic group.
     pub fn given(&self) -> Option<&str> {
         self.component(0, 1)
     }
+    /// Middle-name component of the alphabetic group.
     pub fn middle(&self) -> Option<&str> {
         self.component(0, 2)
     }
+    /// Name-prefix component of the alphabetic group.
     pub fn prefix(&self) -> Option<&str> {
         self.component(0, 3)
     }
+    /// Name-suffix component of the alphabetic group.
     pub fn suffix(&self) -> Option<&str> {
         self.component(0, 4)
     }

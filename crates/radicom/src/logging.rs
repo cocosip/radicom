@@ -16,21 +16,32 @@ use crate::model::dataset::Dataset;
 /// like `radicom::media=debug` works either way. Use the constants where a
 /// message crosses module boundaries or must not follow a refactor.
 pub mod targets {
+    /// Target for network (DIMSE) events.
     pub const NETWORK: &str = "radicom::network";
+    /// Target for codec and transcoding events.
     pub const CODEC: &str = "radicom::codec";
+    /// Target for file and dataset I/O events; the dump-to-log helpers log here.
     pub const IO: &str = "radicom::io";
+    /// Target for character-set encoding and decoding events.
     pub const ENCODING: &str = "radicom::encoding";
+    /// Target for print management events.
     pub const PRINT: &str = "radicom::print";
+    /// Target for media storage and directory scanning events.
     pub const MEDIA: &str = "radicom::media";
 }
 
 /// Log level for [`Dataset::write_to_log`] and [`DicomFile::write_to_log`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogLevel {
+    /// Most verbose level; the dump passes the lowest filter threshold.
     Trace,
+    /// Detail useful while diagnosing parse or encode behavior.
     Debug,
+    /// Notable lifecycle events.
     Info,
+    /// Recoverable problems; the operation still produced a result.
     Warn,
+    /// A failure that stopped the operation.
     Error,
 }
 

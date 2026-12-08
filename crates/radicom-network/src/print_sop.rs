@@ -7,7 +7,7 @@
 
 /// Well-known print-related SOP class UIDs (PS3.4).
 ///
-/// Thin re-exports of the generated constants (docs/architecture.md §2.1), so
+/// Thin re-exports of the generated constants, so
 /// the table cannot drift from `radicom-dict`.
 pub mod uids {
     pub use radicom::uids::{

@@ -1,4 +1,4 @@
-//! C-MOVE (SRV-06; docs/architecture.md §11).
+//! C-MOVE (SRV-06).
 //!
 //! A C-MOVE asks the SCP to push instances to a *different* peer. The SCP
 //! answers with Pending progress and one terminal response while it opens its
@@ -15,11 +15,14 @@ use radicom::model::dataset::Dataset;
 use radicom::model::tag::Tag;
 use radicom::model::vr::Vr;
 
-/// Sub-operation counters shared by the retrieve services (§11.4).
+/// Sub-operation counters shared by the retrieve services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SubOperationSummary {
+    /// Instances the sub-operations completed successfully.
     pub completed: u16,
+    /// Instances whose sub-operation failed.
     pub failed: u16,
+    /// Instances delivered with a warning status.
     pub warning: u16,
 }
 
@@ -61,13 +64,14 @@ impl SubOperationSummary {
     }
 }
 
-/// A C-MOVE request (§11.4).
+/// A C-MOVE request.
 #[derive(Debug, Clone)]
 pub struct CMoveRequest {
     /// Message ID; zero asks high-level send APIs to allocate one.
     pub message_id: u16,
     /// The retrieve model's abstract syntax, derived from level + root.
     pub sop_class_uid: String,
+    /// The requested `(0000,0700) Priority`; constructors use Medium.
     pub priority: Priority,
     /// The AE title the SCP must deliver to; required by the standard.
     pub destination_ae: String,
@@ -194,16 +198,20 @@ impl CMoveRequest {
     }
 }
 
-/// A C-MOVE response (§11.4).
+/// A C-MOVE response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CMoveResponse {
+    /// `(0000,0120) Message ID Being Responded To` copied from the request.
     pub message_id_being_responded_to: u16,
-    /// Echoed on every response, as PS3.7 requires.
+    /// `(0000,0002)` Affected SOP Class UID; empty when the provider omitted it.
     pub affected_sop_class_uid: String,
+    /// The status code: Pending for progress, then Success, Warning or failure.
     pub status: u16,
     /// Instances still to be delivered.
     pub remaining: u16,
+    /// The completed/failed/warning sub-operation counters.
     pub summary: SubOperationSummary,
+    /// `(0000,0902) Error Comment`, only set for failures and capped at LO.
     pub error_comment: Option<String>,
     /// SOP instances whose C-STORE sub-operations failed.
     pub failed_sop_instance_uids: Vec<String>,
@@ -254,6 +262,7 @@ impl CMoveResponse {
         self.state() == StatusState::Pending
     }
 
+    /// Classifies the status code into success, pending, cancel or failure.
     pub fn state(&self) -> StatusState {
         crate::dimse::classify(self.status)
     }
@@ -309,6 +318,7 @@ impl CMoveResponse {
             .unwrap_or_default();
     }
 
+    /// Parses a response, requiring Status and every counter while Pending.
     pub fn from_command(command: &Command) -> Result<Self> {
         if command.field != CommandField::CMoveRsp {
             return Err(NetworkError::protocol("not a C-MOVE response"));
@@ -359,7 +369,7 @@ impl CMoveResponse {
     }
 }
 
-/// Sends instances to `destination` as C-MOVE sub-operations (§11.4).
+/// Sends instances to `destination` as C-MOVE sub-operations.
 ///
 /// The SCP owns the AE→address mapping; this helper takes the resolved address.
 /// Every instance is pushed with the Move Originator AE title and message ID set
@@ -516,7 +526,7 @@ mod tests {
     async fn a_non_fatal_instance_failure_does_not_abort_the_move_batch() {
         // A destination that refuses one SOP class must cost exactly that one
         // sub-operation: the SCU returns Err (SopClassNotSupported) for the
-        // instance, and the files after it are still delivered (§11.4, PS3.4
+        // instance, and the files after it are still delivered (PS3.4
         // §C.4.2). Previously one such error aborted the loop and marked every
         // remaining instance failed without trying.
         use crate::pdu::{PData, Pdu, Pdv};

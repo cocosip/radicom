@@ -1,4 +1,4 @@
-//! The high-level DICOM client (CLI-01; docs/architecture.md §11).
+//! The high-level DICOM client (CLI-01).
 //!
 //! The client owns a request queue, decides how many requests share one
 //! association, and transparently rolls over to a new association when the
@@ -22,7 +22,7 @@ use radicom::io::file::DicomFile;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Client-side tuning (§11.4).
+/// Client-side tuning.
 #[derive(Debug, Clone)]
 pub struct DicomClientOptions {
     /// Requests sent on one association before it is released; `None` keeps
@@ -62,27 +62,35 @@ pub enum DicomClientCancellationMode {
     ImmediatelyAbortAssociation,
 }
 
-/// Events the client reports while it drives associations (§11.4).
+/// Events the client reports while it drives associations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientEvent {
     /// The association lifecycle changed state.
     StateChanged {
+        /// The new connection state.
         state: ConnectionState,
     },
+    /// The peer accepted the association.
     AssociationAccepted {
+        /// The 1-based attempt number that succeeded.
         attempt: u32,
     },
+    /// The peer rejected the association.
     AssociationRejected {
+        /// The A-ASSOCIATE-RJ reason code the peer sent.
         reason: u8,
     },
+    /// The association was released normally.
     AssociationReleased,
     /// An association attempt timed out before the peer answered.
     AssociationRequestTimedOut {
+        /// How many attempts timed out before this event.
         attempts: u32,
     },
     /// A request exceeded its `request_timeout`; the batch moves to a new
     /// association.
     RequestTimedOut {
+        /// The message ID of the request that timed out.
         message_id: u16,
     },
 }
@@ -160,16 +168,19 @@ impl Drop for ActiveRequest {
     }
 }
 
-/// The high-level client (§11.4).
+/// The high-level client.
 ///
 /// One `DicomClient` describes a destination; requests are sent with the
 /// `send_*` methods, which open associations as needed.
 pub struct DicomClient {
     addr: String,
+    /// The local AE title reported as calling AE.
     pub calling_ae: String,
+    /// The remote AE title reported as called AE.
     pub called_ae: String,
+    /// Association and request tuning options.
     pub options: DicomClientOptions,
-    /// Reverse C-STORE handler, required for C-GET (§11.4).
+    /// Reverse C-STORE handler, required for C-GET.
     reverse_store: Option<crate::server::ReverseStoreHandler>,
     /// Storage SOP classes the reverse C-STORE handler can receive; proposed
     /// automatically by [`Self::send_c_get_registered`].
@@ -249,7 +260,7 @@ impl DicomClient {
     ///
     /// This is a client capability, not a per-request argument: register it once
     /// and [`Self::send_c_get_registered`] proposes a presentation context (with
-    /// the SCP role) for each (§11.4). The explicit
+    /// the SCP role) for each). The explicit
     /// [`Self::send_c_get`] still takes the classes directly.
     pub fn with_reverse_store_classes(mut self, classes: impl IntoIterator<Item = String>) -> Self {
         self.reverse_store_classes = classes.into_iter().collect();
@@ -310,9 +321,9 @@ impl DicomClient {
                 // on the same dead socket; drop it so the next request opens a
                 // fresh one (NET-19). Errors that describe the *operation*
                 // rather than the connection keep the association.
-                NetworkError::Reject { .. }
-                | NetworkError::SopClassNotSupported { .. }
-                | NetworkError::ScuRoleNotNegotiated { .. }
+        NetworkError::Reject {.. }
+        | NetworkError::SopClassNotSupported {.. }
+        | NetworkError::ScuRoleNotNegotiated {.. }
                 // a callback error is the caller's business error: the batch
                 // may continue on the same association
                 | NetworkError::Callback(_) => {}
@@ -320,7 +331,7 @@ impl DicomClient {
                 // be interpreted, but its command set (and any dataset it
                 // announced) was already parsed in full, so the PDU stream is in
                 // step. Only this request fails; the association stays usable.
-                NetworkError::MissingStatus { .. } => {}
+        NetworkError::MissingStatus {.. } => {}
                 // PS3.8 §9.3.8: an association-level protocol violation is ended
                 // with A-ABORT, so the peer learns the association is dead
                 // instead of waiting on a stream this side will not use again.
@@ -343,7 +354,7 @@ impl DicomClient {
         self.last_request = None;
     }
 
-    /// True when the current association has reached its request quota (§11.4).
+    /// True when the current association has reached its request quota.
     fn quota_spent(&self) -> bool {
         matches!(self.options.max_requests_per_association, Some(max) if self.sent_on_association >= max)
     }
@@ -436,7 +447,7 @@ impl DicomClient {
                     self.association = Some(association);
                     return Ok(());
                 }
-                // a rejection is permanent: retrying it just burns time (§11.4)
+                // a rejection is permanent: retrying it just burns time
                 Err(other @ NetworkError::Reject { .. }) => {
                     if let NetworkError::Reject { reason, .. } = &other {
                         self.emit(ClientEvent::AssociationRejected { reason: *reason });
@@ -587,7 +598,7 @@ impl DicomClient {
         self.send_requests(requests, on_response).await
     }
 
-    /// Sends a C-ECHO (§11.4).
+    /// Sends a C-ECHO.
     ///
     /// PS3.4 §C.2 defines C-ECHO only for the Verification SOP Class, so any
     /// other class is refused here — before a presentation context is proposed
@@ -625,10 +636,10 @@ impl DicomClient {
         response
     }
 
-    /// Sends a C-STORE (§11.4).
+    /// Sends a C-STORE.
     ///
     /// Renegotiates when the open association does not already carry this SOP
-    /// class (docs/architecture.md §11), so alternating SOP classes across
+    /// class, so alternating SOP classes across
     /// `send_*` calls opens a new association each time. For mixed work on one
     /// association, use [`Self::send_requests`].
     pub async fn send_c_store(&mut self, file: &DicomFile) -> Result<CStoreResponse> {
@@ -737,7 +748,7 @@ impl DicomClient {
         }
         result
     }
-    /// Runs a C-FIND and collects every response (§11.4).
+    /// Runs a C-FIND and collects every response.
     pub async fn send_c_find(&mut self, request: &CFindRequest) -> Result<Vec<CFindResponse>> {
         let context = PresentationContext::new(
             1,
@@ -775,7 +786,7 @@ impl DicomClient {
         Ok(responses)
     }
 
-    /// Runs a C-MOVE and collects every response (§11.4).
+    /// Runs a C-MOVE and collects every response.
     pub async fn send_c_move(&mut self, request: &CMoveRequest) -> Result<Vec<CMoveResponse>> {
         let context = PresentationContext::new(
             1,
@@ -813,7 +824,7 @@ impl DicomClient {
         Ok(responses)
     }
 
-    /// Runs a C-GET and collects every response (§11.4).
+    /// Runs a C-GET and collects every response.
     ///
     /// Instances arrive as reverse C-STORE sub-operations, so a reverse-store
     /// handler must have been registered and the storage classes the handler
@@ -900,7 +911,7 @@ impl DicomClient {
         self.send_c_get(request, &classes).await
     }
 
-    /// Sends one N-service request and returns its response (H2, §11.4).
+    /// Sends one N-service request and returns its response (H2).
     ///
     /// One call site covers all six services: the presentation context comes
     /// from the request's SOP class, and the dataset (if any) travels in its own
@@ -947,7 +958,7 @@ impl DicomClient {
         response
     }
 
-    /// Sends an N-ACTION and returns the response (H2, §11.4).
+    /// Sends an N-ACTION and returns the response (H2).
     ///
     /// The common case of [`Self::send_n_service`]: a service-class SCP expects
     /// an action type ID and usually a dataset.
@@ -969,7 +980,7 @@ impl DicomClient {
 
     /// Sends C-CANCEL explicitly on the most recently used request's context.
     /// For cancellation during `send_*`, use [`Self::cancellation_handle`]
-    /// from another task instead (§11.4, SRV-08).
+    /// from another task instead (SRV-08).
     ///
     /// `message_id` names the request to cancel, and the cancel travels on the
     /// presentation context that request used — a C-CANCEL sent on another
@@ -997,7 +1008,7 @@ impl DicomClient {
         self.close_association().await;
     }
 
-    /// Aborts the association (§11.4 cancellation mode).
+    /// Aborts the association (cancellation mode).
     pub async fn abort(&mut self) {
         if let Some(association) = self.association.take() {
             self.emit(ClientEvent::StateChanged {
@@ -2383,7 +2394,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_reports_whether_it_named_a_request_that_was_sent() {
-        // §11.2: the previous test cancelled an id whose response had already
+        //: the previous test cancelled an id whose response had already
         // arrived and then only asserted "the association still works", which
         // passes for any implementation, including one that ignores C-CANCEL
         // entirely. The observable contract here is the return value — true only
@@ -2492,7 +2503,7 @@ mod tests {
     #[tokio::test]
     async fn a_second_sop_class_gets_its_own_association() {
         // an association is negotiated once, so a C-STORE after a C-ECHO
-        // used to fail with "SOP class ... is not supported by the association"
+        // used to fail with "SOP class... is not supported by the association"
         struct EchoAndStore;
         #[async_trait::async_trait]
         impl ServiceProvider for EchoAndStore {
@@ -2874,7 +2885,7 @@ mod tests {
                 ),
                 other => panic!("expected A-ABORT after the stall, got {other:?}"),
             }
-            // §9.3.8: the A-ABORT is the last PDU; the SCU must close the
+            //: the A-ABORT is the last PDU; the SCU must close the
             // stream instead of writing a second abort from the client layer.
             match crate::transport::read_pdu(&mut stream).await {
                 Ok(None) | Err(_) => {}

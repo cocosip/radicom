@@ -1,4 +1,4 @@
-//! 256-entry colour tables (REND-06, docs/architecture.md §10).
+//! 256-entry colour tables (REND-06).
 //!
 //! Mirrors fo-dicom `ColorTable`: a 256-entry `Color32` lookup that maps an
 //! 8-bit grey level to a display colour. MONOCHROME2 is the ascending grey ramp,
@@ -89,7 +89,7 @@ impl ColorTable {
         out
     }
 
-    /// Loads a table from a 768-byte R,G,B `.lut` file (docs §6 `ColorTable`
+    /// Loads a table from a 768-byte R,G,B `.lut` file (docs `ColorTable`
     /// load). Errors when the file is shorter than 768 bytes.
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Self, Error> {
         let bytes = std::fs::read(path)?;
@@ -100,7 +100,7 @@ impl ColorTable {
         })
     }
 
-    /// Saves the table as a 768-byte R,G,B `.lut` file (docs §6 `ColorTable` save).
+    /// Saves the table as a 768-byte R,G,B `.lut` file (docs `ColorTable` save).
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
         std::fs::write(path, self.to_rgb768())?;
         Ok(())

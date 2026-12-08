@@ -1,4 +1,4 @@
-//! Extended negotiation (NET-04; docs/architecture.md §11).
+//! Extended negotiation (NET-04).
 //!
 //! SOP Class Extended Negotiation carries one Service Class Application
 //! Information array per SOP class: a flat byte array where the byte at index
@@ -13,7 +13,7 @@
 use crate::error::{NetworkError, Result};
 use crate::pdu::{CommonExtended, ExtendedNegotiation, UserInformation};
 
-/// Field numbers shared by all three application-info models (§11.2).
+/// Field numbers shared by all three application-info models.
 mod field {
     /// Storage: fields 1/3/5; fields 2/4/6 are reserved.
     pub const STORAGE_LEVEL_OF_SUPPORT: u8 = 1;
@@ -30,17 +30,19 @@ mod field {
     pub const RETRIEVE_ENHANCED_MULTIFRAME: u8 = 2;
 }
 
-/// The Service Class Application Information of one SOP class (§11.2).
+/// The Service Class Application Information of one SOP class.
 ///
 /// A flat byte array: index `n - 1` is field `n`, every field exactly one byte,
 /// no length prefixes (PS3.7 §D.3.3.5). A field value of 0 means "not
 /// supported"; a field the peer did not send is absent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppInfo {
+    /// The application information bytes, index `n - 1` holding field `n`.
     pub fields: Vec<u8>,
 }
 
 impl AppInfo {
+    /// An empty application information array (no fields sent).
     pub fn new() -> Self {
         Self::default()
     }
@@ -51,6 +53,7 @@ impl AppInfo {
         self
     }
 
+    /// Sets `field` (1-based), zero-filling any byte before it.
     pub fn set_field(&mut self, field: u8, value: u8) {
         let Some(index) = field.checked_sub(1).map(usize::from) else {
             return;
@@ -93,7 +96,7 @@ impl AppInfo {
     }
 }
 
-/// Storage Service Class application info (§11.2).
+/// Storage Service Class application info.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StorageAppInfo {
     /// 0/1/2 = SCP support level; 3 = requester is SCU only.
@@ -105,6 +108,7 @@ pub struct StorageAppInfo {
 }
 
 impl StorageAppInfo {
+    /// The wire form: fields 1, 3 and 5, plus a reserved zero in field 6.
     pub fn to_app_info(self) -> AppInfo {
         AppInfo::new()
             .with_field(field::STORAGE_LEVEL_OF_SUPPORT, self.level_of_support)
@@ -113,6 +117,7 @@ impl StorageAppInfo {
             .with_field(6, 0)
     }
 
+    /// Reads the storage fields, defaulting a missing field to 0.
     pub fn from_app_info(info: &AppInfo) -> Self {
         StorageAppInfo {
             level_of_support: info
@@ -141,22 +146,31 @@ impl StorageAppInfo {
 /// The storage options a caller may care about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageOption {
+    /// Level 2 storage support (`level_of_support == 2`).
     Level2,
+    /// Digital signature support (`digital_signature == 1`).
     DigitalSignature,
+    /// Element coercion support (`element_coercion == 1`).
     ElementCoercion,
 }
 
-/// C-FIND application info (§11.2).
+/// C-FIND application info.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FindAppInfo {
+    /// Field 1: relational queries supported.
     pub relational_queries: u8,
+    /// Field 2: date/time matching supported.
     pub datetime_matching: u8,
+    /// Field 3: fuzzy matching supported.
     pub fuzzy_matching: u8,
+    /// Field 4: timezone adjustment supported.
     pub timezone_adjustment: u8,
+    /// Field 5: enhanced multiframe conversion supported.
     pub enhanced_multiframe_conversion: u8,
 }
 
 impl FindAppInfo {
+    /// The wire form: fields 1 through 5 in order.
     pub fn to_app_info(self) -> AppInfo {
         AppInfo::new()
             .with_field(field::FIND_RELATIONAL_QUERIES, self.relational_queries)
@@ -169,6 +183,7 @@ impl FindAppInfo {
             )
     }
 
+    /// Reads the C-FIND fields, defaulting a missing field to 0.
     pub fn from_app_info(info: &AppInfo) -> Self {
         FindAppInfo {
             relational_queries: info.byte_field(field::FIND_RELATIONAL_QUERIES).unwrap_or(0),
@@ -184,14 +199,17 @@ impl FindAppInfo {
     }
 }
 
-/// C-GET / C-MOVE application info (§11.2).
+/// C-GET / C-MOVE application info.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RetrieveAppInfo {
+    /// Field 1: relational retrieval supported.
     pub relational_retrieval: u8,
+    /// Field 2: enhanced multiframe conversion supported.
     pub enhanced_multiframe_conversion: u8,
 }
 
 impl RetrieveAppInfo {
+    /// The wire form: relational retrieval, then enhanced multiframe.
     pub fn to_app_info(self) -> AppInfo {
         AppInfo::new()
             .with_field(field::RETRIEVE_RELATIONAL, self.relational_retrieval)
@@ -201,6 +219,7 @@ impl RetrieveAppInfo {
             )
     }
 
+    /// Reads the C-GET/C-MOVE fields, defaulting a missing field to 0.
     pub fn from_app_info(info: &AppInfo) -> Self {
         RetrieveAppInfo {
             relational_retrieval: info.byte_field(field::RETRIEVE_RELATIONAL).unwrap_or(0),
@@ -211,7 +230,7 @@ impl RetrieveAppInfo {
     }
 }
 
-/// What the SCP accepts of an extended-negotiation request (§11.2).
+/// What the SCP accepts of an extended-negotiation request.
 ///
 /// The default answers every requested field with 0, "not supported", which is
 /// exactly what a peer must understand: it asked, and the answer says no. A
@@ -235,7 +254,7 @@ impl ExtendedNegotiationPolicy {
         ExtendedNegotiationPolicy::Custom(f)
     }
 
-    /// Builds the AC-side extended-negotiation items (§11.2 item 0x56).
+    /// Builds the AC-side extended-negotiation items (item 0x56).
     pub fn answer(&self, requested: &[ExtendedNegotiation]) -> Vec<ExtendedNegotiation> {
         requested
             .iter()
@@ -258,7 +277,7 @@ impl ExtendedNegotiationPolicy {
     }
 }
 
-/// Applies the SCP's answer to the request's extended-negotiation items (§11.2).
+/// Applies the SCP's answer to the request's extended-negotiation items.
 ///
 /// Only the 0x56 items change: the AC carries `accepted`, not `requested`, and
 /// the encoder already picks the right side per direction. Nothing else is
@@ -269,7 +288,7 @@ pub fn apply_answer(user_information: &mut UserInformation, policy: &ExtendedNeg
     user_information.extended_negotiations = policy.answer(&user_information.extended_negotiations);
 }
 
-/// Validates a common extended negotiation item (§11.2).
+/// Validates a common extended negotiation item.
 pub fn validate_common_extended(common: &CommonExtended) -> Result<()> {
     if common.sop_class_uid.is_empty() {
         return Err(NetworkError::protocol(
