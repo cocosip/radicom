@@ -51,7 +51,7 @@ impl PrintDensity {
         let level = match self {
             PrintDensity::Black => 0u8,
             PrintDensity::White => 255,
-            PrintDensity::Optical(od) => (255.0 * (1.0 - od.clamp(0.0, 2.0) / 2.0)) as u8,
+            PrintDensity::Optical(od) => od_to_grey(od),
         };
         Color32::new(level, level, level)
     }
@@ -403,6 +403,16 @@ fn sharpen(image: &mut RawImage) {
     }
 }
 
+/// Maps an optical density on the shared `0..=2` scale to a grey byte.
+///
+/// One rounding rule for the whole module: [`PrintDensity::background`] and
+/// [`density_level`] must not disagree on the same OD value, so neither may
+/// spell the conversion out itself.
+fn od_to_grey(od: f64) -> u8 {
+    let level = 255.0 * (1.0 - od.clamp(0.0, 2.0) / 2.0);
+    level.round().clamp(0.0, 255.0) as u8
+}
+
 /// Maps one rendered grey into the film box's density window (PS3.3
 /// C.13.3.2), using the same optical-density convention as
 /// [`PrintDensity::background`]: a dark pixel (grey 0) prints at the **max**
@@ -422,9 +432,7 @@ fn density_level(grey: u8, min: Option<u16>, max: Option<u16>) -> u8 {
     }
     // grey 0 (black) -> max density, grey 255 (white) -> min density
     let grey = grey as f64 / 255.0;
-    let density = max_od - grey * (max_od - min_od);
-    let level = 255.0 * (1.0 - density.clamp(0.0, 2.0) / 2.0);
-    level.round().clamp(0.0, 255.0) as u8
+    od_to_grey(max_od - grey * (max_od - min_od))
 }
 
 /// A BGRA32 canvas under construction.
@@ -604,6 +612,9 @@ impl Canvas {
 }
 
 /// Nearest-neighbour BGRA resampling used by the DICOM `REPLICATE` mode.
+///
+/// Delegates to the render pipeline's kernel so `REPLICATE` and the image path
+/// cannot round a source coordinate differently.
 fn nearest_bgra32(
     input: &[u8],
     input_width: usize,
@@ -611,27 +622,13 @@ fn nearest_bgra32(
     output_width: usize,
     output_height: usize,
 ) -> Vec<u8> {
-    let mut output = vec![0u8; output_width * output_height * 4];
-    let x_ratio = if output_width <= 1 {
-        0.0
-    } else {
-        (input_width.saturating_sub(1)) as f64 / (output_width - 1) as f64
-    };
-    let y_ratio = if output_height <= 1 {
-        0.0
-    } else {
-        (input_height.saturating_sub(1)) as f64 / (output_height - 1) as f64
-    };
-    for y in 0..output_height {
-        let source_y = (y as f64 * y_ratio).round() as usize;
-        for x in 0..output_width {
-            let source_x = (x as f64 * x_ratio).round() as usize;
-            let source = (source_y * input_width + source_x) * 4;
-            let target = (y * output_width + x) * 4;
-            output[target..target + 4].copy_from_slice(&input[source..source + 4]);
-        }
-    }
-    output
+    crate::render::nearest_bgra32(
+        input,
+        input_width,
+        input_height,
+        output_width,
+        output_height,
+    )
 }
 
 #[cfg(test)]
@@ -1242,11 +1239,11 @@ mod tests {
             "no BorderDensity means the empty density"
         );
 
-        // 150 hundredths = 1.5 OD → 63/255
+        // 150 hundredths = 1.5 OD → 255 * (1 - 1.5/2) = 63.75 → 64
         let grey = film_with_border("150")
             .render_to_image(10.0, scale, PrintDensity::Black)
             .unwrap();
-        assert_eq!(grey_at(&grey, 2, 2), 63, "150 means 1.5 OD");
+        assert_eq!(grey_at(&grey, 2, 2), 64, "150 means 1.5 OD");
 
         // an unknown value falls back instead of guessing
         let unknown = film_with_border("GRAYISH")
@@ -1687,7 +1684,8 @@ mod tests {
     #[test]
     fn optical_empty_density_maps_density_to_grey() {
         assert_eq!(PrintDensity::Optical(0.0).background().r, 255);
-        assert_eq!(PrintDensity::Optical(1.0).background().r, 127);
+        // 255 * (1 - 1.0 / 2) = 127.5, rounded on the shared OD scale
+        assert_eq!(PrintDensity::Optical(1.0).background().r, 128);
         assert_eq!(
             PrintDensity::Optical(99.0).background().r,
             0,
