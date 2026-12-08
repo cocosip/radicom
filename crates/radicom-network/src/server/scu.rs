@@ -390,14 +390,13 @@ impl Association {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                // the peer's advertised maximum caps what we may send);
-                // 0 means "unlimited", so fall back to our own value
-                let peer = accept.user_information.max_pdu_length;
-                let cap = if peer == 0 {
-                    options.max_pdu_length
-                } else {
-                    peer.min(options.max_pdu_length)
-                };
+                // the peer's advertised maximum caps what we may send;
+                // 0 means "unlimited", so fall back to our own value. Share the
+                // SCP's rule so both directions clamp identically.
+                let cap = crate::server::scp::negotiated_send_max_pdu(
+                    accept.user_information.max_pdu_length,
+                    options.max_pdu_length,
+                );
                 peer_extended = accept.user_information.extended_negotiations;
                 peer_identity_response = accept.user_information.user_identity_response;
                 // L8: decoded by the codec but previously dropped

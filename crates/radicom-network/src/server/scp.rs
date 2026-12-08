@@ -363,7 +363,10 @@ where
     let mut accept = Associate::new(request.called_ae.clone(), request.calling_ae.clone());
     accept.presentation_contexts = negotiated.iter().map(|c| c.to_wire()).collect();
     let mut user = crate::association::build_user_information(
-        options.max_pdu_length,
+        // The receive side accepts at most MAX_PDU_SIZE, so the AC must
+        // advertise the same clamped value or a conforming peer sends a PDU
+        // inside the announced limit that this side aborts as a protocol error.
+        crate::pdu::clamp_max_pdu_length(options.max_pdu_length),
         IMPLEMENTATION_CLASS_UID,
         IMPLEMENTATION_VERSION_NAME,
         // the AC echoes exactly the roles granted above (review #16)
@@ -1097,6 +1100,11 @@ where
     let mut summary = crate::cmove::SubOperationSummary::default();
     let mut remaining = 0u16;
     let mut terminated = false;
+    // The provider's own terminal report, kept separately: unlike C-GET (which
+    // also owns the reverse C-STOREs) a C-MOVE provider's counters are
+    // authoritative, so a terminal Success with no counters must fall back to
+    // this instead of reporting "0 sub-operations, success".
+    let mut provider_summary: Option<crate::cmove::SubOperationSummary> = None;
     loop {
         if let Some(unit) = serving.pending_units.pop_front() {
             if unit.stream != Stream::Command {
@@ -1166,8 +1174,12 @@ where
             if response.is_pending() {
               remaining = response.remaining;
               summary = response.summary;
+              provider_summary = Some(response.summary);
             } else {
               terminated = true;
+              if response.summary.total() > 0 {
+                provider_summary = Some(response.summary);
+              }
             }
             serving.send_with_dataset(context_id, &response.to_command(), response.identifier().as_ref(), syntax).await?;
             if terminated {
@@ -1179,7 +1191,14 @@ where
     if !terminated {
         // Progress reported without a terminal response keeps the documented
         // "last Pending carries the result" behaviour; an empty stream does not
-        // get that benefit, because it means nothing happened (NET-09).
+        // get that benefit, because it means nothing happened (NET-09). Fall back
+        // to the provider's own counters when it sent a terminal report but no
+        // Pending updates.
+        let summary = if summary.total() == 0 {
+            provider_summary.unwrap_or(summary)
+        } else {
+            summary
+        };
         let response = if summary.total() == 0 {
             crate::cmove::CMoveResponse::failure(
                 &request,
