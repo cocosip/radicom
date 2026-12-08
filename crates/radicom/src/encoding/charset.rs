@@ -459,33 +459,31 @@ fn encoding_for_escape(seq: &[u8]) -> Option<&'static Encoding> {
     if seq.first() != Some(&0x1B) {
         return None;
     }
-    let designator: String = match seq.len() {
-        3 => format!("{}{}", seq[1] as char, seq[2] as char),
-        4 => format!("{}{}{}", seq[1] as char, seq[2] as char, seq[3] as char),
-        _ => return None,
-    };
-    let label = match designator.as_str() {
-        "(B" => "ASCII",
-        "(J" => "Shift_JIS",          // JIS X 0201 romaji
-        "(I" | ")I" => "Shift_JIS",   // JIS X 0201 katakana (G0 / G1)
-        "-A" => "iso-8859-1",         // Latin 1 (ISO 2022 IR 100)
-        "-B" => "iso-8859-2",         // Latin 2 (ISO 2022 IR 101)
-        "-C" => "iso-8859-3",         // Latin 3 (ISO 2022 IR 109)
-        "-D" => "iso-8859-4",         // Latin 4 (ISO 2022 IR 110)
-        "-F" => "iso-8859-7",         // Greek (ISO 2022 IR 126)
-        "-G" => "iso-8859-6",         // Arabic (ISO 2022 IR 127)
-        "-H" => "iso-8859-8",         // Hebrew (ISO 2022 IR 138)
-        "-L" => "iso-8859-5",         // Cyrillic (ISO 2022 IR 144)
-        "-M" => "iso-8859-9",         // Latin 5 (ISO 2022 IR 148)
-        "-T" => "windows-874",        // Thai (ISO 2022 IR 166)
-        "$B" | "$@" => "ISO-2022-JP", // JIS X 0208
+    // match the designator bytes directly: every arm is ASCII, so building a
+    // String here (once per escape sequence inside the per-value decode loop)
+    // was pure allocation
+    let label = match &seq[1..] {
+        b"(B" => "ASCII",
+        b"(J" => "Shift_JIS",           // JIS X 0201 romaji
+        b"(I" | b")I" => "Shift_JIS",   // JIS X 0201 katakana (G0 / G1)
+        b"-A" => "iso-8859-1",          // Latin 1 (ISO 2022 IR 100)
+        b"-B" => "iso-8859-2",          // Latin 2 (ISO 2022 IR 101)
+        b"-C" => "iso-8859-3",          // Latin 3 (ISO 2022 IR 109)
+        b"-D" => "iso-8859-4",          // Latin 4 (ISO 2022 IR 110)
+        b"-F" => "iso-8859-7",          // Greek (ISO 2022 IR 126)
+        b"-G" => "iso-8859-6",          // Arabic (ISO 2022 IR 127)
+        b"-H" => "iso-8859-8",          // Hebrew (ISO 2022 IR 138)
+        b"-L" => "iso-8859-5",          // Cyrillic (ISO 2022 IR 144)
+        b"-M" => "iso-8859-9",          // Latin 5 (ISO 2022 IR 148)
+        b"-T" => "windows-874",         // Thai (ISO 2022 IR 166)
+        b"$B" | b"$@" => "ISO-2022-JP", // JIS X 0208
         // ISO 2022 IR 159 designates JIS X 0212, which `encoding_rs` has no
         // table for. Decode its bytes as replacement characters instead of
         // letting the stateful JIS decoder pass the escape through and turn
         // them into ASCII punctuation.
-        "$(D" => return Some(encoding_rs::REPLACEMENT),
-        "$)A" => "gb2312", // GB 2312 (ISO 2022 IR 58)
-        "$)C" => "EUC-KR", // KS X 1001 (ISO 2022 IR 149)
+        b"$(D" => return Some(encoding_rs::REPLACEMENT),
+        b"$)A" => "gb2312", // GB 2312 (ISO 2022 IR 58)
+        b"$)C" => "EUC-KR", // KS X 1001 (ISO 2022 IR 149)
         _ => return None,
     };
     Encoding::for_label(label.as_bytes())
@@ -510,22 +508,26 @@ pub fn encode_multi_charset(
 /// (8-bit) characters (PS3.5 §6.1.2.5.3). `None` for the default repertoire
 /// and for stateful ISO-2022-JP, whose encoder emits its own escapes.
 pub fn iso2022_designator_for_term(term: &str) -> Option<&'static [u8]> {
-    match normalize_term(term).as_str() {
-        "ISO2022IR58" => Some(b"\x1B$)A"),
-        "ISO2022IR149" => Some(b"\x1B$)C"),
-        "ISO2022IR13" => Some(b"\x1B)I"),
-        "ISO2022IR100" => Some(b"\x1B-A"),
-        "ISO2022IR101" => Some(b"\x1B-B"),
-        "ISO2022IR109" => Some(b"\x1B-C"),
-        "ISO2022IR110" => Some(b"\x1B-D"),
-        "ISO2022IR126" => Some(b"\x1B-F"),
-        "ISO2022IR127" => Some(b"\x1B-G"),
-        "ISO2022IR138" => Some(b"\x1B-H"),
-        "ISO2022IR144" => Some(b"\x1B-L"),
-        "ISO2022IR148" => Some(b"\x1B-M"),
-        "ISO2022IR166" => Some(b"\x1B-T"),
-        _ => None,
-    }
+    // `with_normalized_term` keeps the common short ASCII term on the stack;
+    // this runs once per dataset level in both the measure and write passes.
+    with_normalized_term(term, |normalized| -> Option<&'static [u8]> {
+        match normalized {
+            "ISO2022IR58" => Some(b"\x1B$)A"),
+            "ISO2022IR149" => Some(b"\x1B$)C"),
+            "ISO2022IR13" => Some(b"\x1B)I"),
+            "ISO2022IR100" => Some(b"\x1B-A"),
+            "ISO2022IR101" => Some(b"\x1B-B"),
+            "ISO2022IR109" => Some(b"\x1B-C"),
+            "ISO2022IR110" => Some(b"\x1B-D"),
+            "ISO2022IR126" => Some(b"\x1B-F"),
+            "ISO2022IR127" => Some(b"\x1B-G"),
+            "ISO2022IR138" => Some(b"\x1B-H"),
+            "ISO2022IR144" => Some(b"\x1B-L"),
+            "ISO2022IR148" => Some(b"\x1B-M"),
+            "ISO2022IR166" => Some(b"\x1B-T"),
+            _ => None,
+        }
+    })
 }
 
 /// Encodes like [`encode_multi_charset`], additionally emitting

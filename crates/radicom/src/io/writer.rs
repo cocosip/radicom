@@ -703,13 +703,13 @@ fn recalculate_level(
 /// Removes every `(gggg,0000)` group length element, or only the dataset's own
 /// when `first_level_only` (L2; fo-dicom `RemoveGroupLengths`).
 pub fn remove_group_lengths(ds: &mut Dataset, first_level_only: bool) {
-    let sequences: Vec<Tag> = ds
+    let tags: Vec<Tag> = ds
         .items()
         .filter(|item| matches!(item, DicomItem::Sequence(_)))
         .map(|item| item.tag().clone())
         .collect();
     if !first_level_only {
-        for tag in sequences {
+        for tag in tags {
             if let Some(seq) = ds.sequence_mut(tag) {
                 for item in seq.items_mut() {
                     remove_group_lengths(item, false);
@@ -717,14 +717,8 @@ pub fn remove_group_lengths(ds: &mut Dataset, first_level_only: bool) {
             }
         }
     }
-    let tags: Vec<Tag> = ds
-        .items()
-        .filter(|item| item.tag().is_group_length())
-        .map(|item| item.tag().clone())
-        .collect();
-    for tag in tags {
-        ds.remove(tag);
-    }
+    // one pass instead of collecting every group-length Tag just to remove it
+    ds.retain(|item| !item.tag().is_group_length());
 }
 
 /// Encodes a lazily stored string with the level's charset; `None` for a
