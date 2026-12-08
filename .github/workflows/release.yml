@@ -36,7 +36,7 @@ jobs:
       - name: Tag and crate set must match the workspace version
         run: |
           tag="${RELEASE_TAG#v}"
-          cargo metadata --format-version 1 --no-deps > meta.json
+          cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/meta.json"
           python3 - "$tag" <<'PY'
           import json, sys
 
@@ -112,17 +112,27 @@ jobs:
       # metadata and the shipped file set.
       - name: Publishable metadata and shipped files
         run: |
+          cargo metadata --format-version 1 --no-deps > meta.json
           for pkg in radicom-dict radicom radicom-json radicom-network; do
             echo "::group::$pkg"
             files=$(cargo package -p "$pkg" --list | tr -d '\r')
             printf '%s\n' "$files"
-            for f in LICENSE README.md; do
-              if ! printf '%s\n' "$files" | grep -qx "$f"; then
-                echo "::error::$pkg does not package $f"
-                exit 1
-              fi
-            done
             echo "::endgroup::"
+            if ! printf '%s\n' "$files" | grep -qx "README.md"; then
+              echo "::error::$pkg does not package README.md"
+              exit 1
+            fi
+            python3 - "$pkg" "$RUNNER_TEMP/meta.json" <<'PY'
+          import json, sys
+
+          name = sys.argv[1]
+          packages = json.load(open(sys.argv[2]))["packages"]
+          package = next(p for p in packages if p["name"] == name)
+          if not package.get("license"):
+              print(f"::error::{name} declares no SPDX license")
+              sys.exit(1)
+          print(f"{name} declares {package['license']} and ships README.md")
+          PY
           done
 
   msrv:

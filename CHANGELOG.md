@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.4.1] - 2026-12-08
+
+### Added
+
+- `radicom_network::LOG_TARGET` names the `tracing` target every event of the crate is emitted on,
+  so a subscriber filters networking with `radicom::network=debug`; `logging::targets::MEDIA` joins
+  the category constants, and `AnonOption::COUNT` replaces the hand-maintained option count.
+- `Dataset::try_insert_sequence` and `try_insert_fragments` report an exhausted private group as an
+  error instead of panicking, and `insert_sequence`/`insert_fragments` delegate to them.
+- `Tag::is_group_length` replaces nine divergent `element() == 0` spellings.
+
+### Changed
+
+- An A-ASSOCIATE-AC carries a Transfer Syntax sub-item for every context, including a rejected one
+  (PS3.8 Table 9-18); the receiver ignores its value.
+- The asynchronous-operations window is consumed by a request only, never by a response.
+- Every LUT Descriptor is parsed by one helper that owns the six-byte layout and the `0 ⇒ 65536`
+  count, while signedness and the accepted depth stay with the three PS3.3 clauses; the
+  presentation LUT keeps reading all three values as unsigned (C.11.4.1).
+- The network crate emits its events on one target constant, `print_sop::uids` re-exports the
+  generated UID constants instead of duplicating them, and the AE-title rule lives in one place.
+  `element::encoded` documents that it must not be used for string VRs on write.
+- The generated UID constants carry their name and UID value in rustdoc, and `radicom` and
+  `radicom-network` publish all-feature docs, so `radicom::render` and the `tls`/`otel` network
+  items are no longer missing from docs.rs.
+- Every public item carries a doc comment and `missing_docs` is denied in all four crates (the
+  generated tables keep one explicit `allow`), so an undocumented public item fails the build.
+  Rustdoc is now self-contained: comments and docs no longer cite this repository's design documents
+  or their section numbers, which a docs.rs reader cannot open and a renumbering would silently
+  break.
+- The workspace declares the SPDX `license = "MIT"` (crates.io reported a non-standard license when
+  only `license-file` was set) and every crate carries `keywords` and `categories`. The package gate
+  now proves a declared license and a shipped `README.md` instead of a `LICENSE` file, which a
+  workspace member's `.crate` cannot contain.
+- Updated the locked dependencies `android_system_properties` to 0.1.7, `cc` to 1.13.0,
+  `find-msvc-tools` to 0.1.17, `getrandom` to 0.4.4, `memchr` to 2.8.4, `pin-project-lite` to
+  0.2.19, `rcgen` to 0.14.12, `rustls` to 0.23.48, `r-efi` to 7.2.0 and `serde_json` to 1.0.157.
+  Every direct dependency is on its latest stable release; the workspace still supports Rust 1.89.
+  rustls 0.23.48 deprecates `crypto::ring::default_provider` (its default key exchange carries no
+  post-quantum group); the one call site reads only the signature algorithms and documents the
+  deprecation.
+
+### Fixed
+
+- A C-STORE whose dataset declares a SOP Instance UID other than the command's is refused (PS3.4
+  F.1) instead of storing an instance under the wrong UID.
+- An image with no geometry reports the missing geometry instead of losing the frame, a print
+  layout with no cells is rejected, a generated icon masks the High Bit in the same pass that
+  samples, and a poisoned Status-description lock no longer aborts the process.
+- A peer-driven batch loop reports a protocol error instead of panicking; `io::file` and `io::reader`
+  share one meta-element walk and one tag construction path, so scan and split cannot disagree.
+- `dump` streams its output and truncates by characters, and DICOM JSON rejects an attribute that
+  carries more than one `InlineBinary`.
+
 ## [0.4.0] - 2026-11-30
 
 ### Changed

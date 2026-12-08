@@ -87,17 +87,17 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.4.0"
-radicom-network = "0.4.0"   # only if you need DIMSE networking
-radicom-json = "0.4.0"      # only if you need DICOM JSON / XML
+radicom = "0.4.1"
+radicom-network = "0.4.1"   # only if you need DIMSE networking
+radicom-json = "0.4.1"      # only if you need DICOM JSON / XML
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
-`radicom-codecs` is a separate crate. The published `radicom-codecs` 0.3.x line depends on
-`radicom` 0.3. Using it with `radicom` 0.4 creates two core versions with separate codec
-registries, and `radicom_codecs::install()` registers codecs in the 0.3 core. For compressed
-images with `radicom` 0.4, use a companion release whose `radicom` dependency accepts `0.4`,
-then call `radicom_codecs::install()` once at startup. See [Image Codecs](#image-codecs).
+`radicom-codecs` is a separate crate. Its published `0.4.x` line depends on `radicom` `^0.4.0`,
+so it pairs with this release; call `radicom_codecs::install()` once at startup. Do not mix in a
+`radicom-codecs` `0.3.x` (it depends on `radicom` 0.3): two core versions would be linked, each
+with its own codec registry, and `install()` would register the codecs in the 0.3 one. See
+[Image Codecs](#image-codecs).
 
 Optional features of `radicom`:
 
@@ -107,7 +107,7 @@ Optional features of `radicom`:
 | `anonymize` | Compatibility feature; `radicom::anonymizer` is available without it |
 
 ```toml
-radicom = { version = "0.4.0", features = ["render", "anonymize"] }
+radicom = { version = "0.4.1", features = ["render", "anonymize"] }
 ```
 
 Other workspace features:
@@ -810,8 +810,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.4.1
+git push origin v0.4.1
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -823,6 +823,13 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Behavior changes in 0.4.1
+
+No source changes: `0.4.1` only adds API. It does reject data a `0.4.0` build accepted, so check
+these paths before upgrading: a C-STORE dataset whose SOP Instance UID differs from the command's
+is refused (PS3.4 F.1), DICOM JSON rejects an attribute with more than one `InlineBinary`, and
+`dump` streams its output and truncates by characters instead of bytes.
 
 ### Migrating from 0.3 to 0.4
 

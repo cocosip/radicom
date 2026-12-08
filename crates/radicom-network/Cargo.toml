@@ -4,9 +4,14 @@ description = "DICOM network communication (DIMSE): associations, services, SCU 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 repository.workspace = true
+keywords = ["dicom", "dimse", "pacs", "networking", "medical-imaging"]
+categories = ["science", "network-programming"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 radicom.workspace = true

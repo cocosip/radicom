@@ -4,9 +4,14 @@ description = "DICOM processing library: data model, file IO, pixel data facade,
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 repository.workspace = true
+keywords = ["dicom", "medical-imaging", "pacs", "imaging", "file-format"]
+categories = ["science", "multimedia", "parser-implementations"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 radicom-dict.workspace = true

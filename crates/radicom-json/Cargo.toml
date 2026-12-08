@@ -4,9 +4,11 @@ description = "DICOM JSON (PS3.18) serialization for radicom"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 repository.workspace = true
+keywords = ["dicom", "json", "xml", "medical-imaging", "serialization"]
+categories = ["science", "encoding", "parser-implementations"]
 
 [dependencies]
 radicom.workspace = true

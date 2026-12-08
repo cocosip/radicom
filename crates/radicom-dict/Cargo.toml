@@ -4,8 +4,10 @@ description = "Generated DICOM UID constants and public/private dictionary table
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license-file.workspace = true
+license.workspace = true
 readme.workspace = true
 repository.workspace = true
+keywords = ["dicom", "dictionary", "medical-imaging", "uid", "tags"]
+categories = ["science"]
 
 [dependencies]

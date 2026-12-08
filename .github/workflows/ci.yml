@@ -99,23 +99,35 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Validates publishable metadata (license file, dependency versions,
+      # Validates publishable metadata (SPDX license, dependency versions,
       # included files) without a crates.io token, and proves the files every
       # published crate must ship. `--list` is used because `cargo package`
       # cannot resolve our own unpublished path deps.
       - name: Publishable metadata and shipped files
         run: |
+          cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/meta.json"
           for pkg in radicom-dict radicom radicom-json radicom-network; do
             echo "::group::$pkg"
             listing=$(cargo package -p "$pkg" --list | tr -d '\r')
             printf '%s\n' "$listing"
             echo "::endgroup::"
-            # LICENSE is an MIT requirement; README.md carries the crate docs.
-            for file in LICENSE README.md; do
-              if ! printf '%s\n' "$listing" | grep -qx "$file"; then
-                echo "::error::$pkg does not package $file"
-                exit 1
-              fi
-            done
-            echo "$pkg ships LICENSE and README.md"
+            # README.md carries the crate docs. The license is proved on the
+            # SPDX `license` field instead of a packaged file: a workspace
+            # member's .crate cannot include the root LICENSE, and crates.io
+            # reads the field.
+            if ! printf '%s\n' "$listing" | grep -qx "README.md"; then
+              echo "::error::$pkg does not package README.md"
+              exit 1
+            fi
+            python3 - "$pkg" "$RUNNER_TEMP/meta.json" <<'PY'
+          import json, sys
+
+          name = sys.argv[1]
+          packages = json.load(open(sys.argv[2]))["packages"]
+          package = next(p for p in packages if p["name"] == name)
+          if not package.get("license"):
+              print(f"::error::{name} declares no SPDX license")
+              sys.exit(1)
+          print(f"{name} declares {package['license']} and ships README.md")
+          PY
           done

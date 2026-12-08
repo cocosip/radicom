@@ -289,12 +289,12 @@ untracked `.cargo/` directory.
 | test | push to `master`/`main`, pull request, `workflow_dispatch` | unit + integration, default and all-features |
 | msrv | push to `master`/`main`, pull request, `workflow_dispatch` | MSRV (1.89) build |
 | docs | push to `master`/`main`, pull request, `workflow_dispatch` | rustdoc build |
-| package | push to `master`/`main`, pull request, `workflow_dispatch` | `cargo package --list` metadata/license checks |
+| package | push to `master`/`main`, pull request, `workflow_dispatch` | `cargo package --list` metadata check: `README.md` ships and every crate declares its SPDX license |
 | fuzz | local/manual | both fuzz targets |
 | interop | local / self-hosted | DCMTK / fo-dicom matrix |
 | bench | local/manual | `cargo bench` against a baseline |
 | coverage | push to `master`/`main`, pull request, `workflow_dispatch` | `cargo run --package xtask -- coverage`, 90% production-line floor |
-| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Ubuntu release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` proving `LICENSE` + `README.md` ship in every crate — plus the MSRV (1.89) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
+| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Ubuntu release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` plus the SPDX-license check (`README.md` ships, every crate declares `MIT`) — plus the MSRV (1.89) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
 
 ### 6.2 Versioning and publishing
 
@@ -306,7 +306,7 @@ untracked `.cargo/` directory.
   pins under `[workspace.dependencies]` — followed by the normal checks, a commit, and a `vX.Y.Z` tag. Keep the
   tag equal to the version: `release.yml` rejects any other tag.
 - A bump also renames the peer-visible Implementation Version Name (`RADICOM <workspace version>`, currently
-  `RADICOM 0.4.0`): file meta (`radicom`) and association user information (`radicom-network`) both derive it
+  `RADICOM 0.4.1`): file meta (`radicom`) and association user information (`radicom-network`) both derive it
   from `CARGO_PKG_VERSION`, and a compile-time check rejects any name longer than the 16-byte SH limit, so a
   pre-release version must be shortened first.
 - Publishing needs a `CARGO_REGISTRY_TOKEN` repository secret (crates.io API token with `publish-new` and
@@ -319,7 +319,10 @@ untracked `.cargo/` directory.
   non-merge commit subject between the previous tag and this one, plus a `compare` link. The first release lists
   the whole history instead. A `workflow_dispatch` run with a tag input regenerates those notes for an existing
   tag without publishing anything, which is how a release that predates the notes job is backfilled.
-- The first public release was `v0.1.0`; the current release line is `v0.4.0`. See the root README's
+- The first public release was `v0.1.0`; the current release line is `v0.4.1`. `0.4.1` adds API only
+  (typed private-group insert, `LOG_TARGET`, `Tag::is_group_length`, `AnonOption::COUNT`) and tightens
+  three behavior paths — C-STORE SOP Instance UID versus command, one `InlineBinary` per JSON
+  attribute, `dump` character-based truncation. See the root README's
   migration section for the `0.3` → `0.4` source breaks (regex rule pattern type, N-service response
   `Result`, `DicomImage` lazy decode) and the `0.2` → `0.3` breaking changes (ContentItem Referenced SOP,
   `FromHostBytes`, Image Box density, `store_as_dicom`, directory builder error policy), plus the
@@ -332,8 +335,9 @@ untracked `.cargo/` directory.
 
 - Design changes flow **back** into [architecture.md](architecture.md) in the same commit as the code;
   these documents describe the current state, not history.
-- Source comments reference sections as `docs/<file>.md §N`. Moving or renumbering a document means updating
-  those references; `grep -r "docs/" crates xtask` finds them all.
+- Source comments and rustdoc never cite these documents or their section numbers: state the rule inline, because
+  a published crate's docs are read without this repository and a renumbered section would silently rot the
+  reference. Cite the DICOM standard (`PS3.7 §6.3`, `Table 9.3-4`) where the rule comes from it.
 - Source comments also carry stable work-item labels (`NET-06`, `SRV-04`, `PIX-02`, ...) from the original
   implementation plan. They are trace labels, not API contracts — the architecture sections are authoritative.
 - Never weaken a test to make it pass; fix the cause.
