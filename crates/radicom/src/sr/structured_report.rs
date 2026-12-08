@@ -817,6 +817,30 @@ mod tests {
     }
 
     #[test]
+    fn a_content_item_past_the_depth_cap_is_rejected() {
+        // The reader refuses nesting deeper than MAX_SEQUENCE_DEPTH, but a
+        // content tree can also be built through the API, so the walk bounds
+        // itself instead of overflowing the stack. The two levels are entered
+        // at the cap, so the walk's own `depth + 1` is what crosses it; a real
+        // 257-level tree would need a stack far larger than the test thread's.
+        let name = CodeItem::new("126000", "DCM").with_meaning("Imaging Measurement Report");
+        let container =
+            || ContentItem::container(name.clone(), Some(Relationship::Contains), Some("SEPARATE"));
+        let mut parent = container();
+        parent.add_child(container());
+        let parent = parent.into_dataset();
+        let base = crate::io::reader::MAX_SEQUENCE_DEPTH;
+        // The child lands exactly on the cap: still valid.
+        validate_item(&parent, &parent, &[1], base - 1).unwrap();
+        // One level further is the typed error.
+        let error = validate_item(&parent, &parent, &[1], base).unwrap_err();
+        assert!(
+            error.to_string().contains("maximum sequence depth"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn verified_reports_need_complete_observer_attributes() {
         let mut report = report_with(container());
         report
