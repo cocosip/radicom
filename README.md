@@ -87,9 +87,9 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.4.1"
-radicom-network = "0.4.1"   # only if you need DIMSE networking
-radicom-json = "0.4.1"      # only if you need DICOM JSON / XML
+radicom = "0.4.2"
+radicom-network = "0.4.2"   # only if you need DIMSE networking
+radicom-json = "0.4.2"      # only if you need DICOM JSON / XML
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
@@ -106,7 +106,7 @@ Optional features of `radicom`:
 | `render` | The image rendering pipeline (`radicom::render`) |
 
 ```toml
-radicom = { version = "0.4.1", features = ["render"] }
+radicom = { version = "0.4.2", features = ["render"] }
 ```
 
 Anonymization (`radicom::anonymizer`) is always compiled in and needs no feature.
@@ -808,8 +808,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.4.1
-git push origin v0.4.1
+git tag v0.4.2
+git push origin v0.4.2
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -821,6 +821,19 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Behavior changes in 0.4.2
+
+`0.4.2` removes the empty `anonymize` feature (drop it from a `radicom` dependency, or the build
+fails) and three unused public items: `render::reverse_bits`, the `render::pixel_converter`
+module and `BitDepth::next_power_of_two`. `BitDepth` now lives at `pixel::bit_depth`; the `render`
+re-export keeps the old paths working.
+
+Behavioral differences to check before upgrading: a client sends P-DATA up to the peer's
+advertised Max-PDU instead of its own receive limit, an empty-image density of OD 1.0 prints as
+grey 128 instead of 127, DICOM JSON rejects a Person Name with more than three groups and more
+than one value on a single-valued VR, and the XML exporter inlines a resolved BulkDataURI while
+an unloaded one is an error rather than an empty attribute.
 
 ### Behavior changes in 0.4.1
 

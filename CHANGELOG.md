@@ -1,12 +1,26 @@
 # Changelog
 
-## [Unreleased]
+## [0.4.2] - 2026-12-08
+
+### Added
+
+- `radicom::render::nearest_bgra32` exposes the nearest-neighbour kernel shared with the print
+  `REPLICATE` path, and `radicom::io::reader::MAX_SEQUENCE_DEPTH` publishes the depth bound every
+  recursive dataset walk now shares.
 
 ### Changed
 
-- `BitDepth` moved to `radicom::pixel::bit_depth` because the icon path in `media` needs the
-  normalisation rule without the `render` feature. `render` re-exports it, so
-  `radicom::render::BitDepth` and `radicom::render::bit_depth::BitDepth` keep resolving.
+- A client caps a sent P-DATA at the peer's advertised Max-PDU (clamped to 256 KiB) instead of its
+  own receive limit, so a peer that accepts larger PDUs receives them.
+- Print optical density uses one rounded conversion: an empty-image density of OD 1.0 renders as
+  128 (was 127), and the density window maps identically, so `PrintDensity::background` and the
+  film box's density window cannot disagree.
+- `BitDepth` moved to `radicom::pixel::bit_depth` so the icon path can share the normalisation rule
+  without the `render` feature; `render` re-exports it, so `radicom::render::BitDepth` and
+  `radicom::render::bit_depth::BitDepth` keep resolving.
+- Icon extraction normalises through `BitDepth::normalize` instead of a local copy, the DICOMDIR
+  scanner parses element headers through `element_span`, the render and print paths share one
+  nearest-neighbour kernel, and the charset and writer paths drop per-value allocations.
 
 ### Removed
 
@@ -19,6 +33,19 @@
 - **BREAKING**: `radicom::render::reverse_bits` and the `render::pixel_converter` module are gone;
   the helper had no callers, and the module only mirrored a C# static class.
 - **BREAKING**: `BitDepth::next_power_of_two` is gone; it had no callers.
+
+### Fixed
+
+- DICOM JSON refuses values the model cannot represent: a Person Name with more than three
+  `=`-separated groups (PS3.5 §6.2.1), an element carrying the internal Implicit VR, and more
+  than one value on a single-valued VR (LT/ST/UT/UR), instead of truncating, emitting an
+  unreadable `vr`, or joining them.
+- The Native DICOM Model exporter inlines a resolved BulkDataURI and reports a typed error for an
+  unloaded one, instead of emitting an empty attribute and dropping the value.
+- Presentation-context deduplication compares transfer syntaxes and role selections as multisets,
+  so a duplicate role list can no longer make `[a, a]` match `[a, b]` and drop the second set.
+- The anonymizer and SR validation bound their recursive walks by `MAX_SEQUENCE_DEPTH`, so a
+  deeply nested dataset built through the API is a typed error instead of a stack overflow.
 
 ## [0.4.1] - 2026-12-08
 
