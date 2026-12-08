@@ -156,7 +156,50 @@ pub fn nearest_grayscale<T: Copy>(
     output_width: usize,
     output_height: usize,
 ) -> Vec<T> {
-    let mut output = Vec::with_capacity(output_width * output_height);
+    nearest_stride(
+        input,
+        input_width,
+        input_height,
+        output_width,
+        output_height,
+        1,
+    )
+}
+
+/// Nearest-neighbour rescale of a 4-channel BGRA32 image (DICOM `REPLICATE`).
+///
+/// Shares the nearest-neighbour kernel with [`nearest_grayscale`], so the two
+/// cannot round a coordinate differently.
+pub fn nearest_bgra32(
+    input: &[u8],
+    input_width: usize,
+    input_height: usize,
+    output_width: usize,
+    output_height: usize,
+) -> Vec<u8> {
+    nearest_stride(
+        input,
+        input_width,
+        input_height,
+        output_width,
+        output_height,
+        4,
+    )
+}
+
+/// The one nearest-neighbour kernel; `stride` is the samples per pixel.
+///
+/// `(ix0 - ix1) < 0.5` picks the lower source pixel and the rest the upper one,
+/// which is round-half-up for a non-negative coordinate.
+fn nearest_stride<T: Copy>(
+    input: &[T],
+    input_width: usize,
+    input_height: usize,
+    output_width: usize,
+    output_height: usize,
+    stride: usize,
+) -> Vec<T> {
+    let mut output = Vec::with_capacity(output_width * output_height * stride);
     let x_f = ratio(input_width, output_width);
     let y_f = ratio(input_height, output_height);
     let x_max = input_width.saturating_sub(1);
@@ -172,7 +215,8 @@ pub fn nearest_grayscale<T: Copy>(
             let ix1 = ix0 as usize;
             let ix2 = if ix1 == x_max { ix1 } else { ix1 + 1 };
             let ix = if (ix0 - ix1 as f64) < 0.5 { ix1 } else { ix2 };
-            output.push(input[row + ix]);
+            let start = (row + ix) * stride;
+            output.extend_from_slice(&input[start..start + stride]);
         }
     }
     output
