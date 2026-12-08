@@ -5,9 +5,9 @@
 //! `cargo run --package xtask -- regen-goldens`. Whitespace is ignored, so the
 //! comparison pins the exact encoded byte sequence regardless of line wrapping.
 //!
-//! Both this test and the generator build the bytes from
-//! `radicom_network::fixtures`, so a regenerated golden can never be compared
-//! against a second, separately maintained definition of the same fixture.
+//! Both this test and the generator build the bytes from `fixtures/pdu.rs`, so
+//! a regenerated golden can never be compared against a second, separately
+//! maintained definition of the same fixture.
 
 use std::path::PathBuf;
 

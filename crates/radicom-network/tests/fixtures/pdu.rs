@@ -7,7 +7,9 @@
 //! definition and compared against another — the two used to be copies held
 //! together only by a "keep in sync" comment.
 //!
-//! Gated by the `test-fixtures` feature: nothing in the library uses it.
+//! Both consumers include the file by path (`#[path = "fixtures/pdu.rs"]`), so
+//! it is compiled only into the two test and generator binaries and never into
+//! the library.
 
 use radicom::model::dataset::Dataset;
 use radicom_network::{
