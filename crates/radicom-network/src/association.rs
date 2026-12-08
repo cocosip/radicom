@@ -167,19 +167,28 @@ impl ProposedContext {
         if self.abstract_syntax != other.abstract_syntax || self.roles.len() != other.roles.len() {
             return false;
         }
-        let mut mine = self.transfer_syntaxes.clone();
-        let mut theirs = other.transfer_syntaxes.clone();
-        mine.sort();
-        theirs.sort();
-        if mine != theirs {
+        // Both sides are small (a handful of syntaxes/roles), and the compare
+        // runs for every `add`, so compare as multisets without cloning or
+        // sorting: every element must be matched by a distinct element.
+        let same_set = |mine: &[String], theirs: &[String]| {
+            mine.len() == theirs.len()
+                && mine.iter().all(|value| {
+                    let in_mine = mine.iter().filter(|other| *other == value).count();
+                    let in_theirs = theirs.iter().filter(|other| *other == value).count();
+                    in_mine == in_theirs
+                })
+        };
+        if !same_set(&self.transfer_syntaxes, &other.transfer_syntaxes) {
             return false;
         }
         // role pairs must match as a set
-        let mut mine: Vec<&RoleSelection> = self.roles.iter().collect();
-        let mut theirs: Vec<&RoleSelection> = other.roles.iter().collect();
-        mine.sort_by(|a, b| a.sop_class.cmp(&b.sop_class));
-        theirs.sort_by(|a, b| a.sop_class.cmp(&b.sop_class));
-        mine == theirs
+        self.roles.iter().all(|role| {
+            other.roles.iter().any(|other| {
+                other.sop_class == role.sop_class
+                    && other.scu_role == role.scu_role
+                    && other.scp_role == role.scp_role
+            })
+        })
     }
 }
 
@@ -231,16 +240,29 @@ impl ContextSetBuilder {
         roles: Vec<RoleSelection>,
     ) -> Result<u8> {
         let abstract_syntax = abstract_syntax.into();
-        let mut candidate =
-            ProposedContext::new(0, abstract_syntax.clone(), transfer_syntaxes.clone());
-        candidate.roles = roles.clone();
+        if abstract_syntax.is_empty() {
+            return Err(NetworkError::protocol("abstract syntax must not be empty"));
+        }
+        if transfer_syntaxes.is_empty() {
+            return Err(NetworkError::protocol(
+                "a presentation context needs a transfer syntax",
+            ));
+        }
+        // Build the candidate once, *with* its roles: delegating to `add` would
+        // dedup against an empty-role candidate and could hand back an existing
+        // context whose roles differ, which the role patch below then silently
+        // overwrote.
+        let mut candidate = ProposedContext::new(0, abstract_syntax, transfer_syntaxes);
+        candidate.roles = roles;
         if let Some(existing) = self.contexts.iter().find(|c| c.is_duplicate_of(&candidate)) {
             return Ok(existing.id);
         }
-        let id = self.add(abstract_syntax, transfer_syntaxes)?;
-        if let Some(context) = self.contexts.iter_mut().find(|c| c.id == id) {
-            context.roles = roles;
-        }
+        let id = self
+            .allocator
+            .next_id()
+            .ok_or(NetworkError::protocol("no presentation context IDs left"))?;
+        candidate.id = id;
+        self.contexts.push(candidate);
         Ok(id)
     }
 
