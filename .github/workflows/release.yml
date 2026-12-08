@@ -37,11 +37,11 @@ jobs:
         run: |
           tag="${RELEASE_TAG#v}"
           cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/meta.json"
-          python3 - "$tag" <<'PY'
+          python3 - "$tag" "$RUNNER_TEMP/meta.json" <<'PY'
           import json, sys
 
           tag = sys.argv[1]
-          packages = json.load(open("meta.json"))["packages"]
+          packages = json.load(open(sys.argv[2]))["packages"]
           publishable = {p["name"]: p["version"] for p in packages if p.get("publish") is None}
           expected = {"radicom-dict", "radicom", "radicom-json", "radicom-network"}
 
@@ -112,7 +112,7 @@ jobs:
       # metadata and the shipped file set.
       - name: Publishable metadata and shipped files
         run: |
-          cargo metadata --format-version 1 --no-deps > meta.json
+          cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/meta.json"
           for pkg in radicom-dict radicom radicom-json radicom-network; do
             echo "::group::$pkg"
             files=$(cargo package -p "$pkg" --list | tr -d '\r')
