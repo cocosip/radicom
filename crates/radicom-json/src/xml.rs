@@ -283,18 +283,23 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
     Ok(())
 }
 
-/// Rejects a value that is only a `BulkDataURI` reference.
+/// Rejects a value that is only an unloaded `BulkDataURI` reference.
 ///
 /// PS3.19 A.1.1 has no URI-reference element, and an unloaded URI buffer reports
 /// a size of 0, so writing it would emit an empty `<DicomAttribute>` and drop
 /// the value without a word. The fragment-sequence branch above takes the same
-/// position: what XML cannot represent is an error, not an empty value.
+/// position: what XML cannot represent is an error, not an empty value. A
+/// carrier that has already been resolved holds its bytes, and those are
+/// written like any other value (the DICOM writer serialises them too), so it
+/// is not an error.
 fn reject_bulk_data_uri(element: &DicomElement) -> Result<(), Error> {
-    let Some(uri) = element
-        .value()
-        .as_buffer()
-        .and_then(|buffer| buffer.bulk_uri())
-    else {
+    let Some(buffer) = element.value().as_buffer() else {
+        return Ok(());
+    };
+    if buffer.size() > 0 {
+        return Ok(());
+    }
+    let Some(uri) = buffer.bulk_uri() else {
         return Ok(());
     };
     Err(Error::Data(DataError::Other {
@@ -934,6 +939,42 @@ mod tests {
             error.to_string().contains("BulkDataURI"),
             "the error names the carrier: {error}"
         );
+    }
+
+    #[test]
+    fn a_resolved_bulk_data_uri_is_inlined_like_any_other_value() {
+        // A carrier that already holds its bytes is a value XML can represent;
+        // the DICOM writer serialises it too, so only the unloaded carrier is
+        // an error.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            Arc::new(radicom::model::buffer::BulkDataUri::with_data(
+                "http://example/ob",
+                vec![0x01u8, 0x02, 0x03],
+            )),
+        )));
+        let xml = dataset_to_xml(&ds).unwrap();
+        assert!(xml.contains("<InlineBinary>AQID</InlineBinary>"), "{xml}");
+    }
+
+    #[test]
+    fn a_resolved_bulk_data_uri_is_text_for_a_string_vr() {
+        // A BulkDataURI is legal for DS (PS3.18 F.2.2) and renders through the
+        // text path, not <InlineBinary>; a resolved carrier must export there
+        // too, or only the binary path would be covered.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::new(0x0018, 0x0050),
+            Vr::Ds,
+            Arc::new(radicom::model::buffer::BulkDataUri::with_data(
+                "http://example/ds",
+                b"12.5".to_vec(),
+            )),
+        )));
+        let xml = dataset_to_xml(&ds).unwrap();
+        assert!(xml.contains("<Value number=\"1\">12.5</Value>"), "{xml}");
     }
 
     #[test]
