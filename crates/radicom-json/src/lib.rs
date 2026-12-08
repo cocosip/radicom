@@ -635,6 +635,17 @@ fn element_fields<'a>(
 fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Result<Carrier<'a>> {
     let vr = element.vr();
 
+    // PS3.18 Annex F requires the `vr` property to name a VR of PS3.5's data
+    // dictionary. An element read without a dictionary carries the internal
+    // `Implicit` marker, whose `Vr::code()` is a placeholder this crate's own
+    // reader rejects; emitting it would produce JSON that cannot be read back.
+    if matches!(vr, Vr::Implicit | Vr::Item | Vr::ItemDelim | Vr::SeqDelim) {
+        return Err(JsonError::Malformed {
+            tag: tag_key(element.tag()),
+            reason: "the element has an internal (unknown) VR, which has no DICOM JSON form (PS3.18 Annex F); resolve its VR through the dictionary first".to_string(),
+        });
+    }
+
     // PS3.18 F.2.2 lists the VRs a BulkDataURI may carry; for any other VR the
     // value must be in `Value`, so a caller that deferred it by URI cannot be
     // honoured.
@@ -706,16 +717,16 @@ fn element_values(element: &DicomElement, vr: Vr, options: &JsonOptions) -> Resu
 
     match vr {
         // an empty PN value component is `null`, not an empty object
-        Vr::Pn => Ok(text
+        Vr::Pn => text
             .split('\\')
             .map(|part| {
                 if part.is_empty() {
-                    Value::Null
+                    Ok(Value::Null)
                 } else {
-                    person_name_value(part)
+                    person_name_value(part, element.tag())
                 }
             })
-            .collect()),
+            .collect(),
         Vr::At => Ok(text
             .split('\\')
             .map(|part| {
@@ -807,16 +818,16 @@ fn raw_value_array(
             // PN must use the three-group object form even when byte-backed
             // (PS3.18 Annex F.3.1) — a plain string array is not PN.
             if vr == Vr::Pn {
-                return Ok(text
+                return text
                     .split('\\')
                     .map(|part| {
                         if part.is_empty() {
-                            Value::Null
+                            Ok(Value::Null)
                         } else {
-                            person_name_value(part)
+                            person_name_value(part, _tag)
                         }
                     })
-                    .collect());
+                    .collect();
             }
             // a zero-length component is `null`, not `""` (PS3.18 Annex
             // F), exactly like the Str-backed path above: dropping it would
@@ -1022,7 +1033,21 @@ fn integer_aware_number(text: &str, value: f64) -> Option<Value> {
 }
 
 /// PN as the three-group object.
-fn person_name_value(text: &str) -> Value {
+///
+/// PS3.5 §6.2.1 defines a Person Name as at most three `=`-separated groups
+/// (alphabetic, ideographic, phonetic) and PS3.18 Annex F.3.1 has a property for
+/// each, so a fourth group has no JSON form. Truncating it would drop part of
+/// the value silently, so the overflow is an error instead.
+fn person_name_value(text: &str, tag: &Tag) -> Result<Value> {
+    let group_count = text.split('=').count();
+    if group_count > 3 {
+        return Err(JsonError::Malformed {
+            tag: tag_key(tag),
+            reason: format!(
+                "a PN value has at most three '='-separated groups (PS3.5 6.2.1); found {group_count}"
+            ),
+        });
+    }
     let name = PersonName::parse(text);
     let mut object = Map::new();
     let alphabetic = name.alphabetic();
@@ -1041,7 +1066,7 @@ fn person_name_value(text: &str) -> Value {
     if let Some(phonetic) = name.phonetic().filter(|s| !s.is_empty()) {
         object.insert("Phonetic".to_string(), Value::String(phonetic.to_string()));
     }
-    Value::Object(object)
+    Ok(Value::Object(object))
 }
 
 /// Removes `//` and `/* */` comments outside JSON strings, the way fo-dicom
@@ -1526,6 +1551,20 @@ fn check_value_vr(vr: Vr, tag: &Tag) -> Result<()> {
 
 /// Joins the JSON values into the `\`-separated internal text form.
 fn values_to_text(vr: Vr, values: &[Value], tag: &Tag) -> Result<String> {
+    // PS3.18 Annex F: the `Value` array holds one entry per value, so its length
+    // is the VM. Joining two entries with `\` would turn two values into one for
+    // a single-valued VR (LT/ST/UT/UR), silently changing the VM; and for those
+    // VRs `\` is ordinary text, not a separator, so the split is ambiguous.
+    if values.len() > 1 && !vr.is_multi_value() {
+        return Err(JsonError::Malformed {
+            tag: tag_key(tag),
+            reason: format!(
+                "VR {} is single-valued, but {} values were given",
+                vr.code(),
+                values.len()
+            ),
+        });
+    }
     let mut parts = Vec::with_capacity(values.len());
     for value in values {
         parts.push(value_to_text(vr, value, tag)?);
@@ -1983,6 +2022,77 @@ mod tests {
         assert_eq!(ds.get_str(Tag::PATIENT_ID).unwrap(), "PID-1");
     }
 
+    #[test]
+    fn a_person_name_with_a_fourth_group_is_an_error_not_a_truncation() {
+        // PS3.5 6.2.1 allows three groups; PS3.18 Annex F.3.1 has a property for
+        // each, so a fourth group has nowhere to go. It used to be dropped.
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "A^B=C^D=E^F=G^H");
+        match dataset_to_json(&ds, &JsonOptions::default()) {
+            Err(JsonError::Malformed { tag, reason }) => {
+                assert_eq!(tag, "00100010");
+                assert!(reason.contains("three"), "{reason}");
+            }
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn three_person_name_groups_still_round_trip() {
+        let mut ds = Dataset::new();
+        ds.insert_str(
+            Tag::PATIENT_NAME,
+            Vr::Pn,
+            "Doe^John=山田^太郎=ヤマダ^タロウ",
+        );
+        let json = dataset_to_json(&ds, &JsonOptions::default()).unwrap();
+        let back = json_to_dataset(&json, &JsonOptions::default()).unwrap();
+        assert_eq!(
+            back.get_str(Tag::PATIENT_NAME).unwrap(),
+            "Doe^John=山田^太郎=ヤマダ^タロウ"
+        );
+    }
+
+    #[test]
+    fn more_than_one_value_on_a_single_valued_vr_is_an_error() {
+        // LT/ST/UT/UR are VM 1, and for them a backslash is ordinary text, so
+        // joining two array entries would be ambiguous and change the VM.
+        for vr in ["LT", "ST", "UT", "UR"] {
+            let json = format!(r#"{{"00081030":{{"vr":"{vr}","Value":["a","b"]}}}}"#);
+            match json_to_dataset(&json, &JsonOptions::default()) {
+                Err(JsonError::Malformed { reason, .. }) => {
+                    assert!(reason.contains("single-valued"), "{vr}: {reason}")
+                }
+                other => panic!("{vr}: expected Malformed, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn one_value_on_a_single_valued_vr_keeps_its_backslash() {
+        let json = r#"{"00081030":{"vr":"LT","Value":["a\\b"]}}"#;
+        let ds = json_to_dataset(json, &JsonOptions::default()).unwrap();
+        assert_eq!(ds.get_str(Tag::new(0x0008, 0x1030)).unwrap(), "a\\b");
+    }
+
+    #[test]
+    fn an_element_with_an_internal_vr_cannot_be_serialized() {
+        // An element parsed without a dictionary carries `Vr::Implicit`, whose
+        // `code()` is the placeholder "NONE"; emitting it produced JSON that this
+        // crate's own reader rejects.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_str(
+            Tag::new(0x7777, 0x0001),
+            Vr::Implicit,
+            "x",
+        )));
+        match dataset_to_json(&ds, &JsonOptions::default()) {
+            Err(JsonError::Malformed { reason, .. }) => {
+                assert!(reason.contains("internal"), "{reason}")
+            }
+            other => panic!("expected Malformed, got {other:?}"),
+        }
+    }
     #[test]
     fn a_missing_vr_is_a_hard_error() {
         let json = r#"{"00100020":{"Value":["PID-1"]}}"#;

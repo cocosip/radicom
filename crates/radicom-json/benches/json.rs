@@ -15,7 +15,7 @@ use radicom_json::{dataset_to_json, json_to_dataset, JsonOptions};
 /// A dataset with a spread of VRs so encode/decode do real work.
 fn sample() -> Dataset {
     let mut ds = Dataset::new();
-    let elements: [(u16, u16, Vr, &str); 16] = [
+    let elements: [(u16, u16, Vr, &str); 14] = [
         (0x0008, 0x0020, Vr::Da, "20260101"),
         (0x0008, 0x0030, Vr::Tm, "120000"),
         (0x0008, 0x0060, Vr::Cs, "CT"),
@@ -34,13 +34,14 @@ fn sample() -> Dataset {
             Vr::Lt,
             "a fairly long comment used for benchmarking the JSON path",
         ),
-        (0x0028, 0x0010, Vr::Us, "512"),
-        (0x0028, 0x0011, Vr::Us, "512"),
         (0x0028, 0x1050, Vr::Ds, "2048"),
     ];
     for (group, element, vr, value) in elements {
         ds.insert_str(Tag::new(group, element), vr, value.to_string());
     }
+    // US is a binary VR: `insert_str` debug-asserts on it, so use `insert_value`.
+    ds.insert_value(Tag::new(0x0028, 0x0010), 512u16);
+    ds.insert_value(Tag::new(0x0028, 0x0011), 512u16);
     ds
 }
 
