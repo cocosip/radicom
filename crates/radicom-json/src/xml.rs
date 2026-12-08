@@ -126,6 +126,7 @@ fn write_attribute_open(out: &mut String, tag: &Tag, vr: Vr) -> Result<(), Error
 }
 
 fn write_values(out: &mut String, element: &DicomElement, depth: usize) -> Result<(), Error> {
+    reject_bulk_data_uri(element)?;
     let vr = element.vr();
     if vr == Vr::Pn {
         write_person_name(out, element, depth)?;
@@ -282,11 +283,34 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
     Ok(())
 }
 
+/// Rejects a value that is only a `BulkDataURI` reference.
+///
+/// PS3.19 A.1.1 has no URI-reference element, and an unloaded URI buffer reports
+/// a size of 0, so writing it would emit an empty `<DicomAttribute>` and drop
+/// the value without a word. The fragment-sequence branch above takes the same
+/// position: what XML cannot represent is an error, not an empty value.
+fn reject_bulk_data_uri(element: &DicomElement) -> Result<(), Error> {
+    let Some(uri) = element
+        .value()
+        .as_buffer()
+        .and_then(|buffer| buffer.bulk_uri())
+    else {
+        return Ok(());
+    };
+    Err(Error::Data(DataError::Other {
+        message: format!(
+            "{} holds a BulkDataURI ({uri}); the Native DICOM Model cannot represent a URI reference — fetch or inline the value first",
+            element.tag()
+        ),
+    }))
+}
+
 fn write_inline_binary(
     out: &mut String,
     element: &DicomElement,
     depth: usize,
 ) -> Result<(), Error> {
+    reject_bulk_data_uri(element)?;
     let Some(buffer) = element.value().as_buffer() else {
         return Ok(());
     };
@@ -891,6 +915,25 @@ mod tests {
         let xml = dataset_to_xml(&ds).unwrap();
         assert!(xml.contains("<GivenName>Jan</GivenName>"), "{xml}");
         assert!(!xml.contains("<GivenName>Jan </GivenName>"), "{xml}");
+    }
+
+    #[test]
+    fn a_bulk_data_uri_is_an_error_rather_than_an_empty_attribute() {
+        // An unloaded BulkDataURI buffer reports size 0, so writing it used to
+        // emit an empty <DicomAttribute> and silently drop the value.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            Arc::new(radicom::model::buffer::BulkDataUri::new(
+                "http://example/ob",
+            )),
+        )));
+        let error = dataset_to_xml(&ds).expect_err("a URI reference has no XML form");
+        assert!(
+            error.to_string().contains("BulkDataURI"),
+            "the error names the carrier: {error}"
+        );
     }
 
     #[test]
