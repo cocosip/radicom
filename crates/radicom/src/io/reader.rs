@@ -129,6 +129,14 @@ pub enum LargeValuePolicy {
     OnDemand,
 }
 
+/// Maximum sequence nesting depth for any recursive dataset walk.
+///
+/// The reader enforces it while parsing (`DicomReader::max_depth`); every other
+/// recursive walk over a dataset (anonymizer, SR validation) must enforce the
+/// same ceiling, or a deeply nested but syntactically valid dataset overflows
+/// the stack on a path the parser would have refused.
+pub const MAX_SEQUENCE_DEPTH: u32 = 256;
+
 /// Parser options (RD-01).
 #[derive(Debug, Clone)]
 pub struct DicomReader {
@@ -148,7 +156,7 @@ impl Default for DicomReader {
     fn default() -> Self {
         DicomReader {
             large_object_size: 64 * 1024,
-            max_depth: 256,
+            max_depth: MAX_SEQUENCE_DEPTH,
             large_policy: LargeValuePolicy::Materialize,
             partial_on_eof: false,
         }

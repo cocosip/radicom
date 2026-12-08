@@ -360,7 +360,7 @@ impl StructuredReport {
             None,
         )?;
         for (index, item) in children_of(dataset).iter().enumerate() {
-            validate_item(item, dataset, &[1, index as u32 + 1])?;
+            validate_item(item, dataset, &[1, index as u32 + 1], 1)?;
         }
         Ok(())
     }
@@ -488,7 +488,16 @@ fn concept_name_required(value_type: ValueType) -> bool {
 /// each one needs a RelationshipType, the concept name the standard makes
 /// conditional and the value its ValueType requires. Any item may carry children
 /// (Table C.17-6), and a CONTAINER must state its ContinuityOfContent.
-fn validate_item(item: &Dataset, root: &Dataset, path: &[u32]) -> Result<(), Error> {
+fn validate_item(item: &Dataset, root: &Dataset, path: &[u32], depth: u32) -> Result<(), Error> {
+    // The reader refuses a dataset nested deeper than MAX_SEQUENCE_DEPTH, but a
+    // content tree can also be built through the API, so this walk needs the
+    // same bound instead of trusting the input.
+    if depth > crate::io::reader::MAX_SEQUENCE_DEPTH {
+        return Err(invalid(format!(
+            "content tree exceeds the maximum sequence depth ({})",
+            crate::io::reader::MAX_SEQUENCE_DEPTH
+        )));
+    }
     required_text(item, tags::RELATIONSHIP_TYPE, Vr::Cs)
         .map_err(|error| invalid(format!("invalid RelationshipType: {error}")))?;
     // Table C.17-6: a by-reference target carries only a RelationshipType and the
@@ -673,7 +682,7 @@ fn validate_item(item: &Dataset, root: &Dataset, path: &[u32]) -> Result<(), Err
     for (index, child) in children.iter().enumerate() {
         let mut child_path = path.to_vec();
         child_path.push(index as u32 + 1);
-        validate_item(child, root, &child_path)?;
+        validate_item(child, root, &child_path, depth + 1)?;
     }
     Ok(())
 }

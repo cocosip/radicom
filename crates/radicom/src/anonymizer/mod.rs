@@ -8,7 +8,7 @@
 //! instance UID is kept in sync with the dataset's SOP instance UID.
 
 use crate::anonymizer::profile::{Action, SecurityProfile};
-use crate::error::Error;
+use crate::error::{DataError, Error};
 use crate::io::file::DicomFile;
 use crate::model::dataset::Dataset;
 use crate::model::element::DicomElement;
@@ -134,7 +134,7 @@ impl Anonymizer {
         // `make_mut` reuses the current allocation unless a snapshot
         // (`replaced_uids_arc`) still aliases it; then it detaches a fresh map,
         // so a held snapshot never shows later replacements.
-        self.walk(dataset, Arc::make_mut(&mut replaced))?;
+        self.walk(dataset, Arc::make_mut(&mut replaced), 0)?;
         if !self.options.contains(AnonOption::BasicProfile) {
             return Ok(());
         }
@@ -206,11 +206,25 @@ impl Anonymizer {
     /// Only the tags are collected up front — the items themselves stay in the
     /// dataset, so a 32 MB pixel buffer or a whole SR subtree is never cloned
     /// just to be walked.
+    ///
+    /// `depth` bounds the recursion the way the parser does. The reader refuses a
+    /// dataset nested deeper than [`MAX_SEQUENCE_DEPTH`], but a dataset built
+    /// through the API is not parsed, so this walk needs its own guard rather
+    /// than trusting the input.
     fn walk(
         &self,
         dataset: &mut Dataset,
         replaced: &mut HashMap<String, String>,
+        depth: u32,
     ) -> Result<(), Error> {
+        if depth > crate::io::reader::MAX_SEQUENCE_DEPTH {
+            return Err(Error::Data(DataError::Other {
+                message: format!(
+                    "anonymizer recursion exceeded the maximum sequence depth ({})",
+                    crate::io::reader::MAX_SEQUENCE_DEPTH
+                ),
+            }));
+        }
         let mut to_remove: Vec<Tag> = Vec::new();
         let tags: Vec<Tag> = dataset.items().map(|item| item.tag().clone()).collect();
 
@@ -231,7 +245,7 @@ impl Anonymizer {
                             continue;
                         };
                         for child in sequence.items_mut() {
-                            self.walk(child, replaced)?;
+                            self.walk(child, replaced, depth + 1)?;
                         }
                         dataset.insert_or_update(DicomItem::Sequence(sequence));
                     }
@@ -597,6 +611,31 @@ mod tests {
         ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4"); // SOPInstanceUID: U
         ds.insert_str(Tag::MODALITY, Vr::Cs, "CT"); // Modality: not in table → keep
         ds
+    }
+
+    #[test]
+    fn a_dataset_nested_past_the_depth_cap_is_a_typed_error() {
+        // The reader refuses a dataset this deep, but one built through the API is
+        // never parsed, so the walk must guard the recursion itself instead of
+        // overflowing the stack. Built inside-out, so the fixture needs no
+        // recursion of its own.
+        // The profile has no rule for this tag, so its action is `None` and the
+        // walk recurses into it (a profiled tag such as ContentSequence would be
+        // removed instead, never reaching the depth check).
+        let tag = Tag::new(0x7776, 0x0010);
+        let mut ds = Dataset::new();
+        for _ in 0..=crate::io::reader::MAX_SEQUENCE_DEPTH {
+            let mut outer = Dataset::new();
+            outer.insert_sequence(tag.clone()).push(ds);
+            ds = outer;
+        }
+        let error = Anonymizer::basic()
+            .anonymize_in_place(&mut ds)
+            .expect_err("the depth cap fires");
+        assert!(
+            error.to_string().contains("maximum sequence depth"),
+            "{error}"
+        );
     }
 
     #[test]
