@@ -162,34 +162,27 @@ impl ProposedContext {
     }
 
     /// True when this context has the same abstract syntax, transfer syntax
-    /// set and roles as `other` (dedup rule).
+    /// multiset and role multiset as `other` (dedup rule).
     pub fn is_duplicate_of(&self, other: &ProposedContext) -> bool {
-        if self.abstract_syntax != other.abstract_syntax || self.roles.len() != other.roles.len() {
-            return false;
-        }
-        // Both sides are small (a handful of syntaxes/roles), and the compare
-        // runs for every `add`, so compare as multisets without cloning or
-        // sorting: every element must be matched by a distinct element.
-        let same_set = |mine: &[String], theirs: &[String]| {
-            mine.len() == theirs.len()
-                && mine.iter().all(|value| {
-                    let in_mine = mine.iter().filter(|other| *other == value).count();
-                    let in_theirs = theirs.iter().filter(|other| *other == value).count();
-                    in_mine == in_theirs
-                })
-        };
-        if !same_set(&self.transfer_syntaxes, &other.transfer_syntaxes) {
-            return false;
-        }
-        // role pairs must match as a set
-        self.roles.iter().all(|role| {
-            other.roles.iter().any(|other| {
-                other.sop_class == role.sop_class
-                    && other.scu_role == role.scu_role
-                    && other.scp_role == role.scp_role
-            })
-        })
+        self.abstract_syntax == other.abstract_syntax
+            && same_multiset(&self.transfer_syntaxes, &other.transfer_syntaxes)
+            && same_multiset(&self.roles, &other.roles)
     }
+}
+
+/// True when two slices hold the same elements with the same multiplicity,
+/// ignoring order.
+///
+/// Both sides are small (a handful of syntaxes/roles) and the compare runs for
+/// every `add`, so counting is cheaper than cloning and sorting on each call.
+/// Multiplicity matters: `[a, a]` and `[a, b]` are different proposals.
+fn same_multiset<T: PartialEq>(mine: &[T], theirs: &[T]) -> bool {
+    mine.len() == theirs.len()
+        && mine.iter().all(|value| {
+            let in_mine = mine.iter().filter(|other| *other == value).count();
+            let in_theirs = theirs.iter().filter(|other| *other == value).count();
+            in_mine == in_theirs
+        })
 }
 
 /// Builds the proposed context set, deduplicating identical entries.
@@ -910,6 +903,32 @@ mod tests {
             )
             .unwrap();
         assert_ne!(c, a);
+    }
+
+    #[test]
+    fn duplicate_role_entries_still_distinguish_different_role_sets() {
+        // Multiplicity matters: an "every element appears in the other list"
+        // check treated `[a, a]` as equal to `[a, b]` and returned the first
+        // context, silently dropping role `b`.
+        let mut builder = ContextSetBuilder::new();
+        let a = RoleSelection {
+            sop_class: "1.2.3".into(),
+            scu_role: true,
+            scp_role: false,
+        };
+        let b = RoleSelection {
+            sop_class: "1.2.3".into(),
+            scu_role: false,
+            scp_role: true,
+        };
+        let first = builder
+            .add_with_roles("1.2.3", vec!["S".into()], vec![a.clone(), a.clone()])
+            .unwrap();
+        let second = builder
+            .add_with_roles("1.2.3", vec!["S".into()], vec![a, b])
+            .unwrap();
+        assert_ne!(first, second, "the role multisets differ");
+        assert_eq!(builder.contexts().len(), 2);
     }
 
     #[test]
