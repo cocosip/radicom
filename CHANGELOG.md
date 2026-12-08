@@ -2,13 +2,23 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `BitDepth` moved to `radicom::pixel::bit_depth` because the icon path in `media` needs the
+  normalisation rule without the `render` feature. `render` re-exports it, so
+  `radicom::render::BitDepth` and `radicom::render::bit_depth::BitDepth` keep resolving.
+
 ### Removed
 
 - **BREAKING**: the `anonymize` Cargo feature is gone. It has been an empty no-op
   (`anonymize = []`) since regex rules moved to their own `regex-rules` feature, so it never
   gated anything: `radicom::anonymizer` is compiled unconditionally and needs no feature. A
   dependency that still lists it must drop it — `radicom = { features = ["render", "anonymize"] }`
-  becomes `radicom = { features = ["render"] }`. No API was removed; only the feature name.
+  becomes `radicom = { features = ["render"] }`. The feature removal itself drops no API; only the
+  feature name.
+- **BREAKING**: `radicom::render::reverse_bits` and the `render::pixel_converter` module are gone;
+  the helper had no callers, and the module only mirrored a C# static class.
+- **BREAKING**: `BitDepth::next_power_of_two` is gone; it had no callers.
 
 ## [0.4.1] - 2026-12-08
 
