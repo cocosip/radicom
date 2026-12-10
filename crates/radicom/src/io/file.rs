@@ -129,6 +129,14 @@ pub struct ReadOptions {
     /// can expand without bound, so the cap is a bomb guard; raise it for an
     /// archive that legitimately stores larger deflated instances.
     pub max_inflated_bytes: u64,
+    /// A deflated body that inflates past this many bytes is completed in a
+    /// temporary file and parsed with the same lazy windows an uncompressed file
+    /// gets, so only the frames actually touched are read back (default 128 MiB).
+    /// The compressed size is a lower bound on the inflated one, so a compressed
+    /// body already past it skips the in-memory attempt entirely. `u64::MAX`
+    /// keeps a deflated body fully in memory (bounded only by
+    /// [`Self::max_inflated_bytes`]) and never touches the temp directory.
+    pub deflated_memory_limit: u64,
 }
 
 impl Default for ReadOptions {
@@ -139,6 +147,7 @@ impl Default for ReadOptions {
             fallback_encoding: None,
             stream_spool_threshold: 8 * 1024 * 1024,
             max_inflated_bytes: crate::io::reader::DEFAULT_MAX_INFLATED_BYTES,
+            deflated_memory_limit: 128 * 1024 * 1024,
         }
     }
 }
@@ -324,48 +333,35 @@ impl DicomFile {
             }
         };
 
-        let (dataset, outcome) = if syntax.is_deflate() {
+        let (dataset, outcome, spilled) = if syntax.is_deflate() {
             // Stream the inflate straight from the file: the compressed body is
-            // never held in memory, so the peak is one full (inflated) copy plus
-            // the codec window rather than compressed + inflated. The inflated
-            // allocation is then shared with the parser, so a large value is a
-            // window over it instead of a second copy.
-            let plain = crate::io::reader::inflate_stream_limited(
+            // never held in memory. The decoded body stays in memory only up to
+            // `deflated_memory_limit`; past it the decode finishes in a temp file
+            // and the parse reads that file through lazy windows, so a deflated
+            // instance costs frames, not its whole decompressed size.
+            match crate::io::reader::inflate_body_limited(
                 &mut file,
                 dataset_offset,
+                deflate_budget(options, file_len - dataset_offset),
                 options.max_inflated_bytes,
-            )?;
-            parse_inflated(plain, &syntax, options, stop)?
+            )? {
+                crate::io::reader::InflatedBody::Memory(plain) => {
+                    let (dataset, outcome) = parse_inflated(plain, &syntax, options, stop)?;
+                    (dataset, outcome, None)
+                }
+                crate::io::reader::InflatedBody::Spilled(spill) => {
+                    let spill_path = spill.path().to_path_buf();
+                    let handle = std::fs::File::open(&spill_path)
+                        .map_err(|e| file_err(&spill_path, "open", e))?;
+                    let (dataset, outcome) =
+                        parse_windowed_body(handle, 0, &syntax, options, stop, &spill_path)?;
+                    (dataset, outcome, Some(spill))
+                }
+            }
         } else {
-            file.seek(SeekFrom::Start(dataset_offset))
-                .map_err(|e| file_err(path, "seek", e))?;
-            // Buffered reads: the parser issues several small reads per element,
-            // and each one used to be its own syscall. This is safe now that the
-            // source tracks its own position instead of asking the stream, so the
-            // buffer is never consulted for offsets.
-            let buffered = std::io::BufReader::with_capacity(64 * 1024, file);
-            // one shared handle for every lazy window over this file, rather
-            // than one fd per large value
-            let shared = Arc::new(
-                buffered
-                    .get_ref()
-                    .try_clone()
-                    .map_err(|e| file_err(path, "clone", e))?,
-            );
-            let mut source =
-                ByteSourceReader::new(buffered, syntax.endian()).with_shared_file(shared);
-            let reader = DicomReader {
-                large_object_size: options.large_object_size,
-                large_policy: policy_of(options.read),
-                partial_on_eof: true,
-                ..DicomReader::default()
-            };
-            let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
-                syntax.clone(),
-                options.fallback_encodings(),
-            );
-            let outcome = reader.read(&mut source, &syntax, &mut builder, stop)?;
-            (builder.into_dataset(), outcome)
+            let (dataset, outcome) =
+                parse_windowed_body(file, dataset_offset, &syntax, options, stop, path)?;
+            (dataset, outcome, None)
         };
 
         // the ACR-NEMA recognition code lives in the *dataset* (0008,0010)
@@ -385,7 +381,7 @@ impl DicomFile {
             is_partial: outcome != crate::io::reader::ReadOutcome::Success,
             preamble,
             source: Some(path.to_path_buf()),
-            spooled: None,
+            spooled: spilled,
             spooled_dataset: false,
         })
     }
@@ -483,7 +479,7 @@ impl DicomFile {
             None => dataset_syntax(dataset_bytes, dataset_bytes.len() as u64)?,
         };
 
-        let (dataset, outcome) = parse_dataset_with(dataset_bytes, &syntax, options)?;
+        let (dataset, outcome, spilled) = parse_dataset_with(dataset_bytes, &syntax, options)?;
         // the ACR-NEMA recognition code lives in the *dataset* (0008,0010)
         let format = match dataset.try_get_str_ref(Tag::RECOGNITION_CODE) {
             Some(code) => match code.trim() {
@@ -501,7 +497,7 @@ impl DicomFile {
             is_partial: outcome != crate::io::reader::ReadOutcome::Success,
             preamble,
             source: None,
-            spooled: None,
+            spooled: spilled,
             spooled_dataset: false,
         })
     }
@@ -792,29 +788,109 @@ fn policy_of(read: FileReadOption) -> LargeValuePolicy {
     }
 }
 
+/// The in-memory budget for decoding a deflated body of `compressed_len` bytes.
+///
+/// The compressed size is a lower bound on the inflated one (DEFLATE stores
+/// incompressible data with at most a tiny overhead), so a body already past
+/// [`ReadOptions::deflated_memory_limit`] goes straight to the temp-file sink
+/// rather than filling the budget first and copying it out. A smaller body may
+/// still inflate past the limit, which the sink checks as it goes.
+fn deflate_budget(options: &ReadOptions, compressed_len: u64) -> u64 {
+    if compressed_len > options.deflated_memory_limit {
+        0
+    } else {
+        options.deflated_memory_limit
+    }
+}
+
+/// Parses the dataset body at `offset` of `file` with lazy value windows.
+///
+/// One shared handle backs every window, so an uncompressed file with many
+/// large values holds one descriptor; a spilled deflated body is parsed exactly
+/// like a file, which is what makes its frames cost a read each instead of the
+/// whole decompressed size.
+fn parse_windowed_body(
+    mut file: std::fs::File,
+    offset: u64,
+    syntax: &Arc<TransferSyntax>,
+    options: &ReadOptions,
+    stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
+    label: &Path,
+) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| file_err(label, "seek", e))?;
+    // Buffered reads: the parser issues several small reads per element, and
+    // each one used to be its own syscall. This is safe because the source
+    // tracks its own position instead of asking the stream, so the buffer is
+    // never consulted for offsets.
+    let buffered = std::io::BufReader::with_capacity(64 * 1024, file);
+    let shared = Arc::new(
+        buffered
+            .get_ref()
+            .try_clone()
+            .map_err(|e| file_err(label, "clone", e))?,
+    );
+    let mut source = ByteSourceReader::new(buffered, syntax.endian()).with_shared_file(shared);
+    let reader = DicomReader {
+        large_object_size: options.large_object_size,
+        large_policy: policy_of(options.read),
+        partial_on_eof: true,
+        ..DicomReader::default()
+    };
+    let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
+        syntax.clone(),
+        options.fallback_encodings(),
+    );
+    let outcome = reader.read(&mut source, syntax, &mut builder, stop)?;
+    Ok((builder.into_dataset(), outcome))
+}
+
 /// Parses a dataset byte slice honoring the large-value policy (FILE-02).
 ///
-/// A deflated body has no file to window, so it is inflated into an owned
-/// allocation and parsed with that allocation as the window source: an
-/// `OnDemand` large value is a zero-copy range over the inflated bytes. A
-/// non-deflated slice is caller-owned and cannot be owned by the windows, so
-/// `ReadLargeOnDemand` still falls back to materializing there.
+/// A deflated body is inflated into an owned allocation and parsed with that
+/// allocation as the window source: an `OnDemand` large value is a zero-copy
+/// range over the inflated bytes. Past [`ReadOptions::deflated_memory_limit`]
+/// the decode finishes in a temp file instead and the returned spill must be
+/// kept alive with the dataset. A non-deflated slice is caller-owned and cannot
+/// be owned by the windows, so `ReadLargeOnDemand` still falls back to
+/// materializing there.
 fn parse_dataset_with(
     bytes: &[u8],
     syntax: &Arc<TransferSyntax>,
     options: &ReadOptions,
-) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
+) -> Result<Inflated, Error> {
     if syntax.is_deflate() {
-        let plain = crate::io::reader::inflate_stream_limited(
+        match crate::io::reader::inflate_body_limited(
             &mut std::io::Cursor::new(bytes),
             0,
+            deflate_budget(options, bytes.len() as u64),
             options.max_inflated_bytes,
-        )?;
-        parse_inflated(plain, syntax, options, None)
+        )? {
+            crate::io::reader::InflatedBody::Memory(plain) => {
+                let (dataset, outcome) = parse_inflated(plain, syntax, options, None)?;
+                Ok((dataset, outcome, None))
+            }
+            crate::io::reader::InflatedBody::Spilled(spill) => {
+                let spill_path = spill.path().to_path_buf();
+                let handle = std::fs::File::open(&spill_path)
+                    .map_err(|e| file_err(&spill_path, "open", e))?;
+                let (dataset, outcome) =
+                    parse_windowed_body(handle, 0, syntax, options, None, &spill_path)?;
+                Ok((dataset, outcome, Some(spill)))
+            }
+        }
     } else {
-        parse_slice(bytes, syntax, options, None)
+        let (dataset, outcome) = parse_slice(bytes, syntax, options, None)?;
+        Ok((dataset, outcome, None))
     }
 }
+
+/// A parsed body plus the temp spill that owns its windows, when it spilled.
+type Inflated = (
+    Dataset,
+    crate::io::reader::ReadOutcome,
+    Option<Arc<crate::model::buffer::TempFileSpill>>,
+);
 
 /// Parses an inflated deflated body while sharing its allocation with the
 /// large-value windows (RD-04/T10).
@@ -2742,6 +2818,116 @@ mod tests {
             error.to_string().contains("maximum inflated"),
             "the streaming open path applies the same cap: {error}"
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A whole deflated file image whose (0009,1001) value is `payload`.
+    fn deflated_body_bytes(payload: &[u8]) -> Vec<u8> {
+        let mut ds = Dataset::new();
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::new(0x0009, 0x1001),
+                Vr::Ob,
+                Arc::new(MemoryBuffer::from(payload.to_vec())),
+            ),
+        ));
+        ds.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, "1.2.840.10008.5.1.4.1.1.2");
+        ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5.6.7");
+        ds.set_transfer_syntax(syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone());
+        DicomFile::from_dataset(ds)
+            .to_bytes(&WriteOptions::default())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_deflated_body_past_the_memory_limit_is_parsed_from_a_temp_file() {
+        // Two ways past the limit: the compressed body itself is over it (so the
+        // in-memory attempt is skipped), or it compresses well and only the
+        // inflated size passes it (so the sink switches mid-decode). Both end up
+        // with file-backed windows and an owned spill.
+        let cases: [(Vec<u8>, u64); 2] = [
+            ((0..64 * 1024).map(|i| (i % 251) as u8).collect(), 1024),
+            (vec![0u8; 64 * 1024], 1024),
+        ];
+        for (payload, limit) in cases {
+            let path = temp_file("deflated-spill");
+            std::fs::write(&path, deflated_body_bytes(&payload)).unwrap();
+            let options = ReadOptions {
+                read: FileReadOption::ReadLargeOnDemand,
+                large_object_size: 1024,
+                deflated_memory_limit: limit,
+                ..ReadOptions::default()
+            };
+            let file = DicomFile::open_with_options(&path, &options).unwrap();
+            let buffer = large_value_buffer(&file.dataset);
+            assert!(
+                !buffer.is_memory(),
+                "the inflated body spilled to a temp file"
+            );
+            assert!(buffer.as_slice().is_none(), "a spilled body has no slice");
+            assert_eq!(&*buffer.data().unwrap(), &payload[..]);
+            let spill_path = file
+                .spooled
+                .as_ref()
+                .expect("the opened file owns its inflated spill")
+                .path()
+                .to_path_buf();
+            assert!(spill_path.exists());
+            assert!(
+                !file.has_spooled_dataset(),
+                "an inflated body is not the wire dataset"
+            );
+            drop(file);
+            assert!(
+                !spill_path.exists(),
+                "the spill is deleted with the dataset"
+            );
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn a_deflated_body_past_the_memory_limit_parsed_from_bytes_spills_too() {
+        let payload = vec![0x11u8; 64 * 1024];
+        let options = ReadOptions {
+            read: FileReadOption::ReadLargeOnDemand,
+            large_object_size: 1024,
+            deflated_memory_limit: 1024,
+            ..ReadOptions::default()
+        };
+        let file = DicomFile::from_bytes(&deflated_body_bytes(&payload), &options).unwrap();
+        let buffer = large_value_buffer(&file.dataset);
+        assert!(!buffer.is_memory());
+        assert_eq!(buffer.size(), payload.len() as u64);
+        let spill_path = file
+            .spooled
+            .as_ref()
+            .expect("the inflated body is owned")
+            .path()
+            .to_path_buf();
+        // The spill holds inflated, not wire, bytes: the verbatim save path must
+        // refuse it rather than write a file whose meta contradicts its body.
+        let out = temp_file("deflated-spill-save");
+        let error = file
+            .save_received(&out, &WriteOptions::default())
+            .unwrap_err();
+        assert!(error.to_string().contains("bare dataset spool"), "{error}");
+        drop(file);
+        assert!(!spill_path.exists());
+        std::fs::remove_file(&out).ok();
+    }
+
+    #[test]
+    fn the_inflated_cap_still_applies_when_the_body_spills() {
+        let path = temp_file("deflated-spill-cap");
+        std::fs::write(&path, deflated_body_bytes(&[0x22u8; 4096])).unwrap();
+        let options = ReadOptions {
+            max_inflated_bytes: 512,
+            deflated_memory_limit: 1, // force the spill path
+            ..ReadOptions::default()
+        };
+        let error = DicomFile::open_with_options(&path, &options).unwrap_err();
+        assert!(error.to_string().contains("maximum inflated"), "{error}");
         std::fs::remove_file(&path).ok();
     }
 

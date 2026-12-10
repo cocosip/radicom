@@ -274,9 +274,14 @@ remaining element.
 
 Deflated datasets are decompressed with a hard ceiling of `ReadOptions::max_inflated_bytes`
 (`DEFAULT_MAX_INFLATED_BYTES`, 1 GiB): a small deflate stream can expand enormously, so the reader stops
-at a bytes-written budget rather than trusting the compressed size. An item whose `ItemLength` ends in the
-middle of a value ends that item at its declared end (the next item's header is kept), and one whose
-header is cut by the item boundary keeps the following element instead of consuming it.
+at a bytes-written budget rather than trusting the compressed size. The decoded body stays in memory only
+up to `ReadOptions::deflated_memory_limit` (128 MiB): past it the decode finishes in a temp file that owns
+the value windows, so a large deflated instance is parsed with the same lazy per-value reads an
+uncompressed file gets instead of holding its whole decompressed size. The compressed size is a lower
+bound on the inflated one, so a body already past the limit goes straight to the file. An item whose
+`ItemLength` ends in the middle of a value ends that item at its declared end (the next item's header is
+kept), and one whose header is cut by the item boundary keeps the following element instead of consuming
+it.
 
 ---
 

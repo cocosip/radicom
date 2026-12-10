@@ -913,6 +913,11 @@ pub struct TempFileSpill {
 }
 
 impl TempFileSpill {
+    /// Path of the temp file holding the bytes; it is removed on drop.
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self._temp.path
+    }
+
     /// Writes `bytes` to a temp file and windows the whole file.
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> io::Result<Self> {
         use std::io::Write as _;

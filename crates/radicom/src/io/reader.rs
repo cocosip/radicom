@@ -17,7 +17,7 @@ use crate::model::tag::Tag;
 use crate::model::transfer_syntax::TransferSyntax;
 use crate::model::vr::Vr;
 use std::collections::HashMap;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 /// Parse callbacks (RD-02). `ctx.position` is the byte offset of the event
@@ -1476,6 +1476,189 @@ pub fn inflate_stream_limited<R: Read + Seek>(
     ))))
 }
 
+/// A decoded deflated body: resident bytes or a temp file holding them.
+pub(crate) enum InflatedBody {
+    /// At or below the caller's memory budget: owned bytes, shared with the
+    /// parser so a large value is a zero-copy window over them.
+    Memory(Vec<u8>),
+    /// Above the budget: a temp spill the caller must keep alive next to the
+    /// dataset's value windows.
+    Spilled(Arc<crate::model::buffer::TempFileSpill>),
+}
+
+/// Decodes a deflated body, keeping it in memory up to `memory_limit` bytes and
+/// spilling the rest to a temp file.
+///
+/// The inflated size is not known up front, and the compressed size is a poor
+/// predictor (a few hundred kilobytes of DEFLATE can expand to gigabytes), so the
+/// decision follows the actual output: bytes past `memory_limit` switch the sink
+/// to a temp file and the earlier bytes move there too. `max_output` stays the
+/// hard cap in both sinks, so a decompression bomb is refused before it fills
+/// the disk either.
+pub(crate) fn inflate_body_limited<R: Read + Seek>(
+    source: &mut R,
+    start: u64,
+    memory_limit: u64,
+    max_output: u64,
+) -> Result<InflatedBody, Error> {
+    source
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate seek: {e}"))))?;
+    let mut hdr = [0u8; 2];
+    let zlib_first = source.read_exact(&mut hdr).is_ok() && looks_like_zlib(&hdr);
+    // Same attempt order as `inflate_stream_limited`: the header picks the first
+    // decoder and the other one is the tolerance fallback.
+    let attempts = if zlib_first {
+        [true, false]
+    } else {
+        [false, true]
+    };
+    let mut last_error = None;
+    for zlib in attempts {
+        match inflate_attempt(source, start, zlib, memory_limit, max_output) {
+            Ok(body) => return Ok(body),
+            Err(Failure::Fatal(error)) => return Err(error),
+            Err(Failure::Decoder(error)) => last_error = Some(error),
+        }
+    }
+    Err(Error::Reader(ReaderError::Other(format!(
+        "deflate: {}",
+        last_error.map_or_else(|| "undecodable stream".to_string(), |e| e.to_string())
+    ))))
+}
+
+enum Failure {
+    /// Not a decoder problem: the cap was hit or the spill failed. Never retried.
+    Fatal(Error),
+    /// The chosen decoder rejected the stream; the other one may still work.
+    Decoder(std::io::Error),
+}
+
+fn inflate_attempt<R: Read + Seek>(
+    source: &mut R,
+    start: u64,
+    zlib: bool,
+    memory_limit: u64,
+    max_output: u64,
+) -> Result<InflatedBody, Failure> {
+    source
+        .seek(SeekFrom::Start(start))
+        .map_err(Failure::Decoder)?;
+    let mut sink = BodySink::new(memory_limit, max_output);
+    let mut chunk = [0u8; 16 * 1024];
+    {
+        let mut decoder = if zlib {
+            Inflater::Zlib(flate2::read::ZlibDecoder::new(&mut *source))
+        } else {
+            Inflater::Raw(flate2::read::DeflateDecoder::new(&mut *source))
+        };
+        loop {
+            let read = decoder.read(&mut chunk).map_err(Failure::Decoder)?;
+            if read == 0 {
+                break;
+            }
+            sink.push(&chunk[..read]).map_err(Failure::Fatal)?;
+        }
+    }
+    sink.finish().map_err(Failure::Fatal)
+}
+
+/// One decoder behind one `Read`, so the raw/zlib fallback shares one loop.
+enum Inflater<'a, R: Read> {
+    Raw(flate2::read::DeflateDecoder<&'a mut R>),
+    Zlib(flate2::read::ZlibDecoder<&'a mut R>),
+}
+
+impl<R: Read> Read for Inflater<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Inflater::Raw(decoder) => decoder.read(buf),
+            Inflater::Zlib(decoder) => decoder.read(buf),
+        }
+    }
+}
+
+/// In-memory-until-the-budget-is-passed sink for the inflate loop.
+///
+/// Dropping it without [`Self::finish`] deletes a temp file it created, so a
+/// failed attempt (bad stream, cap hit, IO error) never leaks the spill.
+struct BodySink {
+    memory_limit: u64,
+    max_output: u64,
+    total: u64,
+    head: Vec<u8>,
+    spill: Option<(std::path::PathBuf, std::fs::File)>,
+}
+
+impl BodySink {
+    fn new(memory_limit: u64, max_output: u64) -> Self {
+        BodySink {
+            memory_limit,
+            max_output,
+            total: 0,
+            head: Vec::new(),
+            spill: None,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        self.total = self.total.saturating_add(bytes.len() as u64);
+        if self.total > self.max_output {
+            return Err(Error::Reader(ReaderError::Other(
+                "deflated dataset exceeds the maximum inflated size".to_string(),
+            )));
+        }
+        if self.spill.is_none() && self.total > self.memory_limit {
+            let (path, mut file) = crate::io::temp::create_unique_file(
+                &std::env::temp_dir(),
+                "radicom-inflate",
+                "tmp",
+            )
+            .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
+            file.write_all(&self.head)
+                .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
+            self.head = Vec::new();
+            self.spill = Some((path, file));
+        }
+        match self.spill.as_mut() {
+            Some((_, file)) => file
+                .write_all(bytes)
+                .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}")))),
+            None => {
+                self.head.extend_from_slice(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    fn finish(mut self) -> Result<InflatedBody, Error> {
+        let Some((path, mut file)) = self.spill.take() else {
+            return Ok(InflatedBody::Memory(std::mem::take(&mut self.head)));
+        };
+        file.flush()
+            .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
+        // Windows cannot delete the file while this handle is open.
+        drop(file);
+        match crate::model::buffer::TempFileSpill::from_temp_file(path.clone(), self.total) {
+            Ok(spill) => Ok(InflatedBody::Spilled(Arc::new(spill))),
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                Err(Error::Reader(ReaderError::Other(format!(
+                    "deflate spill: {error}"
+                ))))
+            }
+        }
+    }
+}
+
+impl Drop for BodySink {
+    fn drop(&mut self) {
+        if let Some((path, _)) = self.spill.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1538,6 +1721,61 @@ mod tests {
             }
             other => panic!("expected the output limit error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn inflate_body_keeps_a_body_within_the_budget_in_memory() {
+        let plain = vec![7u8; 64 * 1024];
+        let body = raw_deflate(&plain);
+        match inflate_body_limited(&mut Cursor::new(body), 0, 1024 * 1024, 8 * 1024 * 1024) {
+            Ok(InflatedBody::Memory(bytes)) => assert_eq!(bytes, plain),
+            Ok(InflatedBody::Spilled(_)) => panic!("a body within the budget stays in memory"),
+            Err(error) => panic!("inflate failed: {error}"),
+        }
+    }
+
+    #[test]
+    fn inflate_body_spills_past_the_budget_and_cleans_up() {
+        use crate::model::buffer::ByteBuffer;
+
+        let plain = vec![7u8; 64 * 1024];
+        let body = raw_deflate(&plain);
+        let Ok(InflatedBody::Spilled(spill)) =
+            inflate_body_limited(&mut Cursor::new(body), 0, 1024, 8 * 1024 * 1024)
+        else {
+            panic!("a body past the budget must spill");
+        };
+        assert_eq!(spill.size(), plain.len() as u64);
+        assert_eq!(&*spill.data().unwrap(), &plain[..]);
+        let path = spill.path().to_path_buf();
+        assert!(path.exists(), "the spill file holds the decoded bytes");
+        drop(spill);
+        assert!(!path.exists(), "dropping the spill deletes its file");
+    }
+
+    #[test]
+    fn inflate_body_applies_the_cap_in_both_sinks() {
+        let body = raw_deflate(&vec![0u8; 4096]);
+        // A generous budget (memory sink) and a tiny one (spill sink).
+        for budget in [8 * 1024 * 1024, 1] {
+            let error = inflate_body_limited(&mut Cursor::new(body.clone()), 0, budget, 512)
+                .err()
+                .expect("the cap rejects an oversized body");
+            assert!(
+                error.to_string().contains("maximum inflated"),
+                "budget {budget}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_truncated_body_with_a_tiny_budget_is_a_typed_error() {
+        let mut body = raw_deflate(&vec![0u8; 64 * 1024]);
+        body.truncate(body.len() / 2);
+        let error = inflate_body_limited(&mut Cursor::new(body), 0, 1, 8 * 1024 * 1024)
+            .err()
+            .expect("a truncated stream errors");
+        assert!(error.to_string().contains("deflate"), "{error}");
     }
 
     fn read_with(
