@@ -87,9 +87,9 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.4.2"
-radicom-network = "0.4.2"   # only if you need DIMSE networking
-radicom-json = "0.4.2"      # only if you need DICOM JSON / XML
+radicom = "0.4.3"
+radicom-network = "0.4.3"   # only if you need DIMSE networking
+radicom-json = "0.4.3"      # only if you need DICOM JSON / XML
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
@@ -106,7 +106,7 @@ Optional features of `radicom`:
 | `render` | The image rendering pipeline (`radicom::render`) |
 
 ```toml
-radicom = { version = "0.4.2", features = ["render"] }
+radicom = { version = "0.4.3", features = ["render"] }
 ```
 
 Anonymization (`radicom::anonymizer`) is always compiled in and needs no feature.
@@ -808,8 +808,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.4.2
-git push origin v0.4.2
+git tag v0.4.3
+git push origin v0.4.3
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -821,6 +821,19 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Behavior changes in 0.4.3
+
+`0.4.3` adds no breaking source change beyond two `ReadOptions` fields
+(`deflated_memory_limit`, `temp_dir`): a literal that names every field must add them, or spread
+`..ReadOptions::default()`.
+
+Behavioral differences to check before upgrading: a deflated body that inflates past the 128 MiB
+budget is parsed from a temp file instead of from memory (about 6 MB resident for a 1 GiB instance)
+— raise `deflated_memory_limit`, or set it to `u64::MAX`, to keep it in memory; a received deflated
+instance takes the same route, with its temp files following `SpoolConfig::dir`; and
+`StoreSink::SpoolToTemp` parses a body that arrived in memory where it is, exactly like
+`StoreSink::Memory`, so no received byte is written to the OS temp directory.
 
 ### Behavior changes in 0.4.2
 

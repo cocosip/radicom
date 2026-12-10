@@ -1,5 +1,50 @@
 # Changelog
 
+## [0.4.3] - 2026-12-10
+
+### Added
+
+- `ReadOptions::deflated_memory_limit` (128 MiB by default) bounds how much of a deflated body is
+  inflated in memory, and `ReadOptions::temp_dir` places the spill. `u64::MAX` as the limit keeps
+  every body in memory, bounded only by `max_inflated_bytes`.
+- `DicomFile::open_dataset_body` parses a bare data-set body (a received C-STORE body, PS3.7 §9.3)
+  with the configured large-value policy, and `open_dataset_body_from` does the same from a handle
+  the caller already opened, so a spool path is opened exactly once.
+- `DicomFile::with_backing` attaches the temp file that backs a dataset's lazy value windows, and
+  `TempFileSpill::path` reports where a spill lives.
+
+### Changed
+
+- A deflated body that inflates past `deflated_memory_limit` is completed in a temp file and parsed
+  through the same lazy value windows an uncompressed file gets: a 1 GiB deflated instance opens in
+  about 6 MB of resident memory instead of about 1 GiB, and only the frames actually touched are
+  read back. The compressed size is a lower bound on the inflated one, so a body already past the
+  limit goes straight to the file.
+- A received deflated instance takes the same route: the wire spool stays attached for a verbatim
+  `save_received`, the decoded body spills, and both temp files follow `SpoolConfig::dir` and are
+  deleted with the instance.
+- The spill is written through a 1 MiB buffer, so it costs about a thousand write syscalls per GiB
+  instead of about sixty-five thousand.
+- `StoreSink::SpoolToTemp` no longer writes a temp file for a body that arrived in memory: it parses
+  that body where it is, exactly like `StoreSink::Memory`. `SpoolToDir` is the only sink that writes
+  a file of its own, and it keeps it, so no received byte reaches the OS temp directory unless the
+  spool directory is unset.
+- An encapsulated-to-encapsulated transcode decodes and encodes one frame at a time, so the native
+  intermediate stays at a single frame instead of the whole image (about 1 GB for a 496-frame 1024²
+  dataset). Stream codecs, unknown syntaxes, a single frame and embedded overlays keep the two-pass
+  path.
+- A non-seekable source past `stream_spool_threshold` spools into `ReadOptions::temp_dir` rather
+  than always into the OS temp directory.
+- `ReadOptions` gained `deflated_memory_limit` and `temp_dir`: a literal that names every field must
+  add them, or spread `..ReadOptions::default()`.
+
+### Fixed
+
+- A spool written by `StoreSink::SpoolToDir` was parsed by re-opening its path after it had been
+  written through a `create_new` handle, which could follow a file swapped into the directory
+  (CORE-17). It is now parsed from the handle that wrote it, and the shared temp-file helper opens
+  read+write so a caller can read back what it wrote.
+
 ## [0.4.2] - 2026-12-08
 
 ### Added
