@@ -1500,6 +1500,7 @@ pub(crate) fn inflate_body_limited<R: Read + Seek>(
     start: u64,
     memory_limit: u64,
     max_output: u64,
+    temp_dir: Option<&std::path::Path>,
 ) -> Result<InflatedBody, Error> {
     source
         .seek(SeekFrom::Start(start))
@@ -1515,7 +1516,7 @@ pub(crate) fn inflate_body_limited<R: Read + Seek>(
     };
     let mut last_error = None;
     for zlib in attempts {
-        match inflate_attempt(source, start, zlib, memory_limit, max_output) {
+        match inflate_attempt(source, start, zlib, memory_limit, max_output, temp_dir) {
             Ok(body) => return Ok(body),
             Err(Failure::Fatal(error)) => return Err(error),
             Err(Failure::Decoder(error)) => last_error = Some(error),
@@ -1540,11 +1541,12 @@ fn inflate_attempt<R: Read + Seek>(
     zlib: bool,
     memory_limit: u64,
     max_output: u64,
+    temp_dir: Option<&std::path::Path>,
 ) -> Result<InflatedBody, Failure> {
     source
         .seek(SeekFrom::Start(start))
         .map_err(Failure::Decoder)?;
-    let mut sink = BodySink::new(memory_limit, max_output);
+    let mut sink = BodySink::new(memory_limit, max_output, temp_dir);
     let mut chunk = [0u8; 16 * 1024];
     {
         let mut decoder = if zlib {
@@ -1585,16 +1587,18 @@ impl<R: Read> Read for Inflater<'_, R> {
 struct BodySink {
     memory_limit: u64,
     max_output: u64,
+    dir: std::path::PathBuf,
     total: u64,
     head: Vec<u8>,
     spill: Option<(std::path::PathBuf, std::fs::File)>,
 }
 
 impl BodySink {
-    fn new(memory_limit: u64, max_output: u64) -> Self {
+    fn new(memory_limit: u64, max_output: u64, temp_dir: Option<&std::path::Path>) -> Self {
         BodySink {
             memory_limit,
             max_output,
+            dir: temp_dir.map_or_else(std::env::temp_dir, std::path::Path::to_path_buf),
             total: 0,
             head: Vec::new(),
             spill: None,
@@ -1609,12 +1613,10 @@ impl BodySink {
             )));
         }
         if self.spill.is_none() && self.total > self.memory_limit {
-            let (path, mut file) = crate::io::temp::create_unique_file(
-                &std::env::temp_dir(),
-                "radicom-inflate",
-                "tmp",
-            )
-            .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
+            let (path, mut file) =
+                crate::io::temp::create_unique_file(&self.dir, "radicom-inflate", "tmp").map_err(
+                    |e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))),
+                )?;
             file.write_all(&self.head)
                 .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
             self.head = Vec::new();
@@ -1727,7 +1729,13 @@ mod tests {
     fn inflate_body_keeps_a_body_within_the_budget_in_memory() {
         let plain = vec![7u8; 64 * 1024];
         let body = raw_deflate(&plain);
-        match inflate_body_limited(&mut Cursor::new(body), 0, 1024 * 1024, 8 * 1024 * 1024) {
+        match inflate_body_limited(
+            &mut Cursor::new(body),
+            0,
+            1024 * 1024,
+            8 * 1024 * 1024,
+            None,
+        ) {
             Ok(InflatedBody::Memory(bytes)) => assert_eq!(bytes, plain),
             Ok(InflatedBody::Spilled(_)) => panic!("a body within the budget stays in memory"),
             Err(error) => panic!("inflate failed: {error}"),
@@ -1738,10 +1746,12 @@ mod tests {
     fn inflate_body_spills_past_the_budget_and_cleans_up() {
         use crate::model::buffer::ByteBuffer;
 
+        let dir = std::env::temp_dir().join(format!("radicom-inflate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let plain = vec![7u8; 64 * 1024];
         let body = raw_deflate(&plain);
         let Ok(InflatedBody::Spilled(spill)) =
-            inflate_body_limited(&mut Cursor::new(body), 0, 1024, 8 * 1024 * 1024)
+            inflate_body_limited(&mut Cursor::new(body), 0, 1024, 8 * 1024 * 1024, Some(&dir))
         else {
             panic!("a body past the budget must spill");
         };
@@ -1749,8 +1759,14 @@ mod tests {
         assert_eq!(&*spill.data().unwrap(), &plain[..]);
         let path = spill.path().to_path_buf();
         assert!(path.exists(), "the spill file holds the decoded bytes");
+        assert_eq!(
+            path.parent(),
+            Some(dir.as_path()),
+            "the spill lands in the requested directory"
+        );
         drop(spill);
         assert!(!path.exists(), "dropping the spill deletes its file");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -1758,7 +1774,7 @@ mod tests {
         let body = raw_deflate(&vec![0u8; 4096]);
         // A generous budget (memory sink) and a tiny one (spill sink).
         for budget in [8 * 1024 * 1024, 1] {
-            let error = inflate_body_limited(&mut Cursor::new(body.clone()), 0, budget, 512)
+            let error = inflate_body_limited(&mut Cursor::new(body.clone()), 0, budget, 512, None)
                 .err()
                 .expect("the cap rejects an oversized body");
             assert!(
@@ -1772,7 +1788,7 @@ mod tests {
     fn a_truncated_body_with_a_tiny_budget_is_a_typed_error() {
         let mut body = raw_deflate(&vec![0u8; 64 * 1024]);
         body.truncate(body.len() / 2);
-        let error = inflate_body_limited(&mut Cursor::new(body), 0, 1, 8 * 1024 * 1024)
+        let error = inflate_body_limited(&mut Cursor::new(body), 0, 1, 8 * 1024 * 1024, None)
             .err()
             .expect("a truncated stream errors");
         assert!(error.to_string().contains("deflate"), "{error}");

@@ -137,6 +137,10 @@ pub struct ReadOptions {
     /// keeps a deflated body fully in memory (bounded only by
     /// [`Self::max_inflated_bytes`]) and never touches the temp directory.
     pub deflated_memory_limit: u64,
+    /// Directory for the temp file a deflated body spills into (`None` = the OS
+    /// temp directory). Point it at the volume that holds huge instances so the
+    /// spill does not surprise a small system volume.
+    pub temp_dir: Option<PathBuf>,
 }
 
 impl Default for ReadOptions {
@@ -148,6 +152,7 @@ impl Default for ReadOptions {
             stream_spool_threshold: 8 * 1024 * 1024,
             max_inflated_bytes: crate::io::reader::DEFAULT_MAX_INFLATED_BYTES,
             deflated_memory_limit: 128 * 1024 * 1024,
+            temp_dir: None,
         }
     }
 }
@@ -360,6 +365,7 @@ impl DicomFile {
                 dataset_offset,
                 deflate_budget(options, file_len - dataset_offset),
                 options.max_inflated_bytes,
+                options.temp_dir.as_deref(),
             )? {
                 crate::io::reader::InflatedBody::Memory(plain) => {
                     let (dataset, outcome) = parse_inflated(plain, &syntax, options, stop, true)?;
@@ -440,6 +446,7 @@ impl DicomFile {
                 0,
                 deflate_budget(options, len),
                 options.max_inflated_bytes,
+                options.temp_dir.as_deref(),
             )? {
                 crate::io::reader::InflatedBody::Memory(plain) => {
                     let (dataset, _) = parse_inflated(plain, &syntax, options, None, false)?;
@@ -932,6 +939,7 @@ fn parse_dataset_with(
             0,
             deflate_budget(options, bytes.len() as u64),
             options.max_inflated_bytes,
+            options.temp_dir.as_deref(),
         )? {
             crate::io::reader::InflatedBody::Memory(plain) => {
                 let (dataset, outcome) = parse_inflated(plain, syntax, options, None, true)?;

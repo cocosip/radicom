@@ -153,7 +153,7 @@ impl StoreSink {
                 // point into the stored file, not into a spool that is deleted
                 // when the message ends.
                 let path = move_spooled_file(spool, dir)?;
-                let options = body_read_options(fallback, max_materialized_length);
+                let options = body_read_options(fallback, max_materialized_length, path.parent());
                 let parsed = match decode_spooled_file(&path, syntax, &options) {
                     Ok(parsed) => parsed,
                     Err(error) => {
@@ -316,10 +316,16 @@ fn move_spooled_file(
 ///
 /// The spool cap doubles as the deflated-inflation cap, and text that carries no
 /// (0008,0005) decodes with `fallback` (H1). The default large-value policy
-/// keeps values as windows instead of copies.
-fn body_read_options(fallback: Option<&str>, max_materialized_length: u64) -> ReadOptions {
+/// keeps values as windows instead of copies, and `temp_dir` keeps a deflated
+/// spill on the volume the operator configured for received spools.
+fn body_read_options(
+    fallback: Option<&str>,
+    max_materialized_length: u64,
+    temp_dir: Option<&Path>,
+) -> ReadOptions {
     let options = ReadOptions {
         max_inflated_bytes: max_materialized_length,
+        temp_dir: temp_dir.map(Path::to_path_buf),
         ..ReadOptions::default()
     };
     match fallback
@@ -361,7 +367,7 @@ fn file_from_spooled_file(
     fallback: Option<&str>,
     max_materialized_length: u64,
 ) -> Result<DicomFile> {
-    let options = body_read_options(fallback, max_materialized_length);
+    let options = body_read_options(fallback, max_materialized_length, spool.path().parent());
     let (dataset, backing) = decode_spooled_file(spool.path(), syntax, &options)?;
     // The wire body stays reachable for a verbatim `save_received`; when a
     // deflated body had to be decompressed, the value windows read from that
@@ -395,7 +401,7 @@ fn write_and_parse(
     // Parse the spool file that was just written instead of the in-memory copy:
     // the windows read from it, and a deflated body is decompressed under the
     // same budget as any other spooled instance.
-    let options = body_read_options(fallback, max_materialized_length);
+    let options = body_read_options(fallback, max_materialized_length, path.parent());
     match decode_spooled_file(path, syntax, &options) {
         Ok((dataset, backing)) => Ok(match backing {
             Some(backing) => DicomFile::from_dataset(dataset).with_backing(backing),
@@ -842,7 +848,7 @@ mod tests {
 
         let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
         let bytes = dataset_bytes(&syntax);
-        let options = body_read_options(None, 1 << 20);
+        let options = body_read_options(None, 1 << 20, None);
         let plain = dir.join("plain.dcm");
         std::fs::write(&plain, &bytes).unwrap();
         let (dataset, backing) = decode_spooled_file(&plain, &syntax, &options).unwrap();
@@ -880,7 +886,7 @@ mod tests {
         // decoding a bad file is a typed IO error, not a panic
         let bad = dir.join("bad.dcm");
         std::fs::write(&bad, malformed).unwrap();
-        match decode_spooled_file(&bad, &syntax, &body_read_options(None, 1 << 20)) {
+        match decode_spooled_file(&bad, &syntax, &body_read_options(None, 1 << 20, None)) {
             Err(NetworkError::Io(error)) => {
                 assert_eq!(error.kind(), std::io::ErrorKind::InvalidData)
             }
@@ -922,22 +928,16 @@ mod tests {
         encoder.write_all(&plain).unwrap();
         let compressed = encoder.finish().unwrap();
 
-        let path = std::env::temp_dir().join(format!(
-            "radicom-deflate-spool-{}-{}.dcm",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // The operator's spool directory, which the spill must follow.
+        let dir =
+            std::env::temp_dir().join(format!("radicom-deflate-spool-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("body.dcm");
         std::fs::write(&path, &compressed).unwrap();
 
         let deflated = syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone();
-        let options = ReadOptions {
-            deflated_memory_limit: 1024,
-            max_inflated_bytes: 8 << 20,
-            ..ReadOptions::default()
-        };
+        let mut options = body_read_options(None, 8 << 20, Some(&dir));
+        options.deflated_memory_limit = 1024;
         let (dataset, backing) = decode_spooled_file(&path, &deflated, &options).unwrap();
         let backing = backing.expect("the inflated body spilled to a temp file");
         assert_eq!(
@@ -959,11 +959,16 @@ mod tests {
 
         let spill_path = backing.path().to_path_buf();
         assert!(spill_path.exists());
+        assert_eq!(
+            spill_path.parent(),
+            Some(dir.as_path()),
+            "the spill follows the configured spool directory"
+        );
         // The windows hold their own handle, so they must go first on Windows.
         drop(dataset);
         drop(backing);
         assert!(!spill_path.exists(), "the spill is deleted with its owner");
-        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

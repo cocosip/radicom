@@ -278,7 +278,8 @@ at a bytes-written budget rather than trusting the compressed size. The decoded 
 up to `ReadOptions::deflated_memory_limit` (128 MiB): past it the decode finishes in a temp file that owns
 the value windows, so a large deflated instance is parsed with the same lazy per-value reads an
 uncompressed file gets instead of holding its whole decompressed size. The compressed size is a lower
-bound on the inflated one, so a body already past the limit goes straight to the file. An item whose
+bound on the inflated one, so a body already past the limit goes straight to the file, and
+`ReadOptions::temp_dir` places that file (default the OS temp directory). An item whose
 `ItemLength` ends in the middle of a value ends that item at its declared end (the next item's header is
 kept), and one whose header is cut by the item boundary keeps the following element instead of consuming
 it.
@@ -580,8 +581,11 @@ identical, so command goldens and existing callers are unaffected.
   the same lazy value windows a file gets, and its deflated form is decompressed under
   `ReadOptions::deflated_memory_limit`, so a large instance costs a temp file plus the frames actually read
   instead of its whole decompressed size in RAM (`DicomFile::open_dataset_body` returns the spill that backs
-  those windows); the wire spool stays attached for a verbatim `save_received`. A body materialised outside
-  that pipeline (a client-side response) is inflated under `ReadOptions::max_inflated_bytes` instead.
+  those windows); the wire spool stays attached for a verbatim `save_received`. Both temp files live in
+  `SpoolConfig::dir` (default the OS temp directory) and are deleted when the instance drops, after the
+  provider is done with it: the value windows read from them, so neither may be removed at receive time. A
+  body materialised outside that pipeline (a client-side response) is inflated under
+  `ReadOptions::max_inflated_bytes` instead.
   Blocking file reads and parsing run on the blocking pool. A dataset that cannot be decoded is answered
   `0xC000` (Unable to process), distinct from a resource shortfall (`0xA700`); this holds for the reverse
   C-STORE path too, which answers the command even though the dataset never became a request, instead of
