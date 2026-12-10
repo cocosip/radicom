@@ -74,9 +74,10 @@ async fn main() {
         per_store_bytes as f64 / (1024.0 * 1024.0)
     );
 
-    // Two rows: the shipped default (`Memory`) and the on-disk `SpoolToTemp`
-    // alternative, so the reported numbers include the production default
-    // rather than only the fast non-default path.
+    // Two rows: the shipped default (`Memory`, which adopts a spooled body and
+    // deletes it later) and `SpoolToDir`, which publishes every instance to
+    // disk. `SpoolToTemp` measures the same as `Memory`, so it is not a separate
+    // row.
     run_case(
         "default_memory",
         StoreSink::default(),
@@ -84,13 +85,15 @@ async fn main() {
         per_store_bytes,
     )
     .await;
+    let dir = std::env::temp_dir().join(format!("radicom-bench-store-{}", std::process::id()));
     run_case(
-        "spool_to_temp",
-        StoreSink::SpoolToTemp,
+        "spool_to_dir",
+        StoreSink::SpoolToDir(dir.clone()),
         &file,
         per_store_bytes,
     )
     .await;
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 async fn run_case(label: &str, sink: StoreSink, file: &DicomFile, per_store_bytes: u64) {

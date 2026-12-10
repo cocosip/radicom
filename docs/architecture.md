@@ -284,6 +284,11 @@ bound on the inflated one, so a body already past the limit goes straight to the
 kept), and one whose header is cut by the item boundary keeps the following element instead of consuming
 it.
 
+The budget trades resident memory, not open latency: on this hardware a 1 GiB inflated body opens in about
+2.4 s whether it stays in memory or goes through the temp file, because one sequential write is small next
+to the decode and the window reads hit the page cache. A deployment that cannot spare the disk (or must
+keep PHI on one volume) raises `deflated_memory_limit` instead; `u64::MAX` keeps every body in RAM.
+
 Every temp file a read creates is deleted with the parsed instance (and removed on the error path too), so
 a crash cannot leave a half-written one under a name a scanner would pick up:
 

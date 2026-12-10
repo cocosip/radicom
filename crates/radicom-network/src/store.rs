@@ -4,7 +4,9 @@
 //! fo-dicom `DicomService.CreateCStoreReceiveStream`) and parses that file into
 //! a [`DicomFile`] only once the last fragment arrived. The parsed dataset owns
 //! that temp file for both [`StoreSink::Memory`] and [`StoreSink::SpoolToTemp`];
-//! [`StoreSink::SpoolToDir`] moves the spool under the configured directory.
+//! [`StoreSink::SpoolToDir`] moves the spool under the configured directory. A
+//! body that arrives below the spool threshold stays in memory and is parsed
+//! there: no sink writes it to a temp file.
 //!
 //! **Ceiling:** the *receive* phase is bounded by the PDU size
 //! ([`crate::assembler::SpoolConfig`]) instead of the instance size. Spool sinks
@@ -33,7 +35,13 @@ use std::sync::Arc;
 #[derive(Debug, Clone, Default)]
 pub enum StoreSink {
     /// Spool to a temporary file that is removed once the instance is done
-    /// with. Kept for callers that want an on-disk artifact during processing.
+    /// with.
+    ///
+    /// A body that arrived spooled already is adopted, exactly as
+    /// [`Self::Memory`] does; a body that arrived in memory is parsed from that
+    /// memory and writes no file at all, so this variant no longer differs from
+    /// [`Self::Memory`]. It is kept for callers that name it explicitly, and
+    /// never places the bytes outside the spool directory.
     SpoolToTemp,
     /// Spool into a named directory, keeping the file afterwards.
     SpoolToDir(PathBuf),
@@ -49,30 +57,12 @@ pub struct ReceivedInstance {
     pub file: DicomFile,
     /// The spooled file, when the sink kept it (only [`StoreSink::SpoolToDir`]).
     pub path: Option<PathBuf>,
-    /// A temporary spool file that must not outlive the instance
-    /// ([`StoreSink::SpoolToTemp`]). Drop-only: it is never read.
-    #[allow(dead_code)]
-    temp: Option<TempSpool>,
 }
 
 impl ReceivedInstance {
     /// An instance that owns no spool file.
     pub fn from_file(file: DicomFile) -> Self {
-        ReceivedInstance {
-            file,
-            path: None,
-            temp: None,
-        }
-    }
-}
-
-/// Removes its spool file on drop, so no code path can leak it.
-#[derive(Debug)]
-struct TempSpool(PathBuf);
-
-impl Drop for TempSpool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        ReceivedInstance { file, path: None }
     }
 }
 
@@ -141,11 +131,7 @@ impl StoreSink {
                 let file =
                     file_from_spooled_file(spool, syntax, fallback, max_materialized_length)?;
                 spool.keep();
-                Ok(ReceivedInstance {
-                    file,
-                    path: None,
-                    temp: None,
-                })
+                Ok(ReceivedInstance { file, path: None })
             }
             StoreSink::SpoolToDir(dir) => {
                 // Publish the complete spool by moving it, then parse the file
@@ -171,7 +157,6 @@ impl StoreSink {
                 Ok(ReceivedInstance {
                     file,
                     path: Some(path),
-                    temp: None,
                 })
             }
         }
@@ -210,7 +195,10 @@ impl StoreSink {
         max_materialized_length: u64,
     ) -> Result<ReceivedInstance> {
         match self {
-            StoreSink::Memory => {
+            // A body that is already in memory needs no file: both sinks parse
+            // the bytes they were given, and `SpoolToDir` is the only one that
+            // produces an artifact (it keeps it).
+            StoreSink::Memory | StoreSink::SpoolToTemp => {
                 // PS3.7 §9.3: the dataset is encoded in the negotiated transfer
                 // syntax and carries no file meta, so it must be parsed *with*
                 // that syntax instead of being sniffed (NET-24)
@@ -219,37 +207,12 @@ impl StoreSink {
                     dataset,
                 )))
             }
-            StoreSink::SpoolToTemp => {
-                // `create_unique_file` is `create_new` + a random name + 0600 on
-                // Unix, so a symlink planted in the shared temp directory is
-                // never followed and the spooled PHI is not world-readable
-                // (CORE-17, the same rule the FileWindow spill uses).
-                let (path, file) =
-                    create_unique_file(&std::env::temp_dir(), "radicom-store", "dcm")
-                        .map_err(NetworkError::Io)?;
-                // the guard removes the file on every error path below
-                let temp = TempSpool(path.clone());
-                let file = write_and_parse(
-                    &path,
-                    file,
-                    bytes,
-                    syntax,
-                    fallback,
-                    max_materialized_length,
-                )?;
-                // the instance's value windows read from that spool file, so the
-                // guard deletes it only after the instance (and its windows)
-                // drop
-                Ok(ReceivedInstance {
-                    file,
-                    path: None,
-                    temp: Some(temp),
-                })
-            }
             StoreSink::SpoolToDir(dir) => {
                 std::fs::create_dir_all(dir).map_err(NetworkError::Io)?;
-                // same rule: a random name plus `create_new` under the operator's
-                // directory, so a planted path cannot be followed
+                // `create_unique_file` is `create_new` + a random name + 0600 on
+                // Unix, so a symlink planted in the destination directory is
+                // never followed and the spooled PHI is not world-readable
+                // (CORE-17, the same rule the FileWindow spill uses).
                 let (path, file) =
                     create_unique_file(dir, "radicom-store", "dcm").map_err(NetworkError::Io)?;
                 write_and_parse(
@@ -263,7 +226,6 @@ impl StoreSink {
                 .map(|file| ReceivedInstance {
                     file,
                     path: Some(path),
-                    temp: None,
                 })
             }
         }
@@ -682,29 +644,23 @@ mod tests {
     }
 
     #[test]
-    fn spool_to_temp_removes_its_file_with_the_instance() {
+    fn an_in_memory_body_parses_without_a_temp_file() {
         let syntax = syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone();
         let bytes = dataset_bytes(&syntax);
-        let instance = StoreSink::SpoolToTemp.materialize(&bytes, &syntax).unwrap();
-        assert_eq!(
-            instance
-                .file
-                .dataset
-                .get_str(Tag::SOP_INSTANCE_UID)
-                .unwrap(),
-            "1.2.3.4.5"
-        );
-        assert!(
-            instance.path.is_none(),
-            "temporary spool files are not reported"
-        );
-        let spooled = instance.temp.as_ref().expect("a temp spool file").0.clone();
-        assert!(spooled.exists(), "the instance was spooled to disk");
-        drop(instance);
-        assert!(
-            !spooled.exists(),
-            "the temp spool file must not outlive the instance"
-        );
+        // Both disk-less sinks parse the bytes they were given: no file is
+        // written, so there is nothing to place in a temp directory or clean up.
+        for sink in [StoreSink::Memory, StoreSink::SpoolToTemp] {
+            let instance = sink.materialize(&bytes, &syntax).unwrap();
+            assert_eq!(
+                instance
+                    .file
+                    .dataset
+                    .get_str(Tag::SOP_INSTANCE_UID)
+                    .unwrap(),
+                "1.2.3.4.5"
+            );
+            assert!(instance.path.is_none(), "no file is kept");
+        }
     }
 
     #[test]
@@ -755,17 +711,15 @@ mod tests {
         // PHI landed world-readable. It now goes through the same
         // `create_unique_file` helper as the FileWindow spill.
         let syntax = syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone();
-        let bytes = dataset_bytes(&syntax);
-
-        let first = StoreSink::SpoolToTemp.materialize(&bytes, &syntax).unwrap();
-        let first_path = first.temp.as_ref().expect("a temp spool file").0.clone();
+        let (body, dir) = spilled_body(&syntax, "private");
+        let first_path = body.spool().expect("the body spilled").path().to_path_buf();
         let name = first_path
             .file_name()
             .unwrap()
             .to_string_lossy()
             .to_string();
         assert!(
-            name.starts_with("radicom-store-") && name.ends_with(".dcm"),
+            name.starts_with("radicom-recv-") && name.ends_with(".dcm"),
             "unexpected spool name {name}"
         );
 
@@ -776,12 +730,18 @@ mod tests {
             assert_eq!(mode, 0o600, "spooled PHI must not be world-readable");
         }
 
-        let second = StoreSink::SpoolToTemp.materialize(&bytes, &syntax).unwrap();
-        let second_path = second.temp.as_ref().unwrap().0.clone();
+        let (other, other_dir) = spilled_body(&syntax, "private-second");
+        let second_path = other
+            .spool()
+            .expect("the body spilled")
+            .path()
+            .to_path_buf();
         assert_ne!(
             first_path, second_path,
             "two spools must never share a path"
         );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&other_dir).ok();
     }
 
     #[test]
