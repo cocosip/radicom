@@ -51,7 +51,6 @@ impl OverlayData {
 
     /// Embedded overlays are extracted across their original frame range
     /// during transcoding.
-    #[cfg(feature = "render")]
     pub(crate) fn has_embedded(ds: &Dataset) -> bool {
         OVERLAY_GROUPS.clone().step_by(2).any(|group| {
             ds.contains(&Tag::new(group, 0x0010))

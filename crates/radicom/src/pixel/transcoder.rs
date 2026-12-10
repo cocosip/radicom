@@ -13,7 +13,6 @@ use crate::model::transfer_syntax::TransferSyntax;
 use crate::model::vr::Vr;
 use crate::pixel::codec::{codec_registry, Codec, CodecParams};
 use crate::pixel::overlay::extract_overlays;
-#[cfg(feature = "render")]
 use crate::pixel::overlay::OverlayData;
 use crate::pixel::{PixelData, PixelDataRef, PixelDataVrMode, PIXEL_DATA};
 use std::sync::Arc;
@@ -129,7 +128,10 @@ impl Transcoder {
             }
             (true, false) => self.decode_to_uncompressed(&source)?,
             (false, true) => self.encode_dataset(&source)?,
-            (true, true) => self.encode_dataset(&self.decode_to_uncompressed(&source)?)?,
+            (true, true) => match self.decode_encode_fused(&source)? {
+                Some(out) => out,
+                None => self.encode_dataset(&self.decode_to_uncompressed(&source)?)?,
+            },
         };
         out.set_transfer_syntax(self.to.clone());
         // (7FE0,0001)/(7FE0,0002) describe the *original* fragment layout, and
@@ -187,7 +189,12 @@ impl Transcoder {
     }
 
     /// Decodes one frame and retains the pixel metadata supplied by the codec.
-    #[cfg(feature = "render")]
+    ///
+    /// The renderer uses this to decode one frame at a time, and the fused
+    /// encapsulated→encapsulated transcode uses it to keep the native
+    /// intermediate at a single frame. `None` means the source cannot be split
+    /// per frame: a stream codec (e.g. MPEG), an unknown syntax, a single frame,
+    /// or an embedded overlay. Callers keep their whole-image path then.
     pub(crate) fn decode_frame_dataset(
         &self,
         ds: &Dataset,
@@ -313,6 +320,53 @@ impl Transcoder {
             .unwrap_or_else(|| codec.default_params());
         codec.decode(&src, &mut dst, &params)?;
         Ok(decoded)
+    }
+
+    /// Encapsulated→encapsulated transcode that decodes one frame at a time.
+    ///
+    /// The two-pass path (`decode_to_uncompressed` then `encode_dataset`) builds
+    /// the whole native image (`frames × frame_size`) and encodes it again, so
+    /// its peak grows with the frame count: a 496-frame 1024² image needs
+    /// ~1 GB just for the intermediate. Feeding the target codec one decoded
+    /// frame per call keeps that intermediate at a single frame; codecs already
+    /// append to an existing `dst`, so the codec side is unchanged.
+    ///
+    /// `None` means the source cannot be split per frame, so the caller keeps
+    /// the two-pass path.
+    fn decode_encode_fused(&self, ds: &Dataset) -> Result<Option<Dataset>, Error> {
+        let Some(first) = self.decode_frame_dataset(ds, 0)? else {
+            return Ok(None);
+        };
+        let frames = PixelDataRef::from_dataset(ds)?.number_of_frames();
+        // Frame 0 supplies the decoded metadata the target encoder reads, but it
+        // carries only its own per-frame functional group. The two-pass path
+        // keeps the source's whole group sequence, so restore it here too.
+        let mut encoded = first.clone_excluding(&[PIXEL_DATA, Tag::NUMBER_OF_FRAMES]);
+        if let Some(groups) = ds.try_get_sequence(&Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE) {
+            let groups = groups.items().to_vec();
+            let target = encoded.insert_sequence(Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE);
+            for group in groups {
+                target.push(group);
+            }
+        }
+        encoded.set_transfer_syntax(self.to.clone());
+        let to_codec = codec_registry().get_codec(&self.to)?;
+        let params = self
+            .out_params
+            .clone()
+            .unwrap_or_else(|| to_codec.default_params());
+        {
+            let mut dst =
+                PixelData::create_new_with_vr_mode(&mut encoded, self.pixel_data_write_mode)?;
+            to_codec.encode(&PixelDataRef::from_dataset(&first)?, &mut dst, &params)?;
+            for frame in 1..frames {
+                let Some(decoded) = self.decode_frame_dataset(ds, frame)? else {
+                    return Ok(None);
+                };
+                to_codec.encode(&PixelDataRef::from_dataset(&decoded)?, &mut dst, &params)?;
+            }
+        }
+        Ok(Some(encoded))
     }
 
     /// PS3.5 §8.2 read rules (go-dicom `validatePixelDataReadVR`): encapsulated
@@ -625,6 +679,153 @@ mod tests {
         }
         crate::pixel::codec::reset_codec_registry();
     }
+
+    /// How many frames each source `decode` call was handed.
+    static DECODED_FRAME_COUNTS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+    /// Source codec that records the decode granularity and passes frames
+    /// through unchanged, so the target codec below still transforms them.
+    struct RecordingCodec {
+        syntax: &'static TransferSyntax,
+    }
+
+    impl Codec for RecordingCodec {
+        fn name(&self) -> &str {
+            self.syntax.name()
+        }
+        fn transfer_syntax(&self) -> &'static TransferSyntax {
+            self.syntax
+        }
+        fn encode(
+            &self,
+            _: &PixelDataRef<'_>,
+            _: &mut PixelData<'_>,
+            _: &CodecParams,
+        ) -> Result<(), Error> {
+            unreachable!("the recording codec is only ever a source")
+        }
+        fn decode(
+            &self,
+            src: &PixelDataRef<'_>,
+            dst: &mut PixelData<'_>,
+            _: &CodecParams,
+        ) -> Result<(), Error> {
+            DECODED_FRAME_COUNTS
+                .lock()
+                .expect("frame count log")
+                .push(src.number_of_frames());
+            for i in 0..src.number_of_frames() {
+                let frame = src.get_frame(i)?;
+                dst.add_frame(frame.data()?)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// JPEG 2000 sources use [`RecordingCodec`]; RLE targets use the XOR
+    /// [`MockCodec`].
+    struct RecordingRegistry;
+
+    impl CodecRegistry for RecordingRegistry {
+        fn has_codec(&self, syntax: &TransferSyntax) -> bool {
+            [
+                syntaxes::JPEG_2000_LOSSLESS.uid(),
+                syntaxes::RLE_LOSSLESS.uid(),
+            ]
+            .contains(&syntax.uid())
+        }
+        fn can_transcode(&self, from: &TransferSyntax, to: &TransferSyntax) -> bool {
+            (!from.is_encapsulated() || self.has_codec(from))
+                && (!to.is_encapsulated() || self.has_codec(to))
+        }
+        fn get_codec(&self, syntax: &TransferSyntax) -> Result<Arc<dyn Codec>, Error> {
+            if syntax.uid() == syntaxes::RLE_LOSSLESS.uid() {
+                return Ok(Arc::new(MockCodec {
+                    syntax: &syntaxes::RLE_LOSSLESS,
+                }));
+            }
+            if syntax.uid() == syntaxes::JPEG_2000_LOSSLESS.uid() {
+                return Ok(Arc::new(RecordingCodec {
+                    syntax: &syntaxes::JPEG_2000_LOSSLESS,
+                }));
+            }
+            Err(Error::Codec(CodecError::NotRegistered(
+                syntax.uid().to_string(),
+            )))
+        }
+    }
+
+    /// Three 2×2 8-bit frames, so every fragment is exactly one frame.
+    fn compressed_frames(frames: &[&[u8]]) -> Dataset {
+        let mut ds = dataset(8, 2, 2);
+        ds.set_transfer_syntax(syntaxes::JPEG_2000_LOSSLESS.clone());
+        let mut pixel = PixelData::create_new(&mut ds).unwrap();
+        for frame in frames {
+            pixel.add_frame(frame).unwrap();
+        }
+        ds
+    }
+
+    #[test]
+    fn compressed_to_compressed_decodes_one_frame_at_a_time_and_matches_two_pass() {
+        let _guard = crate::pixel::codec::lock_registry();
+        set_codec_registry(Arc::new(RecordingRegistry));
+        let mut source = compressed_frames(&[&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]]);
+        {
+            let groups = source.insert_sequence(Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE);
+            for center in ["100", "200", "300"] {
+                let mut group = Dataset::new();
+                group.insert_str(Tag::WINDOW_CENTER, Vr::Ds, center);
+                groups.push(group);
+            }
+        }
+        let tr = Transcoder::new(
+            source.transfer_syntax(),
+            syntaxes::RLE_LOSSLESS.clone(),
+            None,
+            None,
+        );
+
+        // The two-pass composition the fused branch replaced: decode the whole
+        // image, then encode it.
+        DECODED_FRAME_COUNTS.lock().unwrap().clear();
+        let two_pass = tr
+            .encode_dataset(&tr.decode_to_uncompressed(&source).unwrap())
+            .unwrap();
+        assert_eq!(*DECODED_FRAME_COUNTS.lock().unwrap(), vec![3]);
+
+        DECODED_FRAME_COUNTS.lock().unwrap().clear();
+        let fused = tr.transcode_dataset(&source).unwrap();
+        assert_eq!(
+            *DECODED_FRAME_COUNTS.lock().unwrap(),
+            vec![1, 1, 1],
+            "the fused path hands the source codec one frame per call"
+        );
+
+        // Identical bytes and metadata, including the restored per-frame groups.
+        assert_eq!(fused, two_pass);
+        assert_eq!(
+            frames_of(&fused),
+            vec![
+                vec![0xFE, 0xFD, 0xFC, 0xFB],
+                vec![0xFA, 0xF9, 0xF8, 0xF7],
+                vec![0xF6, 0xF5, 0xF4, 0xF3],
+            ]
+        );
+        assert_eq!(
+            fused
+                .try_get_sequence(&Tag::PER_FRAME_FUNCTIONAL_GROUPS_SEQUENCE)
+                .map(|groups| groups.items().len()),
+            Some(3)
+        );
+
+        // A single frame has nothing to fuse, so the two-pass path still runs.
+        let single = compressed_frames(&[&[1, 2, 3, 4]]);
+        let out = tr.transcode_dataset(&single).unwrap();
+        assert_eq!(frames_of(&out), vec![vec![0xFE, 0xFD, 0xFC, 0xFB]]);
+        crate::pixel::codec::reset_codec_registry();
+    }
+
     #[test]
     #[cfg(feature = "render")]
     fn render_one_compressed_frame_does_not_read_its_neighbour() {

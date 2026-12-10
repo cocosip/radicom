@@ -351,6 +351,12 @@ Changing it breaks `radicom-codecs`.
   are the frozen boundary that `radicom-codecs` implements.
 - `Transcoder` selects a codec from the registry by transfer syntax. When none is registered it returns
   `Error::Codec`; it must **never fall back to pretending success**.
+- An encapsulated→encapsulated transcode decodes one frame at a time and appends it to the target
+  codec, so the native intermediate is a single frame instead of the whole image (a 496-frame 1024²
+  image would otherwise materialise ~1 GB before encoding). A source whose frames cannot stand alone —
+  a stream codec (MPEG-*), an unknown syntax, a single frame, or an embedded overlay — keeps the
+  whole-image path. Both paths write the same bytes, including the source's whole per-frame
+  functional group sequence.
 - Frame-size math must handle 1-bit packing, YBR 4:2:2 and 4:2:0 chroma subsampling, and multi-frame
   slicing. Single-bit samples pack **continuously** across row boundaries (PS3.5 Annex D), so one frame
   is `ceil(rows * columns * samples / 8)` bytes — not `rows * ceil(columns / 8)`. Multi-frame 1-bit data
