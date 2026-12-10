@@ -576,12 +576,16 @@ identical, so command goldens and existing callers are unaffected.
 - Reverse C-STORE on a C-GET association requires role selection; register a handler with
   `with_reverse_store_handler` or `collect_reverse_stores` and declare its storage SOP classes.
   C-MOVE delivers C-STORE on a separate association to the configured destination AE.
-- Received bodies obey configured limits even below the spool threshold; the spool pipeline inflates a
-  deflated body under the same limit, and a body materialised outside that pipeline (a client-side response)
-  is inflated under `ReadOptions::max_inflated_bytes` instead. Blocking file reads and parsing run on the
-  blocking pool. A dataset that cannot be decoded is answered `0xC000` (Unable to process), distinct from a
-  resource shortfall (`0xA700`); this holds for the reverse C-STORE path too, which answers the command
-  even though the dataset never became a request, instead of dropping the association.
+- Received bodies obey configured limits even below the spool threshold. A spooled body is parsed through
+  the same lazy value windows a file gets, and its deflated form is decompressed under
+  `ReadOptions::deflated_memory_limit`, so a large instance costs a temp file plus the frames actually read
+  instead of its whole decompressed size in RAM (`DicomFile::open_dataset_body` returns the spill that backs
+  those windows); the wire spool stays attached for a verbatim `save_received`. A body materialised outside
+  that pipeline (a client-side response) is inflated under `ReadOptions::max_inflated_bytes` instead.
+  Blocking file reads and parsing run on the blocking pool. A dataset that cannot be decoded is answered
+  `0xC000` (Unable to process), distinct from a resource shortfall (`0xA700`); this holds for the reverse
+  C-STORE path too, which answers the command even though the dataset never became a request, instead of
+  dropping the association.
 - Sub-operation counters must be populated from the actual results. Returning a defaulted summary makes a
   failed C-MOVE report success.
 - `max_clients` must actually be enforced (a semaphore or equivalent); a config field that no code path

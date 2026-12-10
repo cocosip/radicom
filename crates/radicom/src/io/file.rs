@@ -183,15 +183,19 @@ pub struct DicomFile {
     preamble: [u8; 128],
     /// Identity of the source, used in error context.
     source: Option<PathBuf>,
-    /// Owns the temporary file a stream was spooled into (M2). It must outlive
-    /// the dataset's value windows, which the field order guarantees: `dataset`
-    /// (and its windows) drops first, then this deletes the file.
+    /// Owns the received wire body: a bare dataset spool that
+    /// [`Self::save_received`] copies verbatim. See
+    /// [`Self::from_dataset_with_spool`].
     spooled: Option<Arc<crate::model::buffer::TempFileSpill>>,
-    /// True when `spooled` holds a bare dataset (no preamble, no file meta), as
-    /// built by [`Self::from_dataset_with_spool`]. A spool from
-    /// [`Self::from_reader`] holds the whole input file instead, so the bytes
-    /// cannot be copied behind a freshly written prefix.
+    /// True when `spooled` holds a bare dataset (no preamble, no file meta).
     spooled_dataset: bool,
+    /// Owns the temporary file that backs the dataset's lazy value windows when
+    /// they do not read from the opened file: a stream spooled by
+    /// [`Self::from_reader`], or a deflated body decompressed to disk. It must
+    /// outlive the windows, which the field order guarantees: `dataset` (and its
+    /// windows) drops first, then this deletes the file. It is never a
+    /// [`Self::save_received`] source.
+    backing: Option<Arc<crate::model::buffer::TempFileSpill>>,
 }
 
 impl DicomFile {
@@ -211,6 +215,7 @@ impl DicomFile {
             source: None,
             spooled: None,
             spooled_dataset: false,
+            backing: None,
         }
     }
 
@@ -229,6 +234,17 @@ impl DicomFile {
         file.spooled = Some(spooled);
         file.spooled_dataset = true;
         file
+    }
+
+    /// Attaches `backing` as the temp file that holds this dataset's lazy value
+    /// windows (a deflated body decompressed to disk, or a spooled stream).
+    ///
+    /// The file is deleted with this one, so it must stay alive as long as any
+    /// value window does. It is not the received wire body: [`Self::save_received`]
+    /// still needs a spool from [`Self::from_dataset_with_spool`].
+    pub fn with_backing(mut self, backing: Arc<crate::model::buffer::TempFileSpill>) -> Self {
+        self.backing = Some(backing);
+        self
     }
 
     /// True when the owned spool holds a bare dataset (see
@@ -346,7 +362,7 @@ impl DicomFile {
                 options.max_inflated_bytes,
             )? {
                 crate::io::reader::InflatedBody::Memory(plain) => {
-                    let (dataset, outcome) = parse_inflated(plain, &syntax, options, stop)?;
+                    let (dataset, outcome) = parse_inflated(plain, &syntax, options, stop, true)?;
                     (dataset, outcome, None)
                 }
                 crate::io::reader::InflatedBody::Spilled(spill) => {
@@ -354,13 +370,13 @@ impl DicomFile {
                     let handle = std::fs::File::open(&spill_path)
                         .map_err(|e| file_err(&spill_path, "open", e))?;
                     let (dataset, outcome) =
-                        parse_windowed_body(handle, 0, &syntax, options, stop, &spill_path)?;
+                        parse_windowed_body(handle, 0, &syntax, options, stop, &spill_path, true)?;
                     (dataset, outcome, Some(spill))
                 }
             }
         } else {
             let (dataset, outcome) =
-                parse_windowed_body(file, dataset_offset, &syntax, options, stop, path)?;
+                parse_windowed_body(file, dataset_offset, &syntax, options, stop, path, true)?;
             (dataset, outcome, None)
         };
 
@@ -381,8 +397,9 @@ impl DicomFile {
             is_partial: outcome != crate::io::reader::ReadOutcome::Success,
             preamble,
             source: Some(path.to_path_buf()),
-            spooled: spilled,
+            spooled: None,
             spooled_dataset: false,
+            backing: spilled,
         })
     }
 
@@ -392,6 +409,54 @@ impl DicomFile {
     /// matters for the C-STORE sink that already holds the dataset in memory.
     pub fn from_bytes(bytes: &[u8], options: &ReadOptions) -> Result<Self, Error> {
         Self::parse_raw(bytes, options)
+    }
+
+    /// Parses a bare data set body that starts at the beginning of `path`.
+    ///
+    /// A received C-STORE body carries no preamble and no file meta (PS3.7
+    /// §9.3), so it cannot go through [`Self::open_with_options`]. Values are
+    /// read with the configured large-value policy, and a truncated body is a
+    /// typed error rather than a partial instance.
+    ///
+    /// Returns the dataset plus, when a deflated body had to be decompressed into
+    /// a temp file, the spill that backs its windows: keep it alive with the
+    /// dataset via [`Self::from_dataset_with_spool`] or [`Self::with_backing`].
+    /// Without a spill the caller keeps `path` alive, because the windows read
+    /// from it.
+    pub fn open_dataset_body(
+        path: impl AsRef<Path>,
+        syntax: Arc<TransferSyntax>,
+        options: &ReadOptions,
+    ) -> Result<(Dataset, Option<Arc<crate::model::buffer::TempFileSpill>>), Error> {
+        let path = path.as_ref();
+        let mut file = std::fs::File::open(path).map_err(|e| file_err(path, "open", e))?;
+        let len = file
+            .metadata()
+            .map_err(|e| file_err(path, "stat", e))?
+            .len();
+        if syntax.is_deflate() {
+            return match crate::io::reader::inflate_body_limited(
+                &mut file,
+                0,
+                deflate_budget(options, len),
+                options.max_inflated_bytes,
+            )? {
+                crate::io::reader::InflatedBody::Memory(plain) => {
+                    let (dataset, _) = parse_inflated(plain, &syntax, options, None, false)?;
+                    Ok((dataset, None))
+                }
+                crate::io::reader::InflatedBody::Spilled(spill) => {
+                    let spill_path = spill.path().to_path_buf();
+                    let handle = std::fs::File::open(&spill_path)
+                        .map_err(|e| file_err(&spill_path, "open", e))?;
+                    let (dataset, _) =
+                        parse_windowed_body(handle, 0, &syntax, options, None, &spill_path, false)?;
+                    Ok((dataset, Some(spill)))
+                }
+            };
+        }
+        let (dataset, _) = parse_windowed_body(file, 0, &syntax, options, None, path, false)?;
+        Ok((dataset, None))
     }
 
     /// Replaces the top-level Pixel Data in the original file bytes.
@@ -447,13 +512,13 @@ impl DicomFile {
         let (path, len) = spool_stream(&head, reader)?;
         // Own the temp file from here on: every error return below drops the
         // guard and deletes it. Only a successful parse transfers it into the
-        // returned file's `spooled` field.
+        // returned file's `backing` field.
         let spill = crate::model::buffer::TempFileSpill::from_temp_file(path.clone(), len)
             .map_err(|e| Error::File(FileError::Other(format!("spool: {e}"))))?;
         let mut file = Self::open_with_options(&path, options)?;
         // a stream has no path of its own: the spool is an implementation detail
         file.source = None;
-        file.spooled = Some(Arc::new(spill));
+        file.backing = Some(Arc::new(spill));
         Ok(file)
     }
 
@@ -497,8 +562,9 @@ impl DicomFile {
             is_partial: outcome != crate::io::reader::ReadOutcome::Success,
             preamble,
             source: None,
-            spooled: spilled,
+            spooled: None,
             spooled_dataset: false,
+            backing: spilled,
         })
     }
 
@@ -816,6 +882,7 @@ fn parse_windowed_body(
     options: &ReadOptions,
     stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
     label: &Path,
+    partial_on_eof: bool,
 ) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| file_err(label, "seek", e))?;
@@ -834,7 +901,7 @@ fn parse_windowed_body(
     let reader = DicomReader {
         large_object_size: options.large_object_size,
         large_policy: policy_of(options.read),
-        partial_on_eof: true,
+        partial_on_eof,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
@@ -867,7 +934,7 @@ fn parse_dataset_with(
             options.max_inflated_bytes,
         )? {
             crate::io::reader::InflatedBody::Memory(plain) => {
-                let (dataset, outcome) = parse_inflated(plain, syntax, options, None)?;
+                let (dataset, outcome) = parse_inflated(plain, syntax, options, None, true)?;
                 Ok((dataset, outcome, None))
             }
             crate::io::reader::InflatedBody::Spilled(spill) => {
@@ -875,7 +942,7 @@ fn parse_dataset_with(
                 let handle = std::fs::File::open(&spill_path)
                     .map_err(|e| file_err(&spill_path, "open", e))?;
                 let (dataset, outcome) =
-                    parse_windowed_body(handle, 0, syntax, options, None, &spill_path)?;
+                    parse_windowed_body(handle, 0, syntax, options, None, &spill_path, true)?;
                 Ok((dataset, outcome, Some(spill)))
             }
         }
@@ -905,11 +972,12 @@ fn parse_inflated(
     syntax: &Arc<TransferSyntax>,
     options: &ReadOptions,
     stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
+    partial_on_eof: bool,
 ) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
     let bytes = bytes::Bytes::from(plain);
     let shared: crate::model::buffer::SharedBuffer =
         Arc::new(crate::model::buffer::MemoryBuffer::new(bytes.clone()));
-    parse_slice_with_window(&bytes, syntax, options, stop, Some(shared))
+    parse_slice_with_window(&bytes, syntax, options, stop, Some(shared), partial_on_eof)
 }
 
 /// Parses an already-inflated dataset slice without copying it again
@@ -920,7 +988,7 @@ fn parse_slice(
     options: &ReadOptions,
     stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
 ) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
-    parse_slice_with_window(bytes, syntax, options, stop, None)
+    parse_slice_with_window(bytes, syntax, options, stop, None, true)
 }
 
 /// [`parse_slice`] with an optional in-memory window source for large values.
@@ -930,6 +998,7 @@ fn parse_slice_with_window(
     options: &ReadOptions,
     stop: Option<&dyn Fn(&crate::io::reader::ParseState) -> bool>,
     window: Option<crate::model::buffer::SharedBuffer>,
+    partial_on_eof: bool,
 ) -> Result<(Dataset, crate::io::reader::ReadOutcome), Error> {
     let mut source = ByteSourceReader::new(Cursor::new(bytes), syntax.endian());
     if let Some(window) = window {
@@ -938,7 +1007,7 @@ fn parse_slice_with_window(
     let reader = DicomReader {
         large_object_size: options.large_object_size,
         large_policy: policy_of(options.read),
-        partial_on_eof: true,
+        partial_on_eof,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
@@ -1461,6 +1530,7 @@ mod tests {
             source: None,
             spooled: None,
             spooled_dataset: false,
+            backing: None,
         }
     }
 
@@ -1881,7 +1951,7 @@ mod tests {
         };
         let mut cursor = std::io::Cursor::new(bytes);
         let streamed = DicomFile::from_reader(&mut cursor, &options).unwrap();
-        assert!(streamed.spooled.is_some(), "the input was spooled");
+        assert!(streamed.backing.is_some(), "the input was spooled");
         assert!(!streamed.has_spooled_dataset());
         assert!(streamed
             .save_received(&path, &WriteOptions::default())
@@ -2632,7 +2702,8 @@ mod tests {
             ..ReadOptions::default()
         };
         let (parsed, _) =
-            parse_slice_with_window(&bytes, &syntax, &options, None, Some(shared.clone())).unwrap();
+            parse_slice_with_window(&bytes, &syntax, &options, None, Some(shared.clone()), true)
+                .unwrap();
 
         let window = large_value_buffer(&parsed);
         assert_eq!(&*window.data().unwrap(), &big[..]);
@@ -2867,7 +2938,7 @@ mod tests {
             assert!(buffer.as_slice().is_none(), "a spilled body has no slice");
             assert_eq!(&*buffer.data().unwrap(), &payload[..]);
             let spill_path = file
-                .spooled
+                .backing
                 .as_ref()
                 .expect("the opened file owns its inflated spill")
                 .path()
@@ -2900,7 +2971,7 @@ mod tests {
         assert!(!buffer.is_memory());
         assert_eq!(buffer.size(), payload.len() as u64);
         let spill_path = file
-            .spooled
+            .backing
             .as_ref()
             .expect("the inflated body is owned")
             .path()
@@ -3354,6 +3425,7 @@ mod extra_tests {
             source: None,
             spooled: None,
             spooled_dataset: false,
+            backing: None,
         }
     }
 

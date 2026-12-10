@@ -15,14 +15,12 @@ use crate::assembler::MessageBody;
 use crate::dimse::{status, Command, CommandField};
 use crate::error::{NetworkError, Result};
 use crate::services::{CStoreRequest, CStoreResponse};
-use radicom::io::byte_source::ByteSourceReader;
-use radicom::io::dataset_builder::DatasetBuilder;
-use radicom::io::file::DicomFile;
-use radicom::io::reader::{DicomReader, LargeValuePolicy};
+use radicom::io::file::{DicomFile, ReadOptions};
 use radicom::io::temp::create_unique_file;
+use radicom::model::buffer::TempFileSpill;
 use radicom::model::dataset::Dataset;
 use radicom::model::transfer_syntax::TransferSyntax;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -155,18 +153,23 @@ impl StoreSink {
                 // point into the stored file, not into a spool that is deleted
                 // when the message ends.
                 let path = move_spooled_file(spool, dir)?;
-                let dataset =
-                    match decode_spooled_file(&path, syntax, fallback, max_materialized_length) {
-                        Ok(dataset) => dataset,
-                        Err(error) => {
-                            // A dataset that does not parse must not stay under a
-                            // name a downstream scanner would pick up.
-                            let _ = std::fs::remove_file(&path);
-                            return Err(error);
-                        }
-                    };
+                let options = body_read_options(fallback, max_materialized_length);
+                let parsed = match decode_spooled_file(&path, syntax, &options) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        // A dataset that does not parse must not stay under a
+                        // name a downstream scanner would pick up.
+                        let _ = std::fs::remove_file(&path);
+                        return Err(error);
+                    }
+                };
+                let (dataset, backing) = parsed;
+                let file = match backing {
+                    Some(backing) => DicomFile::from_dataset(dataset).with_backing(backing),
+                    None => DicomFile::from_dataset(dataset),
+                };
                 Ok(ReceivedInstance {
-                    file: DicomFile::from_dataset(dataset),
+                    file,
                     path: Some(path),
                     temp: None,
                 })
@@ -234,8 +237,9 @@ impl StoreSink {
                     fallback,
                     max_materialized_length,
                 )?;
-                // the instance is parsed from memory, so the spool file has no
-                // reader: the guard deletes it as soon as the instance is done
+                // the instance's value windows read from that spool file, so the
+                // guard deletes it only after the instance (and its windows)
+                // drop
                 Ok(ReceivedInstance {
                     file,
                     path: None,
@@ -308,57 +312,47 @@ fn move_spooled_file(
     }
 }
 
+/// Read options for a bare received body.
+///
+/// The spool cap doubles as the deflated-inflation cap, and text that carries no
+/// (0008,0005) decodes with `fallback` (H1). The default large-value policy
+/// keeps values as windows instead of copies.
+fn body_read_options(fallback: Option<&str>, max_materialized_length: u64) -> ReadOptions {
+    let options = ReadOptions {
+        max_inflated_bytes: max_materialized_length,
+        ..ReadOptions::default()
+    };
+    match fallback
+        .filter(|term| radicom::encoding::charset::is_known_charset(term))
+        .map(radicom::encoding::charset::charset_encoding)
+    {
+        Some(encoding) => options.with_fallback_encoding(encoding),
+        None => options,
+    }
+}
+
 /// Parses a bare dataset directly from a spool file using lazy value windows.
+///
+/// A deflated body is decompressed under the same memory budget the file reader
+/// uses, so a large instance becomes a temp file parsed through windows instead
+/// of an in-memory inflated copy. The returned spill (if any) backs those
+/// windows and must outlive the dataset ([`DicomFile::with_backing`]).
 fn decode_spooled_file(
     path: &Path,
     syntax: &Arc<TransferSyntax>,
-    fallback: Option<&str>,
-    max_materialized_length: u64,
-) -> Result<Dataset> {
-    if syntax.is_deflate() {
-        // Deflated transfer syntax needs an inflated byte stream before the
-        // existing dataset parser can run. Stream the compressed file instead
-        // of first materialising a second compressed copy in memory.
-        let mut file = std::fs::File::open(path).map_err(NetworkError::Io)?;
-        let bytes =
-            radicom::io::reader::inflate_stream_limited(&mut file, 0, max_materialized_length)
-                .map_err(|error| {
-                    NetworkError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        error.to_string(),
-                    ))
-                })?;
-        let mut dataset = decode(
-            &bytes,
-            &radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN,
-            fallback,
-        )?;
-        dataset.set_transfer_syntax(syntax.clone());
-        return Ok(dataset);
-    }
-    let file = std::fs::File::open(path).map_err(NetworkError::Io)?;
-    let shared = Arc::new(file.try_clone().map_err(NetworkError::Io)?);
-    let mut source =
-        ByteSourceReader::new(BufReader::new(file), syntax.endian()).with_shared_file(shared);
-    let fallback = fallback
-        .filter(|term| radicom::encoding::charset::is_known_charset(term))
-        .map(radicom::encoding::charset::charset_encoding);
-    let fallbacks = fallback.into_iter().collect();
-    let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(syntax.clone(), fallbacks);
-    DicomReader {
-        large_object_size: 64 * 1024,
-        large_policy: LargeValuePolicy::OnDemand,
-        partial_on_eof: false,
-        ..DicomReader::default()
-    }
-    .read(&mut source, syntax, &mut builder, None)
-    .map_err(|error| {
-        NetworkError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            error.to_string(),
-        ))
-    })?;
-    Ok(builder.into_dataset())
+    options: &ReadOptions,
+) -> Result<(Dataset, Option<Arc<TempFileSpill>>)> {
+    let (mut dataset, backing) = DicomFile::open_dataset_body(path, syntax.clone(), options)
+        .map_err(|error| {
+            NetworkError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                error.to_string(),
+            ))
+        })?;
+    // The body carries no meta group, so `syntax` is the negotiated one
+    // (NET-24), never a guess from the bytes.
+    dataset.set_transfer_syntax(syntax.clone());
+    Ok((dataset, backing))
 }
 
 fn file_from_spooled_file(
@@ -367,13 +361,18 @@ fn file_from_spooled_file(
     fallback: Option<&str>,
     max_materialized_length: u64,
 ) -> Result<DicomFile> {
-    let dataset = decode_spooled_file(spool.path(), syntax, fallback, max_materialized_length)?;
-    let owner = radicom::model::buffer::TempFileSpill::from_temp_file(
-        spool.path().to_path_buf(),
-        spool.len(),
-    )
-    .map_err(NetworkError::Io)?;
-    Ok(DicomFile::from_dataset_with_spool(dataset, Arc::new(owner)))
+    let options = body_read_options(fallback, max_materialized_length);
+    let (dataset, backing) = decode_spooled_file(spool.path(), syntax, &options)?;
+    // The wire body stays reachable for a verbatim `save_received`; when a
+    // deflated body had to be decompressed, the value windows read from that
+    // temp file instead, so both owners travel with the dataset.
+    let owner = TempFileSpill::from_temp_file(spool.path().to_path_buf(), spool.len())
+        .map_err(NetworkError::Io)?;
+    let file = DicomFile::from_dataset_with_spool(dataset, Arc::new(owner));
+    Ok(match backing {
+        Some(backing) => file.with_backing(backing),
+        None => file,
+    })
 }
 
 /// Writes the dataset through the already-open handle, then parses it.
@@ -393,10 +392,15 @@ fn write_and_parse(
     file.flush().map_err(NetworkError::Io)?;
     drop(file);
 
-    // the spooled bytes are a bare dataset: parse them with the negotiated
-    // syntax, never by sniffing (NET-24)
-    match decode_limited(bytes, syntax, fallback, max_materialized_length) {
-        Ok(dataset) => Ok(DicomFile::from_dataset(dataset)),
+    // Parse the spool file that was just written instead of the in-memory copy:
+    // the windows read from it, and a deflated body is decompressed under the
+    // same budget as any other spooled instance.
+    let options = body_read_options(fallback, max_materialized_length);
+    match decode_spooled_file(path, syntax, &options) {
+        Ok((dataset, backing)) => Ok(match backing {
+            Some(backing) => DicomFile::from_dataset(dataset).with_backing(backing),
+            None => DicomFile::from_dataset(dataset),
+        }),
         Err(e) => {
             let _ = std::fs::remove_file(path);
             Err(e)
@@ -439,6 +443,10 @@ fn decode_limited(
     fallback: Option<&str>,
     max_materialized_length: u64,
 ) -> Result<Dataset> {
+    // Only reached for a body that already lives in memory (a spooled body is
+    // parsed through `decode_spooled_file`, whose windows and deflated spill keep
+    // the large values out of RAM). The deflate branch below therefore inflates
+    // in memory too, bounded by the configured cap.
     if bytes.len() as u64 > max_materialized_length {
         return Err(NetworkError::MessageTooLarge);
     }
@@ -834,13 +842,15 @@ mod tests {
 
         let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
         let bytes = dataset_bytes(&syntax);
+        let options = body_read_options(None, 1 << 20);
         let plain = dir.join("plain.dcm");
         std::fs::write(&plain, &bytes).unwrap();
-        let dataset = decode_spooled_file(&plain, &syntax, None, 1 << 20).unwrap();
+        let (dataset, backing) = decode_spooled_file(&plain, &syntax, &options).unwrap();
         assert!(
             !dataset.is_empty(),
             "the on-demand path decoded the dataset"
         );
+        assert!(backing.is_none(), "a plain body needs no temp spill");
 
         let deflated = syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone();
         let mut encoder =
@@ -849,11 +859,12 @@ mod tests {
         let compressed = encoder.finish().unwrap();
         let z = dir.join("deflated.dcm");
         std::fs::write(&z, &compressed).unwrap();
-        let dataset = decode_spooled_file(&z, &deflated, None, 1 << 20).unwrap();
+        let (dataset, backing) = decode_spooled_file(&z, &deflated, &options).unwrap();
         assert_eq!(
             dataset.transfer_syntax().uid().to_string(),
             deflated.uid().to_string()
         );
+        assert!(backing.is_none(), "a small deflated body stays in memory");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -869,7 +880,7 @@ mod tests {
         // decoding a bad file is a typed IO error, not a panic
         let bad = dir.join("bad.dcm");
         std::fs::write(&bad, malformed).unwrap();
-        match decode_spooled_file(&bad, &syntax, None, 1 << 20) {
+        match decode_spooled_file(&bad, &syntax, &body_read_options(None, 1 << 20)) {
             Err(NetworkError::Io(error)) => {
                 assert_eq!(error.kind(), std::io::ErrorKind::InvalidData)
             }
@@ -888,6 +899,71 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_large_deflated_spool_is_windowed_from_a_temp_file() {
+        use radicom::model::buffer::MemoryBuffer;
+
+        // 64 KiB of a highly compressible value: tiny on the wire, past the
+        // 1 KiB memory budget once inflated.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(radicom::DicomItem::Element(
+            radicom::DicomElement::new_bytes(
+                Tag::new(0x0009, 0x1001),
+                Vr::Ob,
+                Arc::new(MemoryBuffer::from(vec![0x33u8; 64 * 1024])),
+            ),
+        ));
+        let plain =
+            crate::message::encode_dataset(&ds, &syntaxes::EXPLICIT_VR_LITTLE_ENDIAN).unwrap();
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&plain).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let path = std::env::temp_dir().join(format!(
+            "radicom-deflate-spool-{}-{}.dcm",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &compressed).unwrap();
+
+        let deflated = syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let options = ReadOptions {
+            deflated_memory_limit: 1024,
+            max_inflated_bytes: 8 << 20,
+            ..ReadOptions::default()
+        };
+        let (dataset, backing) = decode_spooled_file(&path, &deflated, &options).unwrap();
+        let backing = backing.expect("the inflated body spilled to a temp file");
+        assert_eq!(
+            dataset.transfer_syntax().uid().to_string(),
+            deflated.uid().to_string()
+        );
+        let buffer = match dataset.item(&Tag::new(0x0009, 0x1001)) {
+            Some(radicom::DicomItem::Element(element)) => {
+                element.value().as_buffer().expect("value has a buffer")
+            }
+            other => panic!("expected the large element, got {other:?}"),
+        };
+        assert!(
+            !buffer.is_memory(),
+            "the value is a window over the inflated temp file"
+        );
+        let value = buffer.data().unwrap().into_owned();
+        assert_eq!(value, vec![0x33u8; 64 * 1024]);
+
+        let spill_path = backing.path().to_path_buf();
+        assert!(spill_path.exists());
+        // The windows hold their own handle, so they must go first on Windows.
+        drop(dataset);
+        drop(backing);
+        assert!(!spill_path.exists(), "the spill is deleted with its owner");
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

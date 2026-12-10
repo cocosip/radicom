@@ -914,7 +914,7 @@ pub struct TempFileSpill {
 
 impl TempFileSpill {
     /// Path of the temp file holding the bytes; it is removed on drop.
-    pub(crate) fn path(&self) -> &std::path::Path {
+    pub fn path(&self) -> &std::path::Path {
         &self._temp.path
     }
 
