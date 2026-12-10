@@ -1590,10 +1590,15 @@ struct BodySink {
     dir: std::path::PathBuf,
     total: u64,
     head: Vec<u8>,
-    spill: Option<(std::path::PathBuf, std::fs::File)>,
+    spill: Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)>,
 }
 
 impl BodySink {
+    /// Bytes buffered per write once the sink spills. The decoder hands over
+    /// 16 KiB at a time, so an unbuffered file would cost ~65k write syscalls per
+    /// GiB; buffering cuts that to ~1k without changing the peak meaningfully.
+    const WRITE_BUFFER: usize = 1024 * 1024;
+
     fn new(memory_limit: u64, max_output: u64, temp_dir: Option<&std::path::Path>) -> Self {
         BodySink {
             memory_limit,
@@ -1613,10 +1618,11 @@ impl BodySink {
             )));
         }
         if self.spill.is_none() && self.total > self.memory_limit {
-            let (path, mut file) =
+            let (path, file) =
                 crate::io::temp::create_unique_file(&self.dir, "radicom-inflate", "tmp").map_err(
                     |e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))),
                 )?;
+            let mut file = std::io::BufWriter::with_capacity(Self::WRITE_BUFFER, file);
             file.write_all(&self.head)
                 .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
             self.head = Vec::new();
@@ -1655,7 +1661,9 @@ impl BodySink {
 
 impl Drop for BodySink {
     fn drop(&mut self) {
-        if let Some((path, _)) = self.spill.take() {
+        if let Some((path, file)) = self.spill.take() {
+            // Close the handle first: Windows refuses to delete an open file.
+            drop(file);
             let _ = std::fs::remove_file(path);
         }
     }
