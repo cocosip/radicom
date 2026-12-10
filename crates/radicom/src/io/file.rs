@@ -137,9 +137,11 @@ pub struct ReadOptions {
     /// keeps a deflated body fully in memory (bounded only by
     /// [`Self::max_inflated_bytes`]) and never touches the temp directory.
     pub deflated_memory_limit: u64,
-    /// Directory for the temp file a deflated body spills into (`None` = the OS
-    /// temp directory). Point it at the volume that holds huge instances so the
-    /// spill does not surprise a small system volume.
+    /// Directory for the temp files a read spills into: a deflated body past
+    /// [`Self::deflated_memory_limit`], and a non-seekable stream past
+    /// [`Self::stream_spool_threshold`]. `None` uses the OS temp directory. Point
+    /// it at the volume that holds huge instances so a spill does not surprise a
+    /// small system volume.
     pub temp_dir: Option<PathBuf>,
 }
 
@@ -516,7 +518,7 @@ impl DicomFile {
             file.source = None;
             return Ok(file);
         }
-        let (path, len) = spool_stream(&head, reader)?;
+        let (path, len) = spool_stream(&head, reader, options.temp_dir.as_deref())?;
         // Own the temp file from here on: every error return below drops the
         // guard and deletes it. Only a successful parse transfers it into the
         // returned file's `backing` field.
@@ -1419,10 +1421,14 @@ impl<W: Write> Write for CountingWriter<'_, W> {
 
 /// Copies an already-read prefix plus the rest of a stream into a fresh
 /// temporary file, returning its path and length (M2). The caller owns deletion.
-fn spool_stream<R: Read>(head: &[u8], stream: &mut R) -> Result<(PathBuf, u64), Error> {
-    let (path, mut file) =
-        crate::io::temp::create_unique_file(&std::env::temp_dir(), "radicom-stream", "tmp")
-            .map_err(|e| Error::File(FileError::Other(format!("spool create: {e}"))))?;
+fn spool_stream<R: Read>(
+    head: &[u8],
+    stream: &mut R,
+    temp_dir: Option<&Path>,
+) -> Result<(PathBuf, u64), Error> {
+    let dir = temp_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
+    let (path, mut file) = crate::io::temp::create_unique_file(&dir, "radicom-stream", "tmp")
+        .map_err(|e| Error::File(FileError::Other(format!("spool create: {e}"))))?;
     let result = (|| -> Result<u64, Error> {
         file.write_all(head).map_err(spool_err)?;
         let mut len = head.len() as u64;
@@ -1937,6 +1943,35 @@ mod tests {
         );
         assert_eq!(saved_pixel_data(&reopened.dataset), pixels);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_stream_over_the_threshold_spools_into_the_configured_dir() {
+        // A non-seekable source is copied to a temp file before parsing; the
+        // configured directory keeps that copy off the system volume.
+        let _guard = spool_test_guard();
+        let dir = std::env::temp_dir().join(format!("radicom-stream-dir-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = sample_file().to_bytes(&WriteOptions::default()).unwrap();
+        let options = ReadOptions {
+            stream_spool_threshold: 64,
+            temp_dir: Some(dir.clone()),
+            ..ReadOptions::default()
+        };
+        let file = DicomFile::from_reader(&mut std::io::Cursor::new(bytes), &options).unwrap();
+        let spill_path = file
+            .backing
+            .as_ref()
+            .expect("the stream was spooled")
+            .path()
+            .to_path_buf();
+        assert_eq!(spill_path.parent(), Some(dir.as_path()));
+        drop(file);
+        assert!(
+            !spill_path.exists(),
+            "the spool is deleted with the instance"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
