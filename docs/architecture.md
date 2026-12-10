@@ -297,12 +297,13 @@ a crash cannot leave a half-written one under a name a scanner would pick up:
 | `radicom-stream-*.tmp` | `DicomFile::from_reader` copies a non-seekable source past `stream_spool_threshold` | `ReadOptions::temp_dir`, else OS temp |
 | `radicom-inflate-*.tmp` | a deflated body inflates past `deflated_memory_limit` | `ReadOptions::temp_dir`, else OS temp |
 | `radicom-recv-*.dcm` | a received body passes `SpoolConfig::memory_threshold` | `SpoolConfig::dir`, else OS temp |
-| `radicom-store-*.dcm` | `StoreSink::SpoolToTemp` gets a body that arrived in memory | OS temp |
 | `radicom-save-*.tmp` | `DicomFile::save` writes atomically | the destination's directory |
 
 Pointing `TEMP`/`TMP` at the data volume moves every OS-temp case at once;
 `ReadOptions::temp_dir` and `SpoolConfig::dir` move the read and receive cases per call without touching the
-environment.
+environment. `StoreSink::SpoolToDir` is the only sink that writes a file of its own: it copies the body into
+its directory and keeps it as the stored instance, while `Memory` and `SpoolToTemp` parse a body that arrived
+in memory where it is and adopt a spooled one (deleting it with the instance).
 
 ---
 

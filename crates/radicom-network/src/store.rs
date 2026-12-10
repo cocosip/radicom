@@ -5,8 +5,8 @@
 //! a [`DicomFile`] only once the last fragment arrived. The parsed dataset owns
 //! that temp file for both [`StoreSink::Memory`] and [`StoreSink::SpoolToTemp`];
 //! [`StoreSink::SpoolToDir`] moves the spool under the configured directory. A
-//! body that arrives below the spool threshold stays in memory and is parsed
-//! there: no sink writes it to a temp file.
+//! body that arrives below the spool threshold is parsed where it is, except in
+//! `SpoolToDir`, which writes it into that directory and keeps it.
 //!
 //! **Ceiling:** the *receive* phase is bounded by the PDU size
 //! ([`crate::assembler::SpoolConfig`]) instead of the instance size. Spool sinks
@@ -299,6 +299,14 @@ fn body_read_options(
     }
 }
 
+/// A parse failure on a received body is a data error, not a transport one.
+fn body_decode_error(error: radicom::Error) -> NetworkError {
+    NetworkError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        error.to_string(),
+    ))
+}
+
 /// Parses a bare dataset directly from a spool file using lazy value windows.
 ///
 /// A deflated body is decompressed under the same memory budget the file reader
@@ -310,13 +318,21 @@ fn decode_spooled_file(
     syntax: &Arc<TransferSyntax>,
     options: &ReadOptions,
 ) -> Result<(Dataset, Option<Arc<TempFileSpill>>)> {
-    let (mut dataset, backing) = DicomFile::open_dataset_body(path, syntax.clone(), options)
-        .map_err(|error| {
-            NetworkError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                error.to_string(),
-            ))
-        })?;
+    let file = std::fs::File::open(path).map_err(NetworkError::Io)?;
+    parse_received_body(file, path, syntax, options)
+}
+
+/// [`decode_spooled_file`] from a handle the caller already owns, so a spool it
+/// created with `create_new` is never opened by path a second time.
+fn parse_received_body(
+    file: std::fs::File,
+    label: &Path,
+    syntax: &Arc<TransferSyntax>,
+    options: &ReadOptions,
+) -> Result<(Dataset, Option<Arc<TempFileSpill>>)> {
+    let (mut dataset, backing) =
+        DicomFile::open_dataset_body_from(file, label, syntax.clone(), options)
+            .map_err(body_decode_error)?;
     // The body carries no meta group, so `syntax` is the negotiated one
     // (NET-24), never a guess from the bytes.
     dataset.set_transfer_syntax(syntax.clone());
@@ -347,7 +363,7 @@ fn file_from_spooled_file(
 ///
 /// The handle comes from [`create_unique_file`], so this must not re-open the
 /// path: a second open could follow a swapped-in path and would defeat the
-/// `create_new` guarantee.
+/// `create_new` guarantee. The parse therefore reads from this same handle.
 fn write_and_parse(
     path: &Path,
     mut file: std::fs::File,
@@ -358,13 +374,12 @@ fn write_and_parse(
 ) -> Result<DicomFile> {
     file.write_all(bytes).map_err(NetworkError::Io)?;
     file.flush().map_err(NetworkError::Io)?;
-    drop(file);
 
-    // Parse the spool file that was just written instead of the in-memory copy:
-    // the windows read from it, and a deflated body is decompressed under the
-    // same budget as any other spooled instance.
+    // Parse what was just written instead of the in-memory copy: the windows read
+    // from the file, and a deflated body is decompressed under the same budget as
+    // any other spooled instance.
     let options = body_read_options(fallback, max_materialized_length, path.parent());
-    match decode_spooled_file(path, syntax, &options) {
+    match parse_received_body(file, path, syntax, &options) {
         Ok((dataset, backing)) => Ok(match backing {
             Some(backing) => DicomFile::from_dataset(dataset).with_backing(backing),
             None => DicomFile::from_dataset(dataset),
@@ -1275,6 +1290,45 @@ mod tests {
             .as_buffer()
             .unwrap();
         assert!(!buffer.is_memory(), "large values stay file-backed");
+        drop(instance);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_materialized_body_is_windowed_from_the_file_it_wrote() {
+        // `SpoolToDir` writes the body it was given and parses that file, never
+        // the in-memory copy: a large value is a window over the kept file
+        // instead of a second copy in RAM.
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut dataset = Dataset::new();
+        dataset.insert_value(Tag::PIXEL_DATA, vec![0x5au8; 128 * 1024]);
+        let bytes = crate::message::encode_dataset(&dataset, &syntax).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("radicom-store-dir-window-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let instance = StoreSink::SpoolToDir(dir.clone())
+            .materialize(&bytes, &syntax)
+            .unwrap();
+        let kept = instance
+            .path
+            .clone()
+            .expect("the directory sink keeps its file");
+        assert_eq!(
+            std::fs::read(&kept).unwrap(),
+            bytes,
+            "the file holds the body"
+        );
+        let buffer = instance
+            .file
+            .dataset
+            .get_element(Tag::PIXEL_DATA)
+            .unwrap()
+            .value()
+            .as_buffer()
+            .unwrap();
+        assert!(!buffer.is_memory(), "the kept file backs the value windows");
+        assert_eq!(buffer.data().unwrap().len(), 128 * 1024);
         drop(instance);
         std::fs::remove_dir_all(&dir).ok();
     }

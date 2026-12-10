@@ -437,10 +437,25 @@ impl DicomFile {
         options: &ReadOptions,
     ) -> Result<(Dataset, Option<Arc<crate::model::buffer::TempFileSpill>>), Error> {
         let path = path.as_ref();
-        let mut file = std::fs::File::open(path).map_err(|e| file_err(path, "open", e))?;
+        let file = std::fs::File::open(path).map_err(|e| file_err(path, "open", e))?;
+        Self::open_dataset_body_from(file, path, syntax, options)
+    }
+
+    /// [`Self::open_dataset_body`] from a handle the caller already opened.
+    ///
+    /// Use this when the path must not be opened twice — a spool created with
+    /// `create_new` for a received body, where a second open by path could follow
+    /// a file swapped into the directory. `label` only names the source in error
+    /// text. The handle is rewound, so its position on entry does not matter.
+    pub fn open_dataset_body_from(
+        mut file: std::fs::File,
+        label: &Path,
+        syntax: Arc<TransferSyntax>,
+        options: &ReadOptions,
+    ) -> Result<(Dataset, Option<Arc<crate::model::buffer::TempFileSpill>>), Error> {
         let len = file
             .metadata()
-            .map_err(|e| file_err(path, "stat", e))?
+            .map_err(|e| file_err(label, "stat", e))?
             .len();
         if syntax.is_deflate() {
             return match crate::io::reader::inflate_body_limited(
@@ -464,7 +479,7 @@ impl DicomFile {
                 }
             };
         }
-        let (dataset, _) = parse_windowed_body(file, 0, &syntax, options, None, path, false)?;
+        let (dataset, _) = parse_windowed_body(file, 0, &syntax, options, None, label, false)?;
         Ok((dataset, None))
     }
 
