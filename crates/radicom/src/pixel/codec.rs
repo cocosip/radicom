@@ -207,6 +207,43 @@ impl CodecParams {
 
 // -- codec trait (CODEC-01) ----------------------------------------
 
+/// Geometry and native storage layout of a frame being streamed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamHeader {
+    /// Rows in the decoded frame.
+    pub rows: u32,
+    /// Columns in the decoded frame.
+    pub columns: u32,
+    /// Samples per pixel.
+    pub samples_per_pixel: u16,
+    /// Bits allocated per sample.
+    pub bits_allocated: u16,
+    /// Stored bits per sample (`0` means `bits_allocated`).
+    pub bits_stored: u16,
+    /// High bit position.
+    pub high_bit: u16,
+    /// Pixel Representation (0 unsigned, 1 signed).
+    pub pixel_representation: u16,
+    /// Planar Configuration (0 interleaved, 1 colour-by-plane).
+    pub planar_configuration: u16,
+    /// Photometric Interpretation value.
+    pub photometric_interpretation: String,
+}
+
+/// Receives one decoded frame as its native bytes are produced.
+///
+/// A codec that supports streaming calls [`StreamSink::begin`] once, then
+/// [`StreamSink::write`] with consecutive frame bytes (the same layout
+/// `PixelData::add_frame` would store), and [`StreamSink::end`] exactly once.
+pub trait StreamSink {
+    /// Starts one decoded frame.
+    fn begin(&mut self, header: &StreamHeader) -> Result<(), Error>;
+    /// Appends frame bytes in order.
+    fn write(&mut self, bytes: &[u8]) -> Result<(), Error>;
+    /// Finishes the frame; the bytes written must match the header layout.
+    fn end(&mut self) -> Result<(), Error>;
+}
+
 /// A codec for one transfer syntax. Implementations live in
 /// radicom-codecs only.
 pub trait Codec: Send + Sync {
@@ -240,6 +277,20 @@ pub trait Codec: Send + Sync {
         dst: &mut PixelData<'_>,
         params: &CodecParams,
     ) -> Result<(), Error>;
+
+    /// Streams one decoded frame into `sink`, when the codec supports it.
+    ///
+    /// This is an additive capability: the default returns `None`, and the core
+    /// falls back to [`Codec::decode`] for the whole frame. A codec that returns
+    /// `Some` must have written the frame layout and every byte through `sink`.
+    fn decode_frame_to(
+        &self,
+        _src: &PixelDataRef<'_>,
+        _frame: u32,
+        _sink: &mut dyn StreamSink,
+    ) -> Option<Result<(), Error>> {
+        None
+    }
 }
 
 // -- registry (CODEC-03) ---------------------------------------------

@@ -223,7 +223,9 @@ fn nearest_stride<T: Copy>(
 }
 
 /// `(input - 1) / (output - 1)`, guarding against an output dimension of 1.
-fn ratio(input: usize, output: usize) -> f64 {
+///
+/// Shared with the fused scaler so the two cannot use a different grid.
+pub(crate) fn ratio(input: usize, output: usize) -> f64 {
     if output <= 1 {
         0.0
     } else {

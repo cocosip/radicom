@@ -76,6 +76,8 @@ pub mod dump;
 pub mod encoding;
 pub mod error;
 pub mod generated;
+#[cfg(feature = "render")]
+pub mod graphics;
 pub mod io;
 pub mod logging;
 pub mod media;
@@ -85,6 +87,8 @@ pub mod print;
 #[cfg(feature = "render")]
 pub mod render;
 pub mod rules;
+#[cfg(feature = "render")]
+pub mod secondary_capture;
 pub mod sr;
 pub mod validation;
 

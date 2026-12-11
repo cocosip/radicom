@@ -28,22 +28,42 @@ use crate::pixel::PixelDataRef;
 /// `render::BitDepth` and `render::bit_depth` keep working through this
 /// re-export.
 pub use crate::pixel::bit_depth;
+pub mod bmp;
 pub mod color_table;
+pub mod engine;
+pub mod frame;
+mod fused;
 pub mod geometry;
+pub mod icc;
 pub mod icon;
+pub mod info;
 pub mod interpolation;
 pub mod math;
+pub mod png;
 pub mod reconstruction;
+pub mod sink;
 pub mod spatial;
+pub mod tiled;
 
 pub use bit_depth::BitDepth;
+pub use bmp::BmpSink;
 pub use color_table::ColorTable;
+pub use engine::{
+    display_size, render_frame_into, render_frame_into_with_control, render_frame_view,
+    render_region_into, render_to_image, RenderControl, RenderOverlay, RenderParams,
+    RenderProgress,
+};
+pub use frame::{
+    Band, DecodedFrame, FrameFormat, FrameLayout, FrameReader, FrameView, PixelRect, RectData,
+};
 use geometry::FunctionalGroupValues;
 pub use geometry::{
     can_draw_localizer, intersection_localizer, projection_localizer, FrameGeometry,
     FrameGeometryType, FrameOrientation,
 };
+pub use icc::{IccSink, IccTransform};
 pub use icon::IconImage;
+pub use info::{ImageInfo, WindowSource};
 pub use interpolation::{
     bilinear_bgra32, bilinear_color24, bilinear_grayscale, nearest_bgra32, nearest_grayscale,
 };
@@ -51,8 +71,11 @@ pub use math::{
     BitList, Histogram, Interval, Line3, Matrix, MovingAverage, Orientation3, Plane3, Point2,
     Point3, Rect, Segment3, Slice3, Vector3,
 };
+pub use png::PngSink;
 pub use reconstruction::{DicomGenerator, ImageData, Slice, Stack, StackType, VolumeData};
+pub use sink::{ImageLayout, ImageSink, RawImageSink, RowFormat, RowSink, RowTarget};
 pub use spatial::SpatialTransform;
+pub use tiled::{Tile, TiledImage};
 
 /// Default overlay colour: magenta `0xFF_FF00FF` (docs).
 pub const DEFAULT_OVERLAY_COLOR: crate::pixel::Color32 =
@@ -305,9 +328,9 @@ impl GrayscaleRenderOptions {
     pub fn from_dataset_frame(dataset: &Dataset, frame: u32) -> Result<Self, Error> {
         let voi_lut = parse_voi_lut(dataset);
         let modality_lut = parse_modality_lut(dataset);
-        let (mut options, automatic_window) =
+        let (mut options, window_source) =
             Self::from_dataset_frame_parts(dataset, frame, voi_lut, modality_lut);
-        if automatic_window {
+        if window_source == WindowSource::Auto {
             let range = Self::from_min_max(dataset, frame)?;
             options.window_center = range.window_center;
             options.window_width = range.window_width;
@@ -325,7 +348,7 @@ impl GrayscaleRenderOptions {
         frame: u32,
         voi_lut: Option<Arc<VoiLut>>,
         modality_lut: Option<Arc<ModalityLut>>,
-    ) -> (Self, bool) {
+    ) -> (Self, WindowSource) {
         // fo-dicom resolves rescale and VOILUTFunction from the flattened
         // functional groups when the top level omits them (H4,
         // GrayscaleRenderOptions.cs:225-232,295-302): enhanced MR/CT/PET carry
@@ -342,13 +365,19 @@ impl GrayscaleRenderOptions {
             .unwrap_or(1.0);
 
         // A VOI LUT Sequence takes precedence over WindowCenter/Width (docs):
-        // when its first item is usable, no window is required.
-        let window = if voi_lut.is_some() {
-            Some((0.0, 0.0))
+        // when its first item is usable, no window is required. The provenance
+        // is kept for `ImageInfo`, so the snapshot and the renderer cannot
+        // disagree about where the window came from.
+        let (window, window_source) = if voi_lut.is_some() {
+            (Some((0.0, 0.0)), WindowSource::VoiLut)
+        } else if let Some(window) = window_from_window_level(dataset) {
+            (Some(window), WindowSource::Dataset)
+        } else if let Some(window) = window_from_functional(&functional) {
+            (Some(window), WindowSource::FunctionalGroup)
+        } else if let Some(window) = window_from_pixel_value_range(dataset) {
+            (Some(window), WindowSource::ImagePixelValue)
         } else {
-            window_from_window_level(dataset)
-                .or_else(|| window_from_functional(&functional))
-                .or_else(|| window_from_pixel_value_range(dataset))
+            (None, WindowSource::Auto)
         };
         let (window_center, window_width) = window.unwrap_or((0.0, 0.0));
 
@@ -389,7 +418,7 @@ impl GrayscaleRenderOptions {
             voi_lut,
             modality_lut,
         };
-        (options, window.is_none())
+        (options, window_source)
     }
 
     /// Options whose window covers the central `percent` of the frame's stored
@@ -477,6 +506,60 @@ impl GrayscaleRenderOptions {
         visit_stored_samples(&raw, depth, width * height, |value| {
             extend_non_padding_range(&mut range, value, pad);
         });
+        (base.window_center, base.window_width) = base.window_from_sample_range(range, &depth)?;
+        Ok(base)
+    }
+
+    /// [`from_min_max`](Self::from_min_max) over a [`FrameReader`], so the
+    /// automatic window never materializes a lazy frame.
+    pub(crate) fn from_min_max_reader(
+        dataset: &Dataset,
+        reader: &FrameReader,
+    ) -> Result<Self, Error> {
+        if reader.layout().samples != 1 {
+            return Err(unsupported(
+                "an automatic window needs a single-sample frame",
+            ));
+        }
+        let mut base = GrayscaleRenderOptions::from_window_level(0.0, 1.0);
+        base.apply_dataset_modality_and_invert(dataset);
+        let pad = padding_range(dataset);
+        let depth = reader.layout().depth;
+        let mut range = None;
+        let mut scratch = Vec::new();
+        let row_bytes = reader.layout().band_row_bytes().max(1);
+        let rows_per_band =
+            ((1usize << 20) / row_bytes).clamp(1, reader.layout().height as usize) as u32;
+        let mut y = 0;
+        while y < reader.layout().height {
+            let rows = rows_per_band.min(reader.layout().height - y);
+            let band = reader.read_band(y, rows, &mut scratch)?;
+            for segment in &band.segments {
+                let raw = &band.bytes[segment.clone()];
+                if depth.allocated == 1 {
+                    for &byte in raw {
+                        extend_non_padding_range(
+                            &mut range,
+                            stored_value(depth.normalize(byte as u16), depth),
+                            pad,
+                        );
+                    }
+                } else if depth.allocated == 32 {
+                    for bytes in raw.as_chunks::<4>().0 {
+                        extend_non_padding_range(
+                            &mut range,
+                            sample32_value(u32::from_ne_bytes(*bytes), depth),
+                            pad,
+                        );
+                    }
+                } else {
+                    visit_normalized_samples(raw, depth, |value| {
+                        extend_non_padding_range(&mut range, stored_value(value, depth), pad);
+                    });
+                }
+            }
+            y += rows;
+        }
         (base.window_center, base.window_width) = base.window_from_sample_range(range, &depth)?;
         Ok(base)
     }
@@ -676,10 +759,83 @@ impl GrayscaleRenderOptions {
         out.clamp(0.0, 255.0) as u8
     }
 
+    /// [`Self::map`] at 16-bit precision.
+    ///
+    /// LINEAR and SIGMOID are computed in floating point and scaled to
+    /// `0..=65535`; a VOI LUT Sequence (8-bit by definition in the current
+    /// tables) and LINEAR_EXACT are 8-bit values scaled by 257.
+    pub fn map16(&self, stored: f64) -> u16 {
+        let value = match &self.modality_lut {
+            Some(lut) => lut.map(stored),
+            None => stored * self.rescale_slope + self.rescale_intercept,
+        };
+        self.map_rescaled16(value)
+    }
+
+    /// Applies only the VOI stage to an already-rescaled value at 16-bit
+    /// precision.
+    pub fn map_rescaled16(&self, value: f64) -> u16 {
+        if let Some(lut) = self.voi_lut.as_ref().filter(|_| self.use_voi_lut) {
+            let out = f64::from(lut.map(value)) * 257.0;
+            let out = if self.invert { 65535.0 - out } else { out };
+            return out.clamp(0.0, 65535.0) as u16;
+        }
+        let mut out = match self.voi_lut_function {
+            VoiFunction::Linear => {
+                let w = self.window_width;
+                if w == 1.0 {
+                    if value <= self.window_center - 0.5 {
+                        0.0
+                    } else {
+                        65535.0
+                    }
+                } else if w < 1.0 {
+                    let out = linear_exact(value, self.window_center, self.window_width) * 257.0;
+                    let out = if self.invert { 65535.0 - out } else { out };
+                    return out.clamp(0.0, 65535.0) as u16;
+                } else {
+                    ((value - (self.window_center - 0.5)) / (w - 1.0) + 0.5) * 65535.0
+                }
+            }
+            VoiFunction::LinearExact => {
+                linear_exact(value, self.window_center, self.window_width) * 257.0
+            }
+            VoiFunction::Sigmoid => {
+                let w = if self.window_width == 0.0 {
+                    1.0
+                } else {
+                    self.window_width
+                };
+                65535.0 / (1.0 + (-4.0 * ((value - self.window_center) / w)).exp())
+            }
+        };
+        if self.invert {
+            out = 65535.0 - out;
+        }
+        out.clamp(0.0, 65535.0) as u16
+    }
+
     fn map_rescaled_exact(&self, value: f64) -> u8 {
         let out = linear_exact(value, self.window_center, self.window_width);
         let out = if self.invert { 255.0 - out } else { out };
         out.clamp(0.0, 255.0) as u8
+    }
+}
+
+impl Default for GrayscaleRenderOptions {
+    /// Identity display settings: unit rescale, no window, no LUTs.
+    fn default() -> Self {
+        GrayscaleRenderOptions {
+            rescale_slope: 1.0,
+            rescale_intercept: 0.0,
+            voi_lut_function: VoiFunction::Linear,
+            window_center: 0.0,
+            window_width: 0.0,
+            invert: false,
+            use_voi_lut: false,
+            voi_lut: None,
+            modality_lut: None,
+        }
     }
 }
 
@@ -1398,14 +1554,41 @@ impl Crc32 {
 /// window settings (REND-01 `render_image`, docs grayscale path).
 ///
 /// Encapsulated frames are decoded through the registered codec first;
-/// other inputs return an error rather than a wrong image.
+/// other inputs return an error rather than a wrong image. A non-monochrome
+/// single-sample dataset is rendered through a MONOCHROME2 view, preserving the
+/// historical "window any single-sample data" behaviour.
 pub fn render_grayscale_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     if dataset.transfer_syntax().is_encapsulated() {
         let (decoded, isolated) = decode_render_frame(dataset, frame)?;
         let frame = if isolated { 0 } else { frame };
         return render_grayscale_frame(&decoded, frame);
     }
-    let (options, automatic_window) = GrayscaleRenderOptions::from_dataset_frame_parts(
+    let pixel = PixelDataRef::from_dataset(dataset)?;
+    if pixel.samples_per_pixel() != 1 {
+        return Err(unsupported("only single-sample grayscale can be rendered"));
+    }
+    use crate::pixel::photometric::PhotometricInterpretation as Pi;
+    let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
+        Some(value) => Pi::parse(value),
+        None => Pi::infer_from_dataset(dataset),
+    };
+    if matches!(pi, Pi::Monochrome1 | Pi::Monochrome2) {
+        return render_frame(dataset, frame);
+    }
+    let mut owned = dataset.clone();
+    owned.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+    render_frame(&owned, frame)
+}
+
+/// The pre-P3 grayscale renderer, kept as the byte-for-byte test reference.
+#[cfg(test)]
+fn render_grayscale_frame_legacy(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
+    if dataset.transfer_syntax().is_encapsulated() {
+        let (decoded, isolated) = decode_render_frame(dataset, frame)?;
+        let frame = if isolated { 0 } else { frame };
+        return render_grayscale_frame_legacy(&decoded, frame);
+    }
+    let (options, window_source) = GrayscaleRenderOptions::from_dataset_frame_parts(
         dataset,
         frame,
         parse_voi_lut(dataset),
@@ -1415,37 +1598,24 @@ pub fn render_grayscale_frame(dataset: &Dataset, frame: u32) -> Result<RawImage,
         dataset,
         frame,
         options,
-        automatic_window,
+        window_source == WindowSource::Auto,
         PARALLEL_MIN_PIXELS,
         |_| {},
     )
+    .map(|(image, _)| image)
 }
 
 /// Pixels below this count render on one thread; spawning bands for a small
 /// frame costs more than the loop itself. A 512×512 frame (0.26 MP) is
 /// just above the threshold and measurably faster on bands; smaller frames stay
 /// serial.
-const PARALLEL_MIN_PIXELS: usize = 1 << 17;
-
 #[cfg(test)]
-fn render_grayscale_with_options(
-    dataset: &Dataset,
-    frame: u32,
-    options: &GrayscaleRenderOptions,
-) -> Result<RawImage, Error> {
-    render_grayscale_with_threshold(
-        dataset,
-        frame,
-        options.clone(),
-        false,
-        PARALLEL_MIN_PIXELS,
-        |_| {},
-    )
-}
+const PARALLEL_MIN_PIXELS: usize = 1 << 17;
 
 /// Resolves the automatic window from the same bytes used to render, then
 /// applies any user overrides. The test passes 0 or `usize::MAX` to exercise
 /// parallel and serial rendering with the same samples.
+#[cfg(test)]
 fn render_grayscale_with_threshold(
     dataset: &Dataset,
     frame: u32,
@@ -1453,7 +1623,7 @@ fn render_grayscale_with_threshold(
     automatic_window: bool,
     parallel_min_pixels: usize,
     adjust_options: impl FnOnce(&mut GrayscaleRenderOptions),
-) -> Result<RawImage, Error> {
+) -> Result<(RawImage, GrayscaleRenderOptions), Error> {
     // Render reads through PixelDataRef, so the dataset is only borrowed (02).
     let pixel = PixelDataRef::from_dataset(dataset)?;
     if pixel.samples_per_pixel() != 1 {
@@ -1525,7 +1695,7 @@ fn render_grayscale_with_threshold(
             let gray = if white { 255u8 } else { 0u8 };
             bytes.extend_from_slice(&[gray, gray, gray, 0xFF]);
         }
-        return Ok(RawImage::new(width, height, bytes));
+        return Ok((RawImage::new(width, height, bytes), options));
     }
 
     // 32-bit samples have a value domain far too large for an occurring-range
@@ -1533,7 +1703,8 @@ fn render_grayscale_with_threshold(
     // pipeline is unchanged.
     if bits == 32 {
         adjust_options(&mut options);
-        return render_grayscale_32(raw, width, height, depth, &options);
+        return render_grayscale_32(raw, width, height, depth, &options)
+            .map(|image| (image, options));
     }
 
     // Precalculate the window: the mapping is a pure function of the stored
@@ -1582,7 +1753,7 @@ fn render_grayscale_with_threshold(
         .map(|value| options.map(stored_value(value, depth)))
         .collect();
     let bytes = render_pixel_rows(raw, width, height, depth, &lut, min, parallel_min_pixels);
-    Ok(RawImage::new(width, height, bytes))
+    Ok((RawImage::new(width, height, bytes), options))
 }
 
 /// A 32-bit stored value as f64, normalised to the stored bits exactly like
@@ -1608,6 +1779,7 @@ fn sample32_value(value: u32, depth: BitDepth) -> f64 {
 /// Renders a 32-bit single-sample grayscale frame. Values are mapped per pixel
 /// through [`GrayscaleRenderOptions::map`] (no occurring-range LUT, whose domain
 /// would be up to 2^32 entries).
+#[cfg(test)]
 fn render_grayscale_32(
     raw: &[u8],
     width: u32,
@@ -1631,6 +1803,7 @@ fn render_grayscale_32(
 
 /// Emits the output rows of one band into `dst` (the band's own contiguous
 /// slice, row 0 of `dst` = row `rows.start` of the image).
+#[cfg(test)]
 fn emit_rows(
     dst: &mut [u8],
     raw: &[u8],
@@ -1665,6 +1838,7 @@ fn emit_rows(
 /// Renders the pixel rows into a BGRA buffer, splitting the image into per-core
 /// row bands with `std::thread::scope` when it is large enough. Each band
 /// writes a disjoint slice, so the result is byte-identical to the serial path.
+#[cfg(test)]
 fn render_pixel_rows(
     raw: &[u8],
     width: u32,
@@ -1759,6 +1933,20 @@ pub fn render_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
         let frame = if isolated { 0 } else { frame };
         return render_frame(&decoded, frame);
     }
+    let decoded = DecodedFrame::decode(dataset, frame)?;
+    let mut params = RenderParams::from_dataset_unresolved(dataset, frame)?;
+    engine::resolve_auto_window(&mut params, dataset, decoded.reader())?;
+    render_to_image(decoded.reader(), decoded.info(), &params)
+}
+
+/// The pre-P3 dispatcher/colour renderers, kept as the test reference.
+#[cfg(test)]
+fn render_frame_legacy(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
+    if dataset.transfer_syntax().is_encapsulated() {
+        let (decoded, isolated) = decode_render_frame(dataset, frame)?;
+        let frame = if isolated { 0 } else { frame };
+        return render_frame_legacy(&decoded, frame);
+    }
     use crate::pixel::photometric::PhotometricInterpretation as Pi;
     let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
         Some(s) => Pi::parse(s),
@@ -1766,7 +1954,7 @@ pub fn render_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
         None => Pi::infer_from_dataset(dataset),
     };
     match pi {
-        Pi::Monochrome1 | Pi::Monochrome2 => render_grayscale_frame(dataset, frame),
+        Pi::Monochrome1 | Pi::Monochrome2 => render_grayscale_frame_legacy(dataset, frame),
         Pi::Rgb => render_rgb_frame(dataset, frame),
         Pi::PaletteColor => render_palette_frame(dataset, frame, None),
         Pi::YbrFull => render_ybr_frame(dataset, frame, false, YbrSampling::Full),
@@ -1792,15 +1980,53 @@ pub fn render_frame_with_overlays(
     if dataset.transfer_syntax().is_encapsulated() {
         let (decoded, isolated) = decode_render_frame(dataset, frame)?;
         if isolated {
-            let mut image = render_frame(&decoded, 0)?;
             // Standalone overlays retain the source's ImageFrameOrigin and
             // packed frame sequence when the pixel data is isolated.
-            composite_overlays(&mut image, dataset, frame, color);
-            return Ok(image);
+            return render_overlays_on(&decoded, 0, dataset, frame, color);
         }
         return render_frame_with_overlays(&decoded, frame, color);
     }
-    let mut image = render_frame(dataset, frame)?;
+    render_overlays_on(dataset, frame, dataset, frame, color)
+}
+
+/// Renders `render_frame` and composites the overlays of `overlay_dataset` for
+/// `overlay_frame`.
+fn render_overlays_on(
+    render_dataset: &Dataset,
+    render_frame: u32,
+    overlay_dataset: &Dataset,
+    overlay_frame: u32,
+    color: crate::pixel::Color32,
+) -> Result<RawImage, Error> {
+    let decoded = DecodedFrame::decode(render_dataset, render_frame)?;
+    let mut params = RenderParams::from_dataset_unresolved(render_dataset, render_frame)?;
+    engine::resolve_auto_window(&mut params, render_dataset, decoded.reader())?;
+    params.overlays = engine::load_overlays(
+        overlay_dataset,
+        &OverlayData::from_dataset(overlay_dataset),
+        overlay_frame,
+    );
+    params.overlay_color = color;
+    render_to_image(decoded.reader(), decoded.info(), &params)
+}
+
+/// The pre-P3 overlay renderer, kept as the byte-for-byte test reference.
+#[cfg(test)]
+fn render_frame_with_overlays_legacy(
+    dataset: &Dataset,
+    frame: u32,
+    color: crate::pixel::Color32,
+) -> Result<RawImage, Error> {
+    if dataset.transfer_syntax().is_encapsulated() {
+        let (decoded, isolated) = decode_render_frame(dataset, frame)?;
+        if isolated {
+            let mut image = render_frame_legacy(&decoded, 0)?;
+            composite_overlays(&mut image, dataset, frame, color);
+            return Ok(image);
+        }
+        return render_frame_with_overlays_legacy(&decoded, frame, color);
+    }
+    let mut image = render_frame_legacy(dataset, frame)?;
     composite_overlays(&mut image, dataset, frame, color);
     Ok(image)
 }
@@ -1809,6 +2035,7 @@ pub fn render_frame_with_overlays(
 /// (docs step 4). Only Graphics overlays are drawn; ROI overlays are
 /// annotations, not display graphics (fo-dicom `DicomImage.cs:409-412`). A
 /// malformed overlay is skipped, never fatal.
+#[cfg(test)]
 fn composite_overlays(
     image: &mut RawImage,
     dataset: &Dataset,
@@ -1828,6 +2055,7 @@ fn composite_overlays(
 /// (docs step 4). Only Graphics overlays are drawn; ROI overlays are
 /// annotations, not display graphics (fo-dicom `DicomImage.cs:409-412`). A
 /// malformed overlay is skipped, never fatal.
+#[cfg(test)]
 fn composite_overlay_list(
     image: &mut RawImage,
     dataset: &Dataset,
@@ -1889,7 +2117,26 @@ pub struct DicomImage {
     /// so clones share it. An image that is only inspected (geometry, LUTs,
     /// metadata) never pays for a decode.
     decoded: Arc<std::sync::Mutex<FrameCache>>,
+    /// Decoded-frame cache policy (design §13 F10).
+    cache_policy: CachePolicy,
+    /// Cache memory budget in bytes; `0` disables caching.
+    cache_budget: usize,
 }
+
+/// How [`DicomImage`] caches decoded encapsulated frames (design §13 F10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CachePolicy {
+    /// Decode every render; keep nothing.
+    None,
+    /// Keep the most recent decoded frame (or the whole-series decode).
+    #[default]
+    DecodedFrame,
+    /// Keep every decoded frame until the memory budget is reached.
+    AllFrames,
+}
+
+/// Default cache budget: 64 MiB.
+const DEFAULT_CACHE_BUDGET: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct FrameCache {
@@ -1899,6 +2146,52 @@ struct FrameCache {
     /// series and answers any index.
     whole: bool,
     dataset: Option<Arc<Dataset>>,
+    /// Extra isolated frames kept by [`CachePolicy::AllFrames`].
+    frames: std::collections::HashMap<u32, Arc<Dataset>>,
+    /// Approximate bytes held by `frames`.
+    bytes: usize,
+}
+
+impl FrameCache {
+    fn clear(&mut self) {
+        self.frame = 0;
+        self.whole = false;
+        self.dataset = None;
+        self.frames.clear();
+        self.bytes = 0;
+    }
+}
+
+/// The dataset a frame is rendered from: the source itself, or a cached
+/// decoded dataset for an encapsulated image.
+enum FrameData<'a> {
+    Borrowed(&'a Dataset),
+    Shared(Arc<Dataset>),
+}
+
+impl FrameData<'_> {
+    fn as_dataset(&self) -> &Dataset {
+        match self {
+            FrameData::Borrowed(dataset) => dataset,
+            FrameData::Shared(dataset) => dataset,
+        }
+    }
+}
+
+/// Approximate decoded bytes held by one cache entry.
+fn decoded_frame_bytes(dataset: &Dataset, isolated: bool) -> usize {
+    PixelDataRef::from_dataset(dataset)
+        .ok()
+        .and_then(|pixel| {
+            let frame = pixel.get_frame(0).ok()?;
+            let frames = if isolated {
+                1
+            } else {
+                usize::try_from(pixel.number_of_frames()).ok()?
+            };
+            Some(frame.size() as usize * frames.max(1))
+        })
+        .unwrap_or(0)
 }
 
 impl DicomImage {
@@ -1945,6 +2238,8 @@ impl DicomImage {
             palette_lut,
             overlays,
             decoded: Arc::new(std::sync::Mutex::new(FrameCache::default())),
+            cache_policy: CachePolicy::default(),
+            cache_budget: DEFAULT_CACHE_BUDGET,
             dataset: owned,
             frame,
             window_override: None,
@@ -2056,6 +2351,104 @@ impl DicomImage {
         &mut self.transform
     }
 
+    /// The wrapped data set (the escape hatch for tags not in [`ImageInfo`]).
+    pub fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
+
+    /// The decoded-frame cache policy.
+    pub fn cache_policy(&self) -> CachePolicy {
+        self.cache_policy
+    }
+
+    /// Sets the decoded-frame cache policy.
+    pub fn set_cache_policy(&mut self, policy: CachePolicy) -> &mut Self {
+        self.cache_policy = policy;
+        self
+    }
+
+    /// Sets the decoded-frame cache budget in bytes; `0` disables caching.
+    pub fn set_cache_budget(&mut self, bytes: usize) -> &mut Self {
+        self.cache_budget = bytes;
+        self
+    }
+
+    /// Drops every cached decoded frame.
+    pub fn clear_cache(&self) {
+        let mut cache = self
+            .decoded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.clear();
+    }
+
+    /// Metadata for the current frame.
+    ///
+    /// This is a metadata snapshot: it never reads pixel data. When no window
+    /// tag exists, `window` is `None` and `window_source` is
+    /// [`WindowSource::Auto`]. [`Self::render_with_info`] reports the window
+    /// that was actually applied.
+    pub fn info(&self) -> Result<ImageInfo, Error> {
+        ImageInfo::from_dataset(&self.dataset, self.frame)
+    }
+
+    /// Renders the current frame with the metadata that was actually applied
+    /// (automatic window, overrides and resolved rescale included).
+    pub fn render_with_info(&self) -> Result<RenderedImage, Error> {
+        self.render_frame_with_info(self.frame)
+    }
+
+    /// Renders the current frame and applies `ICC Profile (0028,2000)` when it is
+    /// an RGB matrix/TRC profile.
+    ///
+    /// A missing profile is a no-op; an unsupported (LUT/gray) or malformed
+    /// profile is an error rather than silently showing wrong colours.
+    pub fn render_with_icc(&self) -> Result<RenderedImage, Error> {
+        let mut rendered = self.render_with_info()?;
+        if let Some(transform) = IccTransform::from_dataset(self.dataset())? {
+            transform.apply_to(&mut rendered.image);
+        }
+        Ok(rendered)
+    }
+
+    fn render_frame_with_info(&self, frame: u32) -> Result<RenderedImage, Error> {
+        let (image, options) = self.render_frame_details(frame)?;
+        let mut info = ImageInfo::from_dataset(&self.dataset, frame)?;
+        if let Some(options) = &options {
+            info.apply_effective_options(options, self.window_override.is_some());
+        }
+        Ok(RenderedImage { info, image })
+    }
+
+    /// Iterates every frame, rendering one at a time.
+    pub fn frames(&self) -> FrameSequence<'_> {
+        FrameSequence::new(self, 0..self.number_of_frames())
+    }
+
+    /// Renders `frames` in order into `sink`, holding at most one frame.
+    ///
+    /// Each frame is wrapped in [`ImageSink::frame_begin`]/[`ImageSink::frame_end`];
+    /// single-frame sinks (PNG/BMP) receive each frame as a separate image and
+    /// should not be used for sequences.
+    pub fn render_sequence_into(
+        &self,
+        frames: impl IntoIterator<Item = u32>,
+        sink: &mut dyn ImageSink,
+    ) -> Result<(), Error> {
+        for frame in frames {
+            let (data, decode_frame, overlay_frame) = self.frame_source(frame)?;
+            let dataset = data.as_dataset();
+            let decoded = DecodedFrame::decode(dataset, decode_frame)?;
+            let (params, _) =
+                self.render_params(dataset, decoded.reader(), decode_frame, overlay_frame)?;
+            let (effective, layout) = engine::output_layout(decoded.info(), &params)?;
+            sink.frame_begin(&effective, layout)?;
+            render_frame_into(decoded.reader(), decoded.info(), &params, sink)?;
+            sink.frame_end()?;
+        }
+        Ok(())
+    }
+
     /// Renders the current frame.
     pub fn render(&self) -> Result<RawImage, Error> {
         self.render_frame(self.frame)
@@ -2068,120 +2461,465 @@ impl DicomImage {
     /// decode is cached; a codec without frame isolation decodes the whole
     /// series once and serves every frame from it.
     pub fn render_frame(&self, frame: u32) -> Result<RawImage, Error> {
+        Ok(self.render_frame_details(frame)?.0)
+    }
+
+    /// Renders `frame` and also returns the resolved grayscale options, so
+    /// [`Self::render_with_info`] can report the display settings that were
+    /// actually applied.
+    fn render_frame_details(
+        &self,
+        frame: u32,
+    ) -> Result<(RawImage, Option<GrayscaleRenderOptions>), Error> {
+        let (data, decoded_frame, overlay_frame) = self.frame_source(frame)?;
+        let dataset = data.as_dataset();
+        let decoded = DecodedFrame::decode(dataset, decoded_frame)?;
+        let (params, options) =
+            self.render_params(dataset, decoded.reader(), decoded_frame, overlay_frame)?;
+        let image = render_to_image(decoded.reader(), decoded.info(), &params)?;
+        Ok((image, options))
+    }
+
+    /// The dataset and frame index a render or decode starts from, plus the
+    /// source frame index overlays are selected by.
+    ///
+    /// Native images borrow the source dataset. Encapsulated images decode one
+    /// frame through the cache; the lock covers the decode only.
+    fn frame_source(&self, frame: u32) -> Result<(FrameData<'_>, u32, u32), Error> {
         if !self.dataset.transfer_syntax().is_encapsulated() {
-            return self.render_decoded(&self.dataset, frame, frame);
+            return Ok((FrameData::Borrowed(&self.dataset), frame, frame));
         }
-        // The cache lock covers the decode only: the render itself must not hold
-        // it, or two threads rendering two frames of one image would serialize
-        // on an operation that used to be lock-free.
+        let caching = self.cache_policy != CachePolicy::None && self.cache_budget > 0;
+        if !caching {
+            let (decoded, isolated) = decode_render_frame(&self.dataset, frame)?;
+            let decoded_frame = if isolated { 0 } else { frame };
+            return Ok((FrameData::Shared(Arc::new(decoded)), decoded_frame, frame));
+        }
         let (dataset, decoded_frame) = {
             let mut cache = self
                 .decoded
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let reusable = match cache.dataset.as_ref() {
-                Some(_) => cache.whole || cache.frame == frame,
-                None => false,
-            };
-            if !reusable {
-                let (decoded, isolated) = decode_render_frame(&self.dataset, frame)?;
-                cache.dataset = Some(Arc::new(decoded));
-                cache.frame = frame;
-                cache.whole = !isolated;
+            if cache.whole {
+                let dataset =
+                    Arc::clone(cache.dataset.as_ref().expect("whole cache has a dataset"));
+                return Ok((FrameData::Shared(dataset), frame, frame));
             }
-            let decoded_frame = if cache.whole { frame } else { 0 };
-            (
-                Arc::clone(cache.dataset.as_ref().expect("decoded above")),
-                decoded_frame,
-            )
+            if self.cache_policy == CachePolicy::AllFrames {
+                if let Some(dataset) = cache.frames.get(&frame) {
+                    return Ok((FrameData::Shared(Arc::clone(dataset)), 0, frame));
+                }
+            }
+            if cache.frame == frame {
+                if let Some(dataset) = &cache.dataset {
+                    return Ok((FrameData::Shared(Arc::clone(dataset)), 0, frame));
+                }
+            }
+            let (decoded, isolated) = decode_render_frame(&self.dataset, frame)?;
+            let decoded_frame = if isolated { 0 } else { frame };
+            let bytes = decoded_frame_bytes(&decoded, isolated);
+            let decoded = Arc::new(decoded);
+            if !isolated {
+                cache.whole = true;
+                cache.dataset = Some(Arc::clone(&decoded));
+                cache.frames.clear();
+                cache.bytes = bytes;
+            } else if self.cache_policy == CachePolicy::AllFrames {
+                if cache.bytes + bytes <= self.cache_budget {
+                    cache.frames.insert(frame, Arc::clone(&decoded));
+                    cache.bytes += bytes;
+                }
+            } else if bytes <= self.cache_budget {
+                cache.frame = frame;
+                cache.dataset = Some(Arc::clone(&decoded));
+                cache.bytes = bytes;
+            }
+            (decoded, decoded_frame)
         };
-        // Overlays live on the source data set and are selected by the requested
-        // frame: an isolated decoded frame carries none, and its index is 0.
-        self.render_decoded(&dataset, decoded_frame, frame)
+        Ok((FrameData::Shared(dataset), decoded_frame, frame))
     }
 
-    /// Renders one frame of an already decoded dataset.
+    /// Renders the current frame as rows into `sink`.
     ///
-    /// `overlay_frame` is the index in the source data set, which is what an
-    /// overlay group's `ImageFrameOrigin` refers to.
-    fn render_decoded(
+    /// A transform, a scale and an output region are banded: each band reads only
+    /// the source rows it needs (design §6.2). The sink receives metadata whose
+    /// window/rescale/invert fields are the ones actually applied.
+    pub fn render_into(&self, sink: &mut dyn ImageSink) -> Result<(), Error> {
+        self.render_into_inner(sink, None)
+    }
+
+    /// [`Self::render_into`] with cancellation and progress control.
+    pub fn render_into_with_control(
+        &self,
+        sink: &mut dyn ImageSink,
+        control: &RenderControl,
+    ) -> Result<(), Error> {
+        self.render_into_inner(sink, Some(control))
+    }
+
+    fn render_into_inner(
+        &self,
+        sink: &mut dyn ImageSink,
+        control: Option<&RenderControl>,
+    ) -> Result<(), Error> {
+        let frame = self.frame;
+        let (data, decode_frame, overlay_frame) = self.frame_source(frame)?;
+        let dataset = data.as_dataset();
+        let decoded = DecodedFrame::decode(dataset, decode_frame)?;
+        let (params, _) =
+            self.render_params(dataset, decoded.reader(), decode_frame, overlay_frame)?;
+        match control {
+            Some(control) => render_frame_into_with_control(
+                decoded.reader(),
+                decoded.info(),
+                &params,
+                sink,
+                control,
+            ),
+            None => render_frame_into(decoded.reader(), decoded.info(), &params, sink),
+        }
+    }
+
+    /// Streams the `rect` part of the final output into `sink`.
+    ///
+    /// `rect` is in output coordinates (after transform and scale);
+    /// `ImageLayout.origin` carries its position, and `row(y)` is region-local.
+    /// Without a transform, scale or overlay the rectangle is read directly;
+    /// otherwise each band reads the source rectangle it maps to (design §6.4),
+    /// so a tile never costs a whole frame.
+    pub fn render_region_into(
+        &self,
+        rect: PixelRect,
+        sink: &mut dyn ImageSink,
+    ) -> Result<(), Error> {
+        let frame = self.frame;
+        let (data, decode_frame, overlay_frame) = self.frame_source(frame)?;
+        let dataset = data.as_dataset();
+        let decoded = DecodedFrame::decode(dataset, decode_frame)?;
+        let (params, _) =
+            self.render_params(dataset, decoded.reader(), decode_frame, overlay_frame)?;
+        render_region_into(decoded.reader(), decoded.info(), &params, rect, sink)
+    }
+
+    /// Renders the current frame into a 16-bit or float buffer.
+    ///
+    /// `format` is `Gray16`, `Rgba16` or `F32`. Monochrome `Gray16` uses the
+    /// window at full 16-bit precision; other combinations expand the 8-bit
+    /// display value to the target range.
+    pub fn render16(&self, format: RowFormat) -> Result<RenderedImage16, Error> {
+        if !matches!(
+            format,
+            RowFormat::Gray16 | RowFormat::Rgba16 | RowFormat::F32
+        ) {
+            return Err(unsupported("render16 needs Gray16, Rgba16 or F32 output"));
+        }
+        let mut sink = ImageBufferSink {
+            format,
+            info: None,
+            width: 0,
+            height: 0,
+            bytes: Vec::new(),
+        };
+        self.render_into(&mut sink)?;
+        Ok(RenderedImage16 {
+            info: sink.info.expect("render_into begins the sink"),
+            width: sink.width,
+            height: sink.height,
+            format,
+            bytes: sink.bytes,
+        })
+    }
+
+    /// Streams the current frame to `path`: `.bmp` writes BMP (top-down),
+    /// anything else writes PNG. The header colour choice comes from the render
+    /// itself (see [`ImageLayout::color`]).
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
+        let path = path.as_ref();
+        let writer = std::io::BufWriter::new(std::fs::File::create(path)?);
+        if is_bmp_path(path) {
+            let mut sink = BmpSink::new(writer);
+            self.render_into(&mut sink)
+        } else {
+            let mut sink = PngSink::new(writer);
+            self.render_into(&mut sink)
+        }
+    }
+
+    /// Decodes one frame into a band-addressable reader.
+    ///
+    /// Encapsulated frames share the render cache, so a decode is not repeated.
+    pub fn decode_frame(&self, frame: u32) -> Result<DecodedFrame, Error> {
+        let (data, decode_frame, _) = self.frame_source(frame)?;
+        DecodedFrame::decode(data.as_dataset(), decode_frame)
+    }
+
+    /// Resolves the band-engine parameters for `frame`.
+    fn render_params(
         &self,
         dataset: &Dataset,
+        reader: &FrameReader,
         frame: u32,
         overlay_frame: u32,
-    ) -> Result<RawImage, Error> {
+    ) -> Result<(RenderParams, Option<GrayscaleRenderOptions>), Error> {
         use crate::pixel::photometric::PhotometricInterpretation as Pi;
         let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
-            Some(s) => Pi::parse(s),
+            Some(value) => Pi::parse(value),
             None => Pi::infer_from_dataset(dataset),
         };
-        // Only true monochrome goes through the window pipeline; palettes are
-        // single-sample but must use the palette path (not grayscale windowing).
         let grayscale = matches!(pi, Pi::Monochrome1 | Pi::Monochrome2);
-
-        let mut image = if grayscale {
-            // Reuse the LUT tables parsed once at construction; only the
-            // window is resolved per frame.
-            let (options, automatic_window) = GrayscaleRenderOptions::from_dataset_frame_parts(
-                dataset,
-                frame,
-                self.voi_lut.clone(),
-                self.modality_lut.clone(),
-            );
-            render_grayscale_with_threshold(
-                dataset,
-                frame,
-                options,
-                automatic_window,
-                PARALLEL_MIN_PIXELS,
-                |options| {
-                    if let Some((center, width)) = self.window_override {
-                        options.window_center = center;
-                        options.window_width = width;
-                        options.use_voi_lut = false;
-                        options.voi_lut = None;
-                        options.voi_lut_function = VoiFunction::Linear;
-                    }
-                    if let Some(user) = self.invert_override {
-                        // The user's control toggles the PI polarity (PR-C-03).
-                        options.invert ^= user;
-                    }
-                },
-            )?
-        } else {
-            // A cached palette LUT is threaded in; the free entry point still
-            // resolves its own for one-off renders.
-            if matches!(pi, Pi::PaletteColor) {
-                render_palette_frame(dataset, frame, self.palette_lut.as_deref())?
-            } else {
-                render_frame(dataset, frame)?
-            }
-        };
-
-        // Output LUT (colormap) applies only to grayscale display, before overlays.
+        let (mut resolved, window_source) = GrayscaleRenderOptions::from_dataset_frame_parts(
+            dataset,
+            frame,
+            self.voi_lut.clone(),
+            self.modality_lut.clone(),
+        );
         if grayscale {
-            if let Some(table) = &self.colormap {
-                image.apply_colormap(table);
+            if let Some((center, width)) = self.window_override {
+                resolved.window_center = center;
+                resolved.window_width = width;
+                resolved.use_voi_lut = false;
+                resolved.voi_lut = None;
+                resolved.voi_lut_function = VoiFunction::Linear;
+            }
+            if let Some(user) = self.invert_override {
+                resolved.invert ^= user;
             }
         }
-
+        let mut params = RenderParams {
+            grayscale: resolved,
+            palette: self.palette_lut.clone(),
+            colormap: self.colormap.clone(),
+            overlays: Vec::new(),
+            overlay_color: self.overlay_color,
+            transform: self.transform.clone(),
+            scale: self.scale,
+            band_bytes: RenderParams::default().band_bytes,
+            window_source: if grayscale && self.window_override.is_some() {
+                WindowSource::Explicit
+            } else {
+                window_source
+            },
+        };
         if self.show_overlays {
-            composite_overlay_list(
-                &mut image,
-                &self.dataset,
-                &self.overlays,
-                overlay_frame,
-                self.overlay_color,
-            );
+            params.overlays = engine::load_overlays(&self.dataset, &self.overlays, overlay_frame);
         }
-        if self.transform.changes_pixels() {
-            image = self.transform.apply_to(&image);
-        }
-        if self.scale != 1.0 && self.scale.is_finite() && self.scale > 0.0 {
-            image = image.scaled(self.scale);
-        }
-        Ok(image)
+        engine::resolve_auto_window(&mut params, dataset, reader)?;
+        let options = grayscale.then(|| params.grayscale.clone());
+        Ok((params, options))
     }
+}
+
+/// A rendered frame at 16-bit or float precision (design §13 F1).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct RenderedImage16 {
+    /// Metadata for the source frame.
+    pub info: ImageInfo,
+    /// Output width in pixels.
+    pub width: u32,
+    /// Output height in pixels.
+    pub height: u32,
+    /// Row format (`Gray16`, `Rgba16` or `F32`).
+    pub format: RowFormat,
+    /// Interleaved rows in `format`, top to bottom.
+    pub bytes: Vec<u8>,
+}
+
+impl RenderedImage16 {
+    /// Encodes the image as a 16-bit PNG (Gray16 or Rgba16).
+    pub fn to_png(&self) -> Result<Vec<u8>, Error> {
+        if !matches!(self.format, RowFormat::Gray16 | RowFormat::Rgba16) {
+            return Err(unsupported("PNG needs Gray16 or Rgba16 output"));
+        }
+        let color = self.format == RowFormat::Rgba16;
+        let mut bytes = Vec::new();
+        {
+            let mut sink = PngSink::with_format(&mut bytes, self.format);
+            sink.begin(
+                &self.info,
+                ImageLayout {
+                    width: self.width,
+                    height: self.height,
+                    origin: (0, 0),
+                    format: self.format,
+                    color,
+                },
+            )?;
+            let row_bytes = self.width as usize * self.format.bytes_per_pixel();
+            for y in 0..self.height {
+                let start = y as usize * row_bytes;
+                sink.row(y, &self.bytes[start..start + row_bytes])?;
+            }
+            sink.end()?;
+        }
+        Ok(bytes)
+    }
+
+    /// Saves the image as a 16-bit PNG.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
+        std::fs::write(path, self.to_png()?)?;
+        Ok(())
+    }
+}
+
+/// Collects engine rows into a [`RenderedImage16`] buffer.
+struct ImageBufferSink {
+    format: RowFormat,
+    info: Option<ImageInfo>,
+    width: u32,
+    height: u32,
+    bytes: Vec<u8>,
+}
+
+impl ImageSink for ImageBufferSink {
+    fn preferred_format(&self) -> RowFormat {
+        self.format
+    }
+
+    fn begin(&mut self, info: &ImageInfo, layout: ImageLayout) -> Result<(), Error> {
+        if layout.format != self.format {
+            return Err(unsupported("the sink format differs from the layout"));
+        }
+        self.info = Some(info.clone());
+        self.width = layout.width;
+        self.height = layout.height;
+        self.bytes.clear();
+        Ok(())
+    }
+
+    fn row(&mut self, _y: u32, row: &[u8]) -> Result<(), Error> {
+        let expected = self.width as usize * self.format.bytes_per_pixel();
+        if row.len() != expected {
+            return Err(unsupported("the row length differs from the layout width"));
+        }
+        self.bytes.extend_from_slice(row);
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+/// Iterator over a [`DicomImage`]'s frames (design §13 F5).
+pub struct FrameSequence<'a> {
+    image: &'a DicomImage,
+    next: u32,
+    end: u32,
+}
+
+impl<'a> FrameSequence<'a> {
+    /// Iterates `frames`, clipped to the image's frame count.
+    pub fn new(image: &'a DicomImage, frames: std::ops::Range<u32>) -> Self {
+        let end = frames.end.min(image.number_of_frames());
+        FrameSequence {
+            image,
+            next: frames.start.min(end),
+            end,
+        }
+    }
+}
+
+impl Iterator for FrameSequence<'_> {
+    type Item = Result<RenderedImage, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next >= self.end {
+            return None;
+        }
+        let frame = self.next;
+        self.next += 1;
+        Some(self.image.render_frame_with_info(frame))
+    }
+}
+
+/// A rendered frame plus the metadata that was applied (P1 pull API).
+///
+/// `info` describes the **source** frame, so `info.width`/`height` are source
+/// dimensions while `image.width()`/`height()` include transform and scale.
+/// A grayscale image whose window was derived from its pixels
+/// (`WindowSource::Auto`) reports the resolved window here.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct RenderedImage {
+    /// Source metadata plus the display settings actually applied.
+    pub info: ImageInfo,
+    /// Output pixels; dimensions include transform and scale.
+    pub image: RawImage,
+}
+
+impl std::ops::Deref for RenderedImage {
+    type Target = RawImage;
+
+    fn deref(&self) -> &RawImage {
+        &self.image
+    }
+}
+
+impl std::ops::DerefMut for RenderedImage {
+    fn deref_mut(&mut self) -> &mut RawImage {
+        &mut self.image
+    }
+}
+
+impl RenderedImage {
+    /// Splits into metadata and pixels.
+    pub fn into_parts(self) -> (ImageInfo, RawImage) {
+        (self.info, self.image)
+    }
+
+    /// Writes the image to `path` through the streaming sinks: `.bmp` writes
+    /// BMP (top-down), anything else writes PNG.
+    ///
+    /// Colour output is detected from the pixels, so a grayscale image with a
+    /// colormap or an overlay keeps an RGB PNG while a plain grayscale render
+    /// stays single-channel.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
+        let path = path.as_ref();
+        let writer = std::io::BufWriter::new(std::fs::File::create(path)?);
+        let color = image_has_colour(&self.image);
+        let layout = ImageLayout {
+            width: self.image.width(),
+            height: self.image.height(),
+            origin: (0, 0),
+            format: RowFormat::Bgra8,
+            color,
+        };
+        if is_bmp_path(path) {
+            let mut sink = BmpSink::new(writer);
+            self.write_to(&mut sink, layout)
+        } else {
+            let mut sink = PngSink::new(writer);
+            self.write_to(&mut sink, layout)
+        }
+    }
+
+    fn write_to(&self, sink: &mut dyn ImageSink, layout: ImageLayout) -> Result<(), Error> {
+        sink.begin(&self.info, layout)?;
+        let row_bytes = self.image.width() as usize * 4;
+        for y in 0..self.image.height() {
+            let start = y as usize * row_bytes;
+            sink.row(y, &self.image.as_bytes()[start..start + row_bytes])?;
+        }
+        sink.end()
+    }
+}
+
+/// True when any pixel is not grey.
+fn image_has_colour(image: &RawImage) -> bool {
+    image
+        .as_bytes()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[0] != pixel[1] || pixel[1] != pixel[2])
+}
+
+/// `.bmp` extension (case-insensitive) selects the BMP sink.
+fn is_bmp_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("bmp"))
 }
 
 /// True when the overlay's `(60xx,0040)` OverlayType is Graphics (`G...`), the
@@ -2209,6 +2947,7 @@ fn overlay_covers_frame(overlay: &OverlayData, frame: u32) -> bool {
 /// The buffer is returned (not a sample vector) so the colour paths can read
 /// samples straight out of it instead of materialising a `Vec<u16>` per frame
 /// (FEAT-22).
+#[cfg(test)]
 fn frame_buffer(
     pixel: &PixelDataRef<'_>,
     frame: u32,
@@ -2227,6 +2966,7 @@ fn frame_buffer(
 }
 
 /// RgbColorPipeline (docs): 3 samples per pixel → BGRA directly.
+#[cfg(test)]
 fn render_rgb_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     let pixel = PixelDataRef::from_dataset(dataset)?;
     if pixel.samples_per_pixel() != 3 {
@@ -2290,7 +3030,7 @@ fn render_rgb_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
 /// and re-allocated the entry table on every render. The flat table is
 /// indexed by the normalised stored value, so a pixel costs one normalize and
 /// one indexed read.
-struct PaletteLut {
+pub struct PaletteLut {
     /// `1 << stored` BGRA entries (or `1 << BitsAllocated` when the depth
     /// metadata is malformed), indexed by the normalised value.
     table: Vec<[u8; 4]>,
@@ -2308,6 +3048,12 @@ impl std::fmt::Debug for PaletteLut {
 }
 
 impl PaletteLut {
+    /// Resolves the palette LUT of a PALETTE COLOR dataset.
+    pub fn from_dataset(dataset: &Dataset) -> Result<Self, Error> {
+        let pixel = PixelDataRef::from_dataset(dataset)?;
+        Self::build(&pixel)
+    }
+
     fn build(pixel: &PixelDataRef<'_>) -> Result<Self, Error> {
         let palette = pixel.palette_color_lut_checked()?;
         let first_mapped = pixel.palette_first_mapped().unwrap_or(0);
@@ -2367,6 +3113,7 @@ fn palette_lut_builds() -> usize {
 ///
 /// `lut` is the table cached by [`DicomImage`]; the free [`render_frame`] entry
 /// point passes `None` and builds one for that call.
+#[cfg(test)]
 fn render_palette_frame(
     dataset: &Dataset,
     frame: u32,
@@ -2509,6 +3256,7 @@ impl YbrOffsets {
 /// raw-sample → 8-bit-value map (the map applies `BitDepth::normalize` and the
 /// 16→8 / low-stored-bit shifts).
 #[inline(always)]
+#[cfg(test)]
 fn ybr_sample<const SIXTEEN: bool, F: Fn(u16) -> u8>(raw: &[u8], map: &F, index: usize) -> u8 {
     if SIXTEEN {
         map(u16::from_ne_bytes([raw[index * 2], raw[index * 2 + 1]]))
@@ -2521,6 +3269,7 @@ fn ybr_sample<const SIXTEEN: bool, F: Fn(u16) -> u8>(raw: &[u8], map: &F, index:
 /// planar 4:4:4, interleaved 4:2:2, planar 4:2:0). `sample_map` turns one raw
 /// stored sample into its 8-bit-range value, so the per-pixel work is clamped
 /// adds, and `partial` selects the range-expanding tables.
+#[cfg(test)]
 fn render_ybr_bytes<F: Fn(u16) -> u8>(
     raw: &[u8],
     dims: (usize, usize),
@@ -2610,6 +3359,7 @@ fn render_ybr_bytes<F: Fn(u16) -> u8>(
     Ok(bytes)
 }
 
+#[cfg(test)]
 fn emit_ybr_444_interleaved<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     raw: &[u8],
     map: &F,
@@ -2627,6 +3377,7 @@ fn emit_ybr_444_interleaved<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     }
 }
 
+#[cfg(test)]
 fn emit_ybr_444_planar<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     raw: &[u8],
     count: usize,
@@ -2644,6 +3395,7 @@ fn emit_ybr_444_planar<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     }
 }
 
+#[cfg(test)]
 fn emit_ybr_422<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     raw: &[u8],
     width: usize,
@@ -2673,6 +3425,7 @@ fn emit_ybr_422<const SIXTEEN: bool, F: Fn(u16) -> u8>(
 
 /// 4:2:0 (PS3.3 C.7.6.3.1.3): the luma plane with rows padded to an even width,
 /// then the Cb and Cr planes, each one sample per 2×2 luma group.
+#[cfg(test)]
 fn emit_ybr_420<const SIXTEEN: bool, F: Fn(u16) -> u8>(
     raw: &[u8],
     width: usize,
@@ -2704,6 +3457,7 @@ fn emit_ybr_420<const SIXTEEN: bool, F: Fn(u16) -> u8>(
 /// studio/limited range) and YBR_PARTIAL_420 (4:2:0, studio range). Compressed
 /// YBR_ICT/RCT reach here only via the codec layer, so this handles native
 /// 8/16-bit 4:4:4, 4:2:2 and 4:2:0 data.
+#[cfg(test)]
 fn render_ybr_frame(
     dataset: &Dataset,
     frame: u32,
@@ -3687,35 +4441,6 @@ mod tests {
     }
 
     #[test]
-    fn parallel_pixel_rows_are_byte_identical_to_serial() {
-        // 512x512 = 262144 px exceeds PARALLEL_MIN_PIXELS: threshold 0 takes the
-        // threaded path, usize::MAX forces serial. Output must match byte for byte.
-        let (w, h) = (512u16, 512u16);
-        let samples: Vec<u16> = (0..(w as usize * h as usize))
-            .map(|i| ((i * 37) % 4096) as u16)
-            .collect();
-        let ds = gray_image(w, h, 16, &samples, Some(2048.0), Some(4096.0));
-        let options = GrayscaleRenderOptions::from_dataset(&ds).unwrap();
-        let serial =
-            render_grayscale_with_threshold(&ds, 0, options.clone(), false, usize::MAX, |_| {})
-                .unwrap();
-        let parallel =
-            render_grayscale_with_threshold(&ds, 0, options.clone(), false, 0, |_| {}).unwrap();
-        assert_eq!(
-            parallel.as_bytes(),
-            serial.as_bytes(),
-            "threaded bands match the serial bytes"
-        );
-        // the shipped entry point (real threshold) also matches on this large frame
-        let shipped = render_grayscale_with_options(&ds, 0, &options).unwrap();
-        assert_eq!(
-            shipped.as_bytes(),
-            serial.as_bytes(),
-            "shipped threshold preserves the bytes"
-        );
-    }
-
-    #[test]
     fn rendered_image_encodes_to_a_well_formed_png() {
         let ds = gray_image(2, 2, 16, &[0, 255, 512, 1023], Some(511.0), Some(1024.0));
         let image = render_grayscale_frame(&ds, 0).unwrap();
@@ -3754,7 +4479,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_window_reads_a_lazy_gray_frame_once() {
+    fn automatic_window_never_materializes_a_lazy_gray_frame() {
         use crate::model::buffer::ByteBuffer;
         use std::borrow::Cow;
         use std::io;
@@ -3778,6 +4503,17 @@ mod tests {
             fn data(&self) -> io::Result<Cow<'_, [u8]>> {
                 self.reads.fetch_add(1, Ordering::Relaxed);
                 Ok(Cow::Borrowed(&self.pixels))
+            }
+
+            fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                let start = usize::try_from(offset)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset"))?;
+                let end = start
+                    .checked_add(buf.len())
+                    .filter(|end| *end <= self.pixels.len())
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range"))?;
+                buf.copy_from_slice(&self.pixels[start..end]);
+                Ok(())
             }
         }
 
@@ -3805,11 +4541,19 @@ mod tests {
         ));
 
         assert_eq!(render_grayscale_frame(&ds, 0).unwrap().as_bytes(), expected);
-        assert_eq!(buffer.reads.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            buffer.reads.load(Ordering::Relaxed),
+            0,
+            "the band path reads ranges, never the whole buffer"
+        );
 
         let image = DicomImage::from_dataset(&ds).unwrap();
         assert_eq!(image.render().unwrap().as_bytes(), expected);
-        assert_eq!(buffer.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            buffer.reads.load(Ordering::Relaxed),
+            0,
+            "a second render still never materializes the frame"
+        );
     }
 
     #[test]
@@ -4467,7 +5211,7 @@ mod tests {
         pixel.add_frame([1, 2, 3, 4]).unwrap();
         pixel.add_frame([5, 6, 7, 8]).unwrap();
 
-        let image = DicomImage::from_dataset(&ds).expect("structure is valid");
+        let mut image = DicomImage::from_dataset(&ds).expect("structure is valid");
         assert_eq!(
             DECODES.load(Ordering::SeqCst),
             0,
@@ -4515,6 +5259,41 @@ mod tests {
             second.as_bytes(),
             reference.as_bytes(),
             "the overlay must be composited for the requested frame"
+        );
+
+        // F10: cache policy and budget.
+        let base = DECODES.load(Ordering::SeqCst);
+        image.set_cache_policy(CachePolicy::None);
+        image.render_frame(0).unwrap();
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            base + 1,
+            "CachePolicy::None decodes on every render"
+        );
+        image.set_cache_policy(CachePolicy::AllFrames);
+        image.render_frame(0).unwrap();
+        assert_eq!(DECODES.load(Ordering::SeqCst), base + 2);
+        image.render_frame(0).unwrap();
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            base + 2,
+            "AllFrames reuses a decoded frame"
+        );
+        image.clear_cache();
+        image.render_frame(1).unwrap();
+        assert_eq!(DECODES.load(Ordering::SeqCst), base + 3);
+        image.render_frame(1).unwrap();
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            base + 3,
+            "the frame stays cached after clear_cache until it is decoded again"
+        );
+        image.set_cache_budget(0);
+        image.render_frame(1).unwrap();
+        assert_eq!(
+            DECODES.load(Ordering::SeqCst),
+            base + 4,
+            "a zero budget disables caching"
         );
 
         crate::pixel::codec::reset_codec_registry();
@@ -6024,7 +6803,10 @@ mod tests {
                 invert: true,
                 ..GrayscaleRenderOptions::from_dataset(&ds).unwrap()
             };
-            let image = render_grayscale_with_options(&ds, 0, &options).unwrap();
+            let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+            let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+            params.grayscale = options.clone();
+            let image = render_to_image(decoded.reader(), decoded.info(), &params).unwrap();
 
             let depth = BitDepth::new(bits, options_stored(&ds), options_high_bit(&ds), signed);
             for (i, &raw) in samples.iter().enumerate() {
@@ -6290,6 +7072,12 @@ mod tests {
         let ds = color_image("YBR_FULL_422", 3, 8, &[128, 128, 128], 0);
         assert!(render_frame(&ds, 0).is_err(), "short 4:2:2 rejected");
 
+        // An odd column count leaves 4:2:0's shared luma column of the last
+        // chroma pair undefined, so the layout is refused rather than guessed.
+        let ds = ybr420_image(3, 2, &[0u8; 12]);
+        let err = render_frame(&ds, 0).unwrap_err().to_string();
+        assert!(err.contains("even number of columns"), "{err}");
+
         // planar 4:4:4 shorter than three planes
         let mut ds = color_image("YBR_FULL", 3, 8, &[128, 128, 128, 128, 128, 128], 1);
         ds.insert_or_update(crate::model::item::DicomItem::Element(
@@ -6356,5 +7144,1624 @@ mod tests {
         ));
         let error = render_frame(&ds, 0).expect_err("a 2-byte frame cannot fill 2x2 RGB");
         assert!(error.to_string().contains("shorter"), "{error}");
+    }
+
+    // -- P1: metadata snapshot and pull API --------------------------------
+
+    #[test]
+    fn image_info_reports_a_top_level_window() {
+        let ds = gray_image(2, 1, 16, &[0, 1000], Some(500.0), Some(1000.0));
+        let info = ImageInfo::from_dataset(&ds, 0).unwrap();
+        assert_eq!((info.width, info.height), (2, 1));
+        assert_eq!(info.frames, 1);
+        assert_eq!(
+            info.photometric,
+            crate::pixel::photometric::PhotometricInterpretation::Monochrome2
+        );
+        assert_eq!(info.depth.allocated, 16);
+        assert_eq!(info.window, Some((500.0, 1000.0)));
+        assert_eq!(info.window_source, WindowSource::Dataset);
+        assert_eq!(info.rescale, Some((1.0, 0.0)));
+        assert!(!info.modality_lut);
+        assert!(!info.invert);
+    }
+
+    #[test]
+    fn image_info_reports_a_functional_group_window() {
+        let mut ds = gray_image(2, 2, 8, &[10, 20, 30, 40], None, None);
+        put_per_frame_windows(&mut ds, &[(100.0, 50.0), (200.0, 20.0)]);
+        let info = ImageInfo::from_dataset(&ds, 1).unwrap();
+        assert_eq!(info.window, Some((200.0, 20.0)));
+        assert_eq!(info.window_source, WindowSource::FunctionalGroup);
+    }
+
+    #[test]
+    fn image_info_reports_the_image_pixel_value_window() {
+        let mut ds = gray_image(2, 2, 8, &[10, 20, 30, 40], None, None);
+        ds.insert_value(Tag::SMALLEST_IMAGE_PIXEL_VALUE, 10u16);
+        ds.insert_value(Tag::LARGEST_IMAGE_PIXEL_VALUE, 40u16);
+        let info = ImageInfo::from_dataset(&ds, 0).unwrap();
+        assert_eq!(info.window_source, WindowSource::ImagePixelValue);
+        assert!(
+            info.window.is_some(),
+            "pixel values pin the window endpoints"
+        );
+    }
+
+    #[test]
+    fn image_info_leaves_an_automatic_window_unresolved() {
+        let ds = gray_image(2, 2, 8, &[10, 20, 30, 40], None, None);
+        let info = ImageInfo::from_dataset(&ds, 0).unwrap();
+        assert_eq!(info.window, None);
+        assert_eq!(info.window_source, WindowSource::Auto);
+
+        // The render resolves min/max, so the pull API reports a window.
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let rendered = image.render_with_info().unwrap();
+        assert_eq!(rendered.info.window_source, WindowSource::Auto);
+        assert!(rendered.info.window.is_some(), "render resolves the window");
+        assert_eq!(
+            rendered.image.as_bytes(),
+            image.render().unwrap().as_bytes()
+        );
+    }
+
+    #[test]
+    fn image_info_reports_a_voi_lut() {
+        let mut ds = gray_image(1, 1, 8, &[0], None, None);
+        put_voi_lut(&mut ds, 0, &[0, 255]);
+        let info = ImageInfo::from_dataset(&ds, 0).unwrap();
+        assert_eq!(info.window, None, "a LUT is not a window function");
+        assert_eq!(info.window_source, WindowSource::VoiLut);
+
+        let rendered = DicomImage::from_dataset(&ds)
+            .unwrap()
+            .render_with_info()
+            .unwrap();
+        assert_eq!(rendered.info.window_source, WindowSource::VoiLut);
+        assert_eq!(rendered.info.window, None);
+    }
+
+    #[test]
+    fn image_info_omits_rescale_when_a_modality_lut_applies() {
+        let mut ds = gray_image(1, 1, 8, &[0], Some(128.0), Some(256.0));
+        put_modality_lut(&mut ds, 0, &[0, 255]);
+        let info = ImageInfo::from_dataset(&ds, 0).unwrap();
+        assert!(info.modality_lut);
+        assert_eq!(info.rescale, None, "the LUT replaces slope/intercept");
+    }
+
+    #[test]
+    fn image_info_is_colour_aware() {
+        let ds = color_image("RGB", 3, 8, &[255, 0, 0], 0);
+        let info = ImageInfo::from_dataset(&ds, 0).unwrap();
+        assert_eq!(
+            info.photometric,
+            crate::pixel::photometric::PhotometricInterpretation::Rgb
+        );
+        assert_eq!(info.window, None);
+        assert_eq!(info.window_source, WindowSource::None);
+        assert_eq!(info.rescale, None);
+        assert!(!info.modality_lut);
+    }
+
+    #[test]
+    fn image_info_treats_palette_as_colour_output() {
+        let mut ds = gray_image(1, 1, 8, &[0], Some(1.0), Some(1.0));
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "PALETTE COLOR");
+        let info = ImageInfo::from_dataset(&ds, 0).unwrap();
+        assert_eq!(
+            info.photometric,
+            crate::pixel::photometric::PhotometricInterpretation::PaletteColor
+        );
+        assert_eq!(info.window_source, WindowSource::None);
+    }
+
+    #[test]
+    fn render_with_info_reports_a_window_override() {
+        let ds = gray_image(1, 1, 16, &[1000], Some(2000.0), Some(4000.0));
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.set_window(1000.0, 2.0);
+        let rendered = image.render_with_info().unwrap();
+        assert_eq!(rendered.info.window, Some((1000.0, 2.0)));
+        assert_eq!(rendered.info.window_source, WindowSource::Explicit);
+        assert_eq!(rendered.info.voi_function, VoiFunction::Linear);
+    }
+
+    #[test]
+    fn render_with_info_reports_an_invert_override() {
+        let ds = gray_image(1, 1, 8, &[0], Some(127.5), Some(255.0));
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.set_invert(true);
+        let rendered = image.render_with_info().unwrap();
+        assert!(rendered.info.invert, "the override is reported");
+        assert_eq!(rendered.image.as_bytes()[0], 255);
+    }
+
+    #[test]
+    fn dicom_image_exposes_its_dataset_and_sop_uid() {
+        let mut ds = gray_image(1, 1, 8, &[0], Some(128.0), Some(256.0));
+        ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4");
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        assert!(image.dataset().contains(&Tag::SOP_INSTANCE_UID));
+        assert_eq!(
+            image.info().unwrap().sop_instance_uid.as_deref(),
+            Some("1.2.3.4")
+        );
+    }
+
+    #[test]
+    fn rendered_image_derefs_and_splits() {
+        let ds = gray_image(2, 2, 8, &[0, 1, 2, 3], Some(2.0), Some(4.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let rendered = image.render_with_info().unwrap();
+        assert_eq!(rendered.width(), 2);
+        assert_eq!(rendered.info.frame, 0);
+        let (info, raw) = rendered.into_parts();
+        assert_eq!(info.width, raw.width());
+    }
+
+    #[test]
+    fn rendering_survives_dropping_and_deleting_the_source_file() {
+        use crate::io::file::{DicomFile, FileReadOption, ReadOptions};
+        use crate::io::writer::WriteOptions;
+
+        let samples: Vec<u16> = (0..64 * 64).map(|i| (i % 4096) as u16).collect();
+        let mut ds = gray_image(64, 64, 16, &samples, Some(2048.0), Some(4096.0));
+        ds.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+        );
+        ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5");
+        let bytes = DicomFile::from_dataset(ds)
+            .to_bytes(&WriteOptions::default())
+            .unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "radicom-render-lifetime-{}-{}.dcm",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let options = ReadOptions {
+            read: FileReadOption::ReadLargeOnDemand,
+            large_object_size: 1024,
+            ..ReadOptions::default()
+        };
+        let file = DicomFile::open_with_options(&path, &options).unwrap();
+        let image = DicomImage::from_dataset(&file.dataset).unwrap();
+        let before = image.render().unwrap();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+
+        let after = image.render().unwrap();
+        assert_eq!(
+            after.as_bytes(),
+            before.as_bytes(),
+            "lazy file windows keep reading after the source is gone"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -- P2: typed input, bands, sinks -------------------------------------
+
+    fn engine_image(ds: &Dataset, params: &RenderParams) -> RawImage {
+        let decoded = DecodedFrame::decode(ds, 0).unwrap();
+        render_to_image(decoded.reader(), decoded.info(), params).unwrap()
+    }
+
+    fn ne_bytes(values: &[u16]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|value| value.to_ne_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn band_engine_matches_grayscale_rendering() {
+        let frames = [
+            gray_image(
+                3,
+                2,
+                8,
+                &[0, 40, 80, 120, 200, 255],
+                Some(128.0),
+                Some(256.0),
+            ),
+            gray_image(
+                3,
+                2,
+                16,
+                &[0, 1000, 2048, 3000, 4095, 17],
+                Some(2048.0),
+                Some(4096.0),
+            ),
+            // automatic window: params resolve it before the band render
+            gray_image(3, 2, 8, &[0, 40, 80, 120, 200, 255], None, None),
+            gray_image_32(2, 2, true, &[1, 0xFFFF_FFFF, 0x8000_0000, 5], 0.0, 4.0),
+            single_bit_image(3, 1, &[0b101]),
+        ];
+        for ds in &frames {
+            let expected = render_frame_legacy(ds, 0).unwrap();
+            let actual = engine_image(ds, &RenderParams::from_dataset(ds, 0).unwrap());
+            assert_eq!(
+                actual.as_bytes(),
+                expected.as_bytes(),
+                "band engine matches the whole-frame grayscale path"
+            );
+        }
+    }
+
+    #[test]
+    fn band_engine_matches_colour_rendering() {
+        let ybr_full_16 = ybr_full_image(2, 1, 0, &ne_bytes(&[100, 128, 128, 100, 128, 128]));
+        let frames = [
+            color_image("RGB", 3, 8, &[255, 0, 0, 0, 255, 0, 0, 0, 255], 0),
+            color_image(
+                "RGB",
+                3,
+                16,
+                &[0, 0, 0, 65535, 0, 0, 0, 65535, 0, 1, 2, 3],
+                0,
+            ),
+            // planar RGB: R plane [255, 0], G plane [0, 255], B plane [0, 0]
+            color_image("RGB", 3, 8, &[255, 0, 0, 255, 0, 0], 1),
+            palette_image(),
+            ybr_full_image(2, 1, 0, &[100, 128, 128, 100, 128, 128]),
+            ybr_full_image(2, 1, 1, &[100, 100, 128, 128, 128, 128]),
+            ybr422_image("YBR_FULL_422", 2, &[100, 100, 128, 128]),
+            ybr422_image("YBR_PARTIAL_422", 2, &[100, 100, 128, 128]),
+            ybr420_image(2, 2, &[100, 100, 100, 100, 128, 128]),
+        ];
+        for ds in &frames {
+            let expected = render_frame_legacy(ds, 0).unwrap();
+            let actual = engine_image(ds, &RenderParams::from_dataset(ds, 0).unwrap());
+            assert_eq!(
+                actual.as_bytes(),
+                expected.as_bytes(),
+                "band engine matches the whole-frame colour path"
+            );
+        }
+        let expected = render_frame_legacy(&ybr_full_16, 0).unwrap();
+        let actual = engine_image(
+            &ybr_full_16,
+            &RenderParams::from_dataset(&ybr_full_16, 0).unwrap(),
+        );
+        assert_eq!(actual.as_bytes(), expected.as_bytes(), "16-bit YBR");
+    }
+
+    #[test]
+    fn band_engine_matches_overlay_compositing() {
+        let ds = image_with_embedded_overlay(&[(0, 0), (2, 3)]);
+        let expected = render_frame_with_overlays_legacy(&ds, 0, DEFAULT_OVERLAY_COLOR).unwrap();
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        params.overlays = engine::load_overlays(&ds, &OverlayData::from_dataset(&ds), 0);
+        params.overlay_color = DEFAULT_OVERLAY_COLOR;
+        let actual = engine_image(&ds, &params);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+
+    #[test]
+    fn band_engine_matches_colormap_output() {
+        let ds = gray_image(2, 1, 8, &[0, 200], Some(128.0), Some(256.0));
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let tables = [
+            ColorTable::monochrome2(),
+            ColorTable::from_entries([crate::pixel::Color32::new(255, 0, 0); 256]),
+        ];
+        for table in tables {
+            params.colormap = Some(table.clone());
+            image.set_colormap(Some(table));
+            assert_eq!(
+                engine_image(&ds, &params).as_bytes(),
+                image.render().unwrap().as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn band_engine_matches_transform_and_scale() {
+        let ds = gray_image(
+            4,
+            3,
+            8,
+            &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+            Some(128.0),
+            Some(256.0),
+        );
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.transform().rotate(180);
+        image.transform().flip_x = true;
+        image.transform().pan.x = 1.0;
+        image.transform().pan.y = 1.0;
+        image.transform().scale = 1.25;
+        image.set_scale(1.5);
+        let transform = image.transform().clone();
+        let expected = image.render().unwrap();
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        params.transform = transform;
+        params.scale = 1.5;
+        let actual = engine_image(&ds, &params);
+        assert_eq!(
+            (actual.width(), actual.height()),
+            (expected.width(), expected.height())
+        );
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+
+    /// The whole-frame geometry operators, kept as the byte reference for the
+    /// fused band path (design §6.3, §15): render the source frame, then
+    /// `SpatialTransform::apply_to` and `RawImage::scaled` in that order.
+    fn geometry_reference(
+        reader: &FrameReader,
+        info: &ImageInfo,
+        params: &RenderParams,
+    ) -> RawImage {
+        let mut source = RawImage::new(
+            info.width,
+            info.height,
+            vec![0u8; info.width as usize * info.height as usize * 4],
+        );
+        {
+            let mut sink = RawImageSink::new(&mut source);
+            engine::render_identity_into(reader, info, params, (0, 0), None, &mut sink).unwrap();
+        }
+        let image = if params.transform.changes_pixels() {
+            params.transform.apply_to(&source)
+        } else {
+            source
+        };
+        if engine::valid_scale(params.scale) {
+            image.scaled(params.scale)
+        } else {
+            image
+        }
+    }
+
+    /// Every rotation, flip pair and a pan that both shifts and exposes black.
+    fn geometry_transforms() -> Vec<SpatialTransform> {
+        let mut transforms = Vec::new();
+        for rotation in [0, 90, 180, 270] {
+            for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+                for (x, y) in [(0.0, 0.0), (1.0, 1.0), (-2.0, 1.0)] {
+                    transforms.push(SpatialTransform {
+                        scale: 1.0,
+                        rotation,
+                        flip_x,
+                        flip_y,
+                        pan: Point2 { x, y },
+                    });
+                }
+            }
+        }
+        transforms
+    }
+
+    /// A 3-sample frame with a non-uniform colour ramp.
+    fn rgb_frame(width: u16, height: u16, bits: u16) -> Dataset {
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 3u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "RGB");
+        ds.insert_value(Tag::ROWS, height);
+        ds.insert_value(Tag::COLUMNS, width);
+        ds.insert_value(Tag::BITS_ALLOCATED, bits);
+        ds.insert_value(Tag::BITS_STORED, bits);
+        ds.insert_value(Tag::HIGH_BIT, bits - 1);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        ds.insert_value(Tag::PLANAR_CONFIGURATION, 0u16);
+        let mut bytes = Vec::new();
+        for index in 0..width as usize * height as usize * 3 {
+            let value = ((index * 37) % 256) as u16;
+            if bits == 8 {
+                bytes.push(value as u8);
+            } else {
+                bytes.extend_from_slice(&(value * 257).to_ne_bytes());
+            }
+        }
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ob,
+                std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(bytes)),
+            ),
+        ));
+        ds.set_transfer_syntax(
+            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+        );
+        ds
+    }
+
+    /// Frames covering every photometric path, so one geometry matrix proves the
+    /// fused mapping rather than one conversion.
+    fn geometry_frames() -> Vec<(&'static str, Dataset)> {
+        let mut frames = vec![
+            (
+                "mono8",
+                gray_image(
+                    4,
+                    3,
+                    8,
+                    &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+                    Some(128.0),
+                    Some(256.0),
+                ),
+            ),
+            (
+                "mono16",
+                gray_image(
+                    3,
+                    2,
+                    16,
+                    &[0, 1000, 2000, 3000, 4000, 5000],
+                    Some(2500.0),
+                    Some(5000.0),
+                ),
+            ),
+            ("rgb8", rgb_frame(3, 2, 8)),
+            ("palette", palette_image()),
+            ("overlay", image_with_embedded_overlay(&[(0, 0), (2, 3)])),
+            (
+                "ybr422",
+                ybr422_image_of("YBR_FULL_422", 4, 2, &[100u8; 16]),
+            ),
+            (
+                "ybr420",
+                ybr420_image(
+                    4,
+                    2,
+                    &[100, 90, 110, 120, 100, 90, 110, 120, 128, 120, 130, 140],
+                ),
+            ),
+        ];
+        // 5x2, LSB first: row0 [1,0,1,1,0], row1 [0,1,0,1,1].
+        let mut packed = vec![0u8; 2];
+        for (bit, value) in [1u8, 0, 1, 1, 0, 0, 1, 0, 1, 1].into_iter().enumerate() {
+            if value == 1 {
+                packed[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        frames.push(("one_bit", single_bit_image(5, 2, &packed)));
+        frames
+    }
+
+    #[test]
+    fn fused_geometry_matches_the_whole_frame_operators() {
+        let scales = [(1.0, 1.0), (1.25, 1.0), (1.0, 0.75), (1.5, 1.2), (0.5, 2.0)];
+        for (name, ds) in geometry_frames() {
+            let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+            let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+            // Overlays composite in source coordinates before the transform, so a
+            // scaled band still puts them where the whole-frame render does.
+            params.overlays = engine::load_overlays(&ds, &OverlayData::from_dataset(&ds), 0);
+            for transform in geometry_transforms() {
+                for (first, second) in scales {
+                    params.transform = transform.clone();
+                    params.transform.scale = first;
+                    params.scale = second;
+                    let expected = geometry_reference(decoded.reader(), decoded.info(), &params);
+                    let actual = engine_image(&ds, &params);
+                    assert_eq!(
+                        (actual.width(), actual.height()),
+                        (expected.width(), expected.height()),
+                        "{name} rotation {} pan {:?} scale {first}/{second}",
+                        transform.rotation,
+                        transform.pan
+                    );
+                    assert_eq!(
+                        actual.as_bytes(),
+                        expected.as_bytes(),
+                        "{name} rotation {} flips {}/{} pan {:?} scale {first}/{second}",
+                        transform.rotation,
+                        transform.flip_x,
+                        transform.flip_y,
+                        transform.pan
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_geometry_matches_the_reference_with_a_band_budget_of_one() {
+        let scales = [(1.0, 1.0), (1.5, 1.2), (0.5, 2.0)];
+        for (name, ds) in geometry_frames() {
+            let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+            let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+            params.band_bytes = 1;
+            for transform in geometry_transforms().into_iter().step_by(5) {
+                for (first, second) in scales {
+                    params.transform = transform.clone();
+                    params.transform.scale = first;
+                    params.scale = second;
+                    let expected = geometry_reference(decoded.reader(), decoded.info(), &params);
+                    let actual = engine_image(&ds, &params);
+                    assert_eq!(
+                        actual.as_bytes(),
+                        expected.as_bytes(),
+                        "{name} with one-row bands"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_geometry_matches_the_colormap_and_scale_path() {
+        let ds = gray_image(
+            4,
+            3,
+            8,
+            &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+            Some(128.0),
+            Some(256.0),
+        );
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        params.colormap = Some(ColorTable::from_entries(std::array::from_fn(|index| {
+            crate::pixel::Color32::new(index as u8, 0, 255 - index as u8)
+        })));
+        params.transform.rotation = 270;
+        params.transform.flip_y = true;
+        params.transform.scale = 1.5;
+        params.scale = 0.75;
+        let expected = geometry_reference(decoded.reader(), decoded.info(), &params);
+        let actual = engine_image(&ds, &params);
+        assert!(!actual.as_bytes().is_empty());
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
+
+    #[test]
+    fn fused_single_pixel_regions_match_the_whole_frame_render() {
+        let ds = gray_image(
+            4,
+            3,
+            8,
+            &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+            Some(128.0),
+            Some(256.0),
+        );
+        for angle in [0, 90, 180, 270] {
+            let mut image = DicomImage::from_dataset(&ds).unwrap();
+            image.transform().rotate(angle);
+            image.transform().flip_y = true;
+            image.transform().pan = Point2 { x: 1.0, y: 1.0 };
+            image.transform().scale = 1.5;
+            image.set_scale(0.75);
+            let full = image.render().unwrap();
+            for y in 0..full.height() {
+                for x in 0..full.width() {
+                    let rect = PixelRect::new(x, y, 1, 1);
+                    let mut sink = CollectSink::default();
+                    image.render_region_into(rect, &mut sink).unwrap();
+                    assert_eq!(sink.layout.unwrap().origin, (x, y), "angle {angle}");
+                    let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+                    assert_eq!(
+                        rows,
+                        full_pixel_rows(&full, rect),
+                        "angle {angle} at ({x}, {y})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_subsampled_regions_match_the_whole_frame_render() {
+        let frames = [
+            ybr422_image_of("YBR_FULL_422", 4, 2, &[100u8; 16]),
+            ybr420_image(
+                4,
+                2,
+                &[100, 90, 110, 120, 100, 90, 110, 120, 128, 120, 130, 140],
+            ),
+        ];
+        for ds in frames {
+            for angle in [0, 90] {
+                let mut image = DicomImage::from_dataset(&ds).unwrap();
+                image.transform().rotate(angle);
+                image.transform().pan = Point2 { x: 1.0, y: 1.0 };
+                let full = image.render().unwrap();
+                for y in 0..full.height() {
+                    for x in 0..full.width() {
+                        let rect = PixelRect::new(x, y, 1, 1);
+                        let mut sink = CollectSink::default();
+                        image.render_region_into(rect, &mut sink).unwrap();
+                        let rows: Vec<Vec<u8>> =
+                            sink.rows.into_iter().map(|(_, row)| row).collect();
+                        assert_eq!(
+                            rows,
+                            full_pixel_rows(&full, rect),
+                            "angle {angle} at ({x}, {y})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn render_into_matches_render() {
+        let ds = gray_image(3, 2, 16, &[1, 2, 3, 4, 5, 6], Some(3.0), Some(6.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let expected = image.render().unwrap();
+        let mut output = RawImage::new(
+            expected.width(),
+            expected.height(),
+            vec![0u8; expected.as_bytes().len()],
+        );
+        image
+            .render_into(&mut RawImageSink::new(&mut output))
+            .unwrap();
+        assert_eq!(output.as_bytes(), expected.as_bytes());
+    }
+
+    #[test]
+    fn band_size_does_not_change_the_output() {
+        let samples: Vec<u16> = (0..64 * 8).map(|i| (i % 4096) as u16).collect();
+        let ds = gray_image(64, 8, 16, &samples, Some(2048.0), Some(4096.0));
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let wide = engine_image(&ds, &params);
+        params.band_bytes = 1;
+        let narrow = engine_image(&ds, &params);
+        assert_eq!(wide.as_bytes(), narrow.as_bytes());
+        assert_eq!((narrow.width(), narrow.height()), (64, 8));
+    }
+
+    #[test]
+    fn band_engine_never_materializes_the_pixel_buffer() {
+        use crate::model::buffer::ByteBuffer;
+        use std::borrow::Cow;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingBuffer {
+            inner: crate::model::buffer::MemoryBuffer,
+            reads: std::sync::Arc<AtomicUsize>,
+        }
+
+        impl ByteBuffer for CountingBuffer {
+            fn size(&self) -> u64 {
+                self.inner.size()
+            }
+            fn is_memory(&self) -> bool {
+                true
+            }
+            fn data(&self) -> std::io::Result<Cow<'_, [u8]>> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.data()
+            }
+            fn as_slice(&self) -> Option<&[u8]> {
+                self.inner.as_slice()
+            }
+            fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+                self.inner.borrowed_range(offset, len)
+            }
+            fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                self.inner.get_byte_range(offset, buf)
+            }
+        }
+
+        let samples: Vec<u8> = (0..16 * 16).map(|i| (i % 256) as u8).collect();
+        let mut ds = gray_image(16, 16, 8, &[], Some(128.0), Some(256.0));
+        let reads = std::sync::Arc::new(AtomicUsize::new(0));
+        let counting: crate::model::buffer::SharedBuffer = std::sync::Arc::new(CountingBuffer {
+            inner: crate::model::buffer::MemoryBuffer::from(samples),
+            reads: reads.clone(),
+        });
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(Tag::PIXEL_DATA, Vr::Ob, counting),
+        ));
+
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let image = render_to_image(decoded.reader(), decoded.info(), &params).unwrap();
+        assert_eq!(image.as_bytes().len(), 16 * 16 * 4);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "the band engine must not materialize the pixel buffer"
+        );
+
+        // A rotated and scaled render maps its bands through `read_rect`, which
+        // reads byte ranges too: geometry never materializes the frame either.
+        let mut params = params;
+        params.transform.rotation = 90;
+        params.transform.flip_x = true;
+        params.scale = 1.5;
+        let image = render_to_image(decoded.reader(), decoded.info(), &params).unwrap();
+        assert_eq!((image.width(), image.height()), (24, 24));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "the fused geometry path must not materialize the pixel buffer"
+        );
+    }
+
+    #[test]
+    fn decode_frame_reads_raw_source_rows() {
+        let ds = gray_image(2, 2, 16, &[1, 2, 3, 4], Some(2.0), Some(4.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let decoded = image.decode_frame(0).unwrap();
+        assert_eq!(decoded.info().width, 2);
+        assert_eq!(decoded.reader().layout().format, FrameFormat::Mono);
+        let mut scratch = Vec::new();
+        let band = decoded.reader().read_band(1, 1, &mut scratch).unwrap();
+        assert_eq!(band.bytes, ne_bytes(&[3, 4]).as_slice());
+    }
+
+    #[test]
+    fn render_frame_view_matches_render() {
+        let ds = gray_image(2, 1, 8, &[10, 200], Some(128.0), Some(256.0));
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let layout = *decoded.reader().layout();
+        let mut scratch = Vec::new();
+        let frame = decoded
+            .reader()
+            .read_band(0, 1, &mut scratch)
+            .unwrap()
+            .bytes
+            .to_vec();
+        let view = FrameView::new(layout, &frame).unwrap();
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let mut image = RawImage::new(2, 1, vec![0u8; 8]);
+        {
+            let mut sink = RawImageSink::new(&mut image);
+            render_frame_view(&view, decoded.info(), &params, &mut sink).unwrap();
+        }
+        assert_eq!(image.as_bytes(), render_frame(&ds, 0).unwrap().as_bytes());
+    }
+
+    // -- P3: streaming export ---------------------------------------------
+
+    fn stream_temp_path(extension: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "radicom-render-stream-{}-{nanos}.{extension}",
+            std::process::id()
+        ))
+    }
+
+    /// Minimal PNG reader: (width, height, is-RGB, decompressed scanlines).
+    fn read_streamed_png(bytes: &[u8]) -> (u32, u32, bool, Vec<u8>) {
+        use std::io::Read;
+        assert_eq!(
+            &bytes[..8],
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+        );
+        let mut pos = 8;
+        let mut idat = Vec::new();
+        let (mut width, mut height, mut color) = (0, 0, false);
+        let mut bit_depth = 8;
+        let mut color_type = 0;
+        while pos + 12 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            let kind = &bytes[pos + 4..pos + 8];
+            let data = &bytes[pos + 8..pos + 8 + len];
+            match kind {
+                b"IHDR" => {
+                    width = u32::from_be_bytes(data[0..4].try_into().unwrap());
+                    height = u32::from_be_bytes(data[4..8].try_into().unwrap());
+                    bit_depth = data[8];
+                    color_type = data[9];
+                    color = matches!(color_type, 2 | 6);
+                }
+                b"IDAT" => idat.extend_from_slice(data),
+                b"IEND" => break,
+                _ => {}
+            }
+            pos += 12 + len;
+        }
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(idat.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        let bpp = match (bit_depth, color_type) {
+            (8, 0) => 1,
+            (16, 0) => 2,
+            (8, 2) => 3,
+            (16, 6) => 8,
+            _ => panic!("unexpected PNG layout {bit_depth}/{color_type}"),
+        };
+        let row_bytes = width as usize * bpp;
+        let mut unfiltered = Vec::with_capacity(raw.len());
+        let mut prev = vec![0u8; row_bytes];
+        for scanline in raw.chunks(row_bytes + 1) {
+            let filter = scanline[0];
+            let mut row = scanline[1..].to_vec();
+            for index in 0..row.len() {
+                let left = if index >= bpp { row[index - bpp] } else { 0 };
+                let above = prev[index];
+                row[index] = match filter {
+                    0 => row[index],
+                    1 => row[index].wrapping_add(left),
+                    2 => row[index].wrapping_add(above),
+                    _ => panic!("unexpected PNG filter {filter}"),
+                };
+            }
+            unfiltered.push(0);
+            unfiltered.extend_from_slice(&row);
+            prev = row;
+        }
+        (width, height, color, unfiltered)
+    }
+
+    fn expected_scanlines(image: &RawImage, color: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for y in 0..image.height() {
+            out.push(0);
+            for x in 0..image.width() {
+                let i = ((y * image.width() + x) * 4) as usize;
+                let pixel = &image.as_bytes()[i..i + 4];
+                if color {
+                    out.extend_from_slice(&[pixel[2], pixel[1], pixel[0]]);
+                } else {
+                    out.push(pixel[0]);
+                }
+            }
+        }
+        out
+    }
+
+    fn png_filter_bytes(bytes: &[u8], row_bytes: usize) -> Vec<u8> {
+        use std::io::Read;
+        let mut pos = 8;
+        let mut idat = Vec::new();
+        while pos + 12 <= bytes.len() {
+            let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+            if &bytes[pos + 4..pos + 8] == b"IDAT" {
+                idat.extend_from_slice(&bytes[pos + 8..pos + 8 + len]);
+            }
+            pos += 12 + len;
+        }
+        let mut raw = Vec::new();
+        flate2::read::ZlibDecoder::new(idat.as_slice())
+            .read_to_end(&mut raw)
+            .unwrap();
+        raw.chunks(row_bytes + 1)
+            .map(|scanline| scanline[0])
+            .collect()
+    }
+
+    #[test]
+    fn dicom_image_save_streams_png_gray_and_rgb() {
+        let gray = gray_image(
+            3,
+            2,
+            16,
+            &[0, 1000, 2000, 3000, 4000, 500],
+            Some(2000.0),
+            Some(4000.0),
+        );
+        let image = DicomImage::from_dataset(&gray).unwrap();
+        let expected = image.render().unwrap();
+        let path = stream_temp_path("png");
+        image.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (width, height, color, raw) = read_streamed_png(&bytes);
+        assert_eq!((width, height, color), (3, 2, false));
+        assert_eq!(raw, expected_scanlines(&expected, false));
+
+        let rgb = color_image("RGB", 3, 8, &[255, 0, 0, 0, 255, 0], 0);
+        let image = DicomImage::from_dataset(&rgb).unwrap();
+        let expected = image.render().unwrap();
+        let path = stream_temp_path("png");
+        image.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (width, height, color, raw) = read_streamed_png(&bytes);
+        assert_eq!((width, height, color), (2, 1, true));
+        assert_eq!(raw, expected_scanlines(&expected, true));
+    }
+
+    #[test]
+    fn rendered_image_save_keeps_a_colormap_as_rgb() {
+        let ds = gray_image(2, 1, 8, &[0, 200], Some(128.0), Some(256.0));
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        let red = ColorTable::from_entries([crate::pixel::Color32::new(255, 0, 0); 256]);
+        image.set_colormap(Some(red));
+        let rendered = image.render_with_info().unwrap();
+        let path = stream_temp_path("png");
+        rendered.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (_, _, color, raw) = read_streamed_png(&bytes);
+        assert!(color, "a non-grey colormap is colour output");
+        assert_eq!(raw, expected_scanlines(&rendered.image, true));
+    }
+
+    #[test]
+    fn dicom_image_save_streams_a_top_down_bmp() {
+        let ds = gray_image(
+            3,
+            2,
+            16,
+            &[0, 1000, 2000, 3000, 4000, 500],
+            Some(2000.0),
+            Some(4000.0),
+        );
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let expected = image.render().unwrap();
+        let path = stream_temp_path("bmp");
+        image.save(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(&bytes[..2], b"BM");
+        assert_eq!(i32::from_le_bytes(bytes[22..26].try_into().unwrap()), -2);
+        let mut pos = 54;
+        for y in 0..2u32 {
+            let row_start = (y * 3 * 4) as usize;
+            for x in 0..3usize {
+                let i = row_start + x * 4;
+                assert_eq!(
+                    &bytes[pos..pos + 3],
+                    &[
+                        expected.as_bytes()[i],
+                        expected.as_bytes()[i + 1],
+                        expected.as_bytes()[i + 2]
+                    ]
+                );
+                pos += 3;
+            }
+            pos += 3; // 9 row bytes padded to 12
+        }
+    }
+
+    // -- P4: regions -------------------------------------------------------
+
+    #[derive(Default)]
+    struct CollectSink {
+        layout: Option<ImageLayout>,
+        rows: Vec<(u32, Vec<u8>)>,
+    }
+
+    impl ImageSink for CollectSink {
+        fn begin(&mut self, _info: &ImageInfo, layout: ImageLayout) -> Result<(), Error> {
+            self.layout = Some(layout);
+            Ok(())
+        }
+
+        fn row(&mut self, y: u32, row: &[u8]) -> Result<(), Error> {
+            self.rows.push((y, row.to_vec()));
+            Ok(())
+        }
+
+        fn end(&mut self) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    fn full_pixel_rows(image: &RawImage, rect: PixelRect) -> Vec<Vec<u8>> {
+        (0..rect.height)
+            .map(|row| {
+                let start =
+                    ((rect.y + row) as usize * image.width() as usize + rect.x as usize) * 4;
+                image.as_bytes()[start..start + rect.width as usize * 4].to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn identity_region_matches_the_full_render() {
+        let ds = gray_image(
+            4,
+            3,
+            16,
+            &[0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000, 1100],
+            Some(600.0),
+            Some(1200.0),
+        );
+        let full = render_frame(&ds, 0).unwrap();
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let rect = PixelRect::new(1, 1, 2, 2);
+        let mut sink = CollectSink::default();
+        render_region_into(decoded.reader(), decoded.info(), &params, rect, &mut sink).unwrap();
+        let layout = sink.layout.unwrap();
+        assert_eq!((layout.width, layout.height, layout.origin), (2, 2, (1, 1)));
+        assert!(!layout.color);
+        let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+        assert_eq!(rows, full_pixel_rows(&full, rect));
+    }
+
+    #[test]
+    fn one_bit_region_matches_the_full_render() {
+        // 5x2, LSB first: row0 [1,0,1,1,0], row1 [0,1,0,1,1].
+        let mut packed = vec![0u8; 2];
+        for (bit, value) in [1u8, 0, 1, 1, 0, 0, 1, 0, 1, 1].into_iter().enumerate() {
+            if value == 1 {
+                packed[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        let ds = single_bit_image(5, 2, &packed);
+        let full = render_frame(&ds, 0).unwrap();
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let rect = PixelRect::new(1, 0, 3, 2);
+        let mut sink = CollectSink::default();
+        render_region_into(decoded.reader(), decoded.info(), &params, rect, &mut sink).unwrap();
+        let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+        assert_eq!(rows, full_pixel_rows(&full, rect));
+    }
+
+    #[test]
+    fn transformed_region_matches_the_full_render() {
+        let ds = gray_image(
+            4,
+            3,
+            8,
+            &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+            Some(128.0),
+            Some(256.0),
+        );
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.transform().rotate(180);
+        image.transform().flip_x = true;
+        image.set_scale(1.5);
+        let full = image.render().unwrap();
+        let rect = PixelRect::new(1, 1, 2, 2);
+        let mut sink = CollectSink::default();
+        image.render_region_into(rect, &mut sink).unwrap();
+        let layout = sink.layout.unwrap();
+        assert_eq!((layout.width, layout.height, layout.origin), (2, 2, (1, 1)));
+        let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+        assert_eq!(rows, full_pixel_rows(&full, rect));
+    }
+
+    #[test]
+    fn png_tiles_stitch_to_the_full_png() {
+        let ds = gray_image(
+            4,
+            2,
+            16,
+            &[0, 500, 1000, 1500, 2000, 2500, 3000, 3500],
+            Some(2000.0),
+            Some(4000.0),
+        );
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let full = image.render().unwrap();
+        let mut tiles = Vec::new();
+        for x in [0u32, 2] {
+            let mut bytes = Vec::new();
+            {
+                let mut sink = PngSink::new(&mut bytes);
+                image
+                    .render_region_into(PixelRect::new(x, 0, 2, 2), &mut sink)
+                    .unwrap();
+            }
+            tiles.push(read_streamed_png(&bytes));
+        }
+        let (_, _, _, left) = &tiles[0];
+        let (_, _, _, right) = &tiles[1];
+        let row_bytes = 1 + 2;
+        let mut stitched = Vec::new();
+        for row in 0..2usize {
+            let start = row * row_bytes;
+            stitched.push(0);
+            stitched.extend_from_slice(&left[start + 1..start + row_bytes]);
+            stitched.extend_from_slice(&right[start + 1..start + row_bytes]);
+        }
+        assert_eq!(stitched, expected_scanlines(&full, false));
+    }
+
+    #[test]
+    fn region_outside_the_output_is_a_typed_error() {
+        let ds = gray_image(2, 2, 8, &[0, 1, 2, 3], Some(2.0), Some(4.0));
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let mut sink = CollectSink::default();
+        assert!(render_region_into(
+            decoded.reader(),
+            decoded.info(),
+            &params,
+            PixelRect::new(1, 0, 2, 1),
+            &mut sink
+        )
+        .is_err());
+
+        // The fused path rejects the same rectangles, plus the ones that cannot
+        // even be addressed.
+        let mut params = params;
+        params.transform.rotation = 90;
+        for rect in [
+            PixelRect::new(1, 0, 2, 1),
+            PixelRect::new(0, 0, 0, 1),
+            PixelRect::new(u32::MAX, 0, 2, 1),
+            PixelRect::new(0, u32::MAX, 1, 2),
+        ] {
+            let mut sink = CollectSink::default();
+            assert!(
+                render_region_into(decoded.reader(), decoded.info(), &params, rect, &mut sink)
+                    .is_err(),
+                "{rect:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rotated_regions_match_the_full_render() {
+        let ds = gray_image(
+            4,
+            3,
+            8,
+            &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+            Some(128.0),
+            Some(256.0),
+        );
+        for angle in [90, 180, 270] {
+            let mut image = DicomImage::from_dataset(&ds).unwrap();
+            image.transform().rotate(angle);
+            let full = image.render().unwrap();
+            let rect = PixelRect::new(1, 1, 2, 2);
+            let mut sink = CollectSink::default();
+            image.render_region_into(rect, &mut sink).unwrap();
+            assert_eq!(sink.layout.unwrap().origin, (1, 1), "angle {angle}");
+            let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+            assert_eq!(rows, full_pixel_rows(&full, rect), "angle {angle}");
+        }
+    }
+
+    #[test]
+    fn rotated_one_bit_region_matches_the_full_render() {
+        let mut packed = vec![0u8; 2];
+        for (bit, value) in [1u8, 0, 1, 1, 0, 0, 1, 0, 1, 1].into_iter().enumerate() {
+            if value == 1 {
+                packed[bit / 8] |= 1 << (bit % 8);
+            }
+        }
+        let ds = single_bit_image(5, 2, &packed);
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.transform().rotate(90);
+        let full = image.render().unwrap();
+        // 90 degrees turns 5x2 into 2x5.
+        let rect = PixelRect::new(0, 1, 2, 3);
+        let mut sink = CollectSink::default();
+        image.render_region_into(rect, &mut sink).unwrap();
+        let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+        assert_eq!(rows, full_pixel_rows(&full, rect));
+    }
+
+    #[test]
+    fn banded_auto_window_matches_the_whole_frame_range() {
+        let mut ds = gray_image(4, 1, 16, &[10, 20, 30, 4000], None, None);
+        ds.insert_value(Tag::PIXEL_PADDING_VALUE, 20u16);
+        ds.insert_str(Tag::RESCALE_SLOPE, Vr::Ds, "2");
+        let expected = GrayscaleRenderOptions::from_min_max(&ds, 0).unwrap();
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let actual = GrayscaleRenderOptions::from_min_max_reader(&ds, decoded.reader()).unwrap();
+        assert_eq!(
+            (actual.window_center, actual.window_width),
+            (expected.window_center, expected.window_width)
+        );
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        assert_eq!(
+            (
+                params.grayscale.window_center,
+                params.grayscale.window_width
+            ),
+            (expected.window_center, expected.window_width),
+            "the shipped params path agrees with the whole-frame range"
+        );
+    }
+
+    #[test]
+    fn rotated_region_reads_only_the_source_rectangle() {
+        use crate::model::buffer::ByteBuffer;
+        use std::borrow::Cow;
+        use std::io;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CountingBuffer {
+            inner: crate::model::buffer::MemoryBuffer,
+            bytes: std::sync::Arc<AtomicUsize>,
+        }
+
+        impl ByteBuffer for CountingBuffer {
+            fn size(&self) -> u64 {
+                self.inner.size()
+            }
+            fn is_memory(&self) -> bool {
+                false
+            }
+            fn data(&self) -> io::Result<Cow<'_, [u8]>> {
+                self.inner.data()
+            }
+            fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                self.bytes.fetch_add(buf.len(), Ordering::SeqCst);
+                self.inner.get_byte_range(offset, buf)
+            }
+        }
+
+        let width = 64u16;
+        let height = 32u16;
+        let samples: Vec<u8> = (0..width as usize * height as usize)
+            .map(|index| (index % 251) as u8)
+            .collect();
+        let mut ds = gray_image(width, height, 8, &[], Some(128.0), Some(256.0));
+        let bytes = std::sync::Arc::new(AtomicUsize::new(0));
+        let counting: crate::model::buffer::SharedBuffer = std::sync::Arc::new(CountingBuffer {
+            inner: crate::model::buffer::MemoryBuffer::from(samples),
+            bytes: bytes.clone(),
+        });
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(Tag::PIXEL_DATA, Vr::Ob, counting),
+        ));
+
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.transform().rotate(90);
+        let rect = PixelRect::new(8, 4, 8, 8);
+        let mut sink = CollectSink::default();
+        image.render_region_into(rect, &mut sink).unwrap();
+        assert_eq!(sink.rows.len(), 8);
+        assert_eq!(
+            bytes.load(Ordering::SeqCst),
+            8 * 8,
+            "a rotated 8x8 region reads 8 rows of 8 source samples"
+        );
+    }
+
+    // -- F5: multi-frame sequence -----------------------------------------
+
+    fn multi_frame_image(frames: u16, width: u16, height: u16, samples: &[u8]) -> Dataset {
+        let samples: Vec<u16> = samples.iter().map(|&value| u16::from(value)).collect();
+        let mut ds = gray_image(width, height, 8, &samples, Some(128.0), Some(256.0));
+        ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, frames.to_string());
+        ds
+    }
+
+    #[test]
+    fn frame_sequence_visits_every_frame_once() {
+        let ds = multi_frame_image(
+            3,
+            2,
+            2,
+            &[0, 50, 100, 150, 160, 180, 200, 220, 230, 235, 240, 245],
+        );
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let rendered: Vec<RenderedImage> = image.frames().collect::<Result<_, _>>().unwrap();
+        assert_eq!(rendered.len(), 3);
+        for (index, rendered) in rendered.iter().enumerate() {
+            assert_eq!(rendered.info.frame, index as u32);
+            assert_eq!(
+                rendered.image.as_bytes(),
+                render_frame(&ds, index as u32).unwrap().as_bytes()
+            );
+        }
+        let tail: Vec<RenderedImage> = FrameSequence::new(&image, 1..9)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(tail.len(), 2, "the range is clipped to the frame count");
+    }
+
+    #[test]
+    fn render_sequence_into_delimits_frames() {
+        #[derive(Default)]
+        struct SequenceSink {
+            frames: Vec<u32>,
+            rows: usize,
+        }
+
+        impl ImageSink for SequenceSink {
+            fn begin(&mut self, _info: &ImageInfo, _layout: ImageLayout) -> Result<(), Error> {
+                Ok(())
+            }
+            fn row(&mut self, _y: u32, _row: &[u8]) -> Result<(), Error> {
+                self.rows += 1;
+                Ok(())
+            }
+            fn end(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn frame_begin(&mut self, info: &ImageInfo, _layout: ImageLayout) -> Result<(), Error> {
+                self.frames.push(info.frame);
+                Ok(())
+            }
+            fn frame_end(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        let ds = multi_frame_image(3, 2, 2, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let mut sink = SequenceSink::default();
+        image.render_sequence_into([0, 2], &mut sink).unwrap();
+        assert_eq!(sink.frames, vec![0, 2]);
+        assert_eq!(sink.rows, 4);
+    }
+
+    // -- F9: cancellation and progress ------------------------------------
+
+    #[test]
+    fn render_control_reports_progress_and_cancels() {
+        use std::sync::Mutex;
+
+        let ds = gray_image(
+            4,
+            4,
+            16,
+            &[
+                0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+            ],
+            Some(128.0),
+            Some(256.0),
+        );
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        params.band_bytes = 1; // one row per band
+        let mut control = RenderControl::new();
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorder = seen.clone();
+        control.on_progress(move |progress| {
+            recorder
+                .lock()
+                .unwrap()
+                .push((progress.rows_done, progress.rows_total));
+        });
+        let mut sink = CollectSink::default();
+        render_frame_into_with_control(
+            decoded.reader(),
+            decoded.info(),
+            &params,
+            &mut sink,
+            &control,
+        )
+        .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() >= 4);
+        assert_eq!(*seen.last().unwrap(), (4, 4));
+
+        let cancelled = RenderControl::new();
+        cancelled.cancel();
+        let error = render_frame_into_with_control(
+            decoded.reader(),
+            decoded.info(),
+            &params,
+            &mut sink,
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancel"), "{error}");
+    }
+
+    #[test]
+    fn a_progress_callback_can_cancel_the_render() {
+        let ds = gray_image(
+            4,
+            4,
+            8,
+            &[
+                0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150,
+            ],
+            Some(128.0),
+            Some(256.0),
+        );
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        params.band_bytes = 1;
+        let mut control = RenderControl::new();
+        let handle = control.clone();
+        control.on_progress(move |progress| {
+            if progress.rows_done >= 2 {
+                handle.cancel();
+            }
+        });
+        let mut sink = CollectSink::default();
+        let error = render_frame_into_with_control(
+            decoded.reader(),
+            decoded.info(),
+            &params,
+            &mut sink,
+            &control,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancel"), "{error}");
+        assert_eq!(
+            sink.rows.len(),
+            2,
+            "the cancelled band is not followed by more"
+        );
+    }
+
+    // -- F1: 16-bit and float output --------------------------------------
+
+    #[test]
+    fn gray16_keeps_window_precision() {
+        let ds = gray_image(2, 1, 16, &[0, 1], Some(0.0), Some(1000.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let rendered = image.render16(RowFormat::Gray16).unwrap();
+        assert_eq!(rendered.format, RowFormat::Gray16);
+        assert_eq!(rendered.width, 2);
+        let options = GrayscaleRenderOptions::from_dataset(&ds).unwrap();
+        assert_eq!(
+            options.map(0.0),
+            options.map(1.0),
+            "the 8-bit display collapses these values"
+        );
+        assert_ne!(options.map16(0.0), options.map16(1.0));
+        let expected: Vec<u8> = [0u16, 1]
+            .into_iter()
+            .flat_map(|value| options.map16(f64::from(value)).to_le_bytes())
+            .collect();
+        assert_eq!(rendered.bytes, expected);
+    }
+
+    #[test]
+    fn rgba16_expands_the_display_channels() {
+        let ds = color_image("RGB", 3, 8, &[255, 0, 0, 0, 255, 0], 0);
+        let rendered = DicomImage::from_dataset(&ds)
+            .unwrap()
+            .render16(RowFormat::Rgba16)
+            .unwrap();
+        let expected: Vec<u8> = [[65535u16, 0, 0, 65535], [0, 65535, 0, 65535]]
+            .into_iter()
+            .flat_map(|pixel| pixel.into_iter().flat_map(|value| value.to_le_bytes()))
+            .collect();
+        assert_eq!(rendered.bytes, expected);
+    }
+
+    #[test]
+    fn f32_output_normalizes_the_display_channels() {
+        let ds = color_image("RGB", 3, 8, &[255, 0, 0, 0, 255, 0], 0);
+        let rendered = DicomImage::from_dataset(&ds)
+            .unwrap()
+            .render16(RowFormat::F32)
+            .unwrap();
+        let expected: Vec<u8> = [1.0f32, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(rendered.bytes, expected);
+    }
+
+    #[test]
+    fn rgba16_keeps_16_bit_rgb_precision() {
+        // Two blue values that collapse to the same 8-bit display value.
+        let ds = color_image("RGB", 3, 16, &[0, 0, 0, 0, 0, 1], 0);
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let rendered = image.render16(RowFormat::Rgba16).unwrap();
+        assert_eq!(&rendered.bytes[..6], &[0; 6]);
+        assert_eq!(&rendered.bytes[6..8], &[255, 255]);
+        let blue = u16::from_le_bytes([rendered.bytes[12], rendered.bytes[13]]);
+        assert_eq!(blue, 1, "the low blue bit survives RGBA16");
+    }
+
+    #[test]
+    fn gray16_png_uses_16_bit_big_endian_samples() {
+        let ds = gray_image(2, 1, 16, &[0, 1], Some(0.0), Some(1000.0));
+        let rendered = DicomImage::from_dataset(&ds)
+            .unwrap()
+            .render16(RowFormat::Gray16)
+            .unwrap();
+        let png = rendered.to_png().unwrap();
+        assert_eq!(png[24], 16, "IHDR bit depth");
+        assert_eq!(png[25], 0, "IHDR colour type: grayscale");
+        let (width, height, _, raw) = read_streamed_png(&png);
+        assert_eq!((width, height), (2, 1));
+        let expected: Vec<u8> = rendered
+            .bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|pair| u16::from_le_bytes([pair[0], pair[1]]).to_be_bytes())
+            .collect();
+        assert_eq!(&raw[1..], expected.as_slice());
+    }
+
+    #[test]
+    fn png_chooses_adaptive_row_filters() {
+        let samples: Vec<u16> = (0..16 * 8).map(|index| (index * 3 % 256) as u16).collect();
+        let ds = gray_image(16, 8, 8, &samples, Some(128.0), Some(256.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let mut bytes = Vec::new();
+        {
+            let mut sink = PngSink::new(&mut bytes);
+            image.render_into(&mut sink).unwrap();
+        }
+        let filters = png_filter_bytes(&bytes, 16);
+        assert_eq!(filters.len(), 8);
+        assert!(
+            filters.iter().any(|&filter| filter != 0),
+            "a gradient row should pick Sub or Up, got {filters:?}"
+        );
+    }
+
+    #[test]
+    fn png_embeds_an_iccp_profile() {
+        use std::io::Read;
+
+        let ds = color_image("RGB", 3, 8, &[255, 0, 0], 0);
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let profile = crate::render::icc::tests::s_rgb_profile();
+        let mut bytes = Vec::new();
+        {
+            let mut sink = PngSink::new(&mut bytes);
+            sink.set_icc_profile(profile.clone());
+            image.render_into(&mut sink).unwrap();
+        }
+        let mut position = 8;
+        let mut chunk = None;
+        while position + 12 <= bytes.len() {
+            let length =
+                u32::from_be_bytes(bytes[position..position + 4].try_into().unwrap()) as usize;
+            if &bytes[position + 4..position + 8] == b"iCCP" {
+                chunk = Some(bytes[position + 8..position + 8 + length].to_vec());
+            }
+            position += 12 + length;
+        }
+        let chunk = chunk.expect("the PNG has an iCCP chunk");
+        assert!(chunk.starts_with(b"ICC\0"));
+        assert_eq!(chunk[4], 0, "deflate compression method");
+        let mut decoded = Vec::new();
+        flate2::read::ZlibDecoder::new(&chunk[5..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, profile);
+    }
+
+    #[test]
+    fn render16_rejects_bgra8() {
+        let ds = gray_image(1, 1, 8, &[0], Some(128.0), Some(256.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        assert!(image.render16(RowFormat::Bgra8).is_err());
+    }
+
+    #[test]
+    fn render_with_icc_applies_the_embedded_profile() {
+        let mut ds = color_image("RGB", 3, 8, &[255, 0, 0], 0);
+        let profile = crate::render::icc::tests::s_rgb_profile();
+        let buffer: crate::model::buffer::SharedBuffer =
+            std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(profile));
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(Tag::ICC_PROFILE, Vr::Ob, buffer),
+        ));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let managed = image.render_with_icc().unwrap();
+        let pixel = &managed.as_bytes()[..4];
+        assert!(
+            pixel[2] >= 250 && pixel[1] <= 5 && pixel[0] <= 5,
+            "a red pixel stays red after the profile, got {pixel:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_target_receives_every_engine_row() {
+        #[derive(Default)]
+        struct Target {
+            layout: Option<(RowFormat, u32, u32)>,
+            rows: Vec<Vec<u8>>,
+            finished: bool,
+        }
+        impl RowTarget for Target {
+            fn begin(&mut self, format: RowFormat, width: u32, height: u32) -> Result<(), Error> {
+                self.layout = Some((format, width, height));
+                Ok(())
+            }
+            fn upload_row(&mut self, _y: u32, row: &[u8]) -> Result<(), Error> {
+                self.rows.push(row.to_vec());
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), Error> {
+                self.finished = true;
+                Ok(())
+            }
+        }
+
+        let ds = gray_image(2, 2, 8, &[10, 20, 30, 40], Some(128.0), Some(256.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let mut sink = RowSink::new(Target::default());
+        image.render_into(&mut sink).unwrap();
+        let target = sink.into_inner();
+        assert_eq!(target.layout, Some((RowFormat::Bgra8, 2, 2)));
+        assert_eq!(target.rows.len(), 2);
+        assert_eq!(target.rows[0], vec![10, 10, 10, 255, 20, 20, 20, 255]);
+        assert!(target.finished);
     }
 }
