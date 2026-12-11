@@ -43,7 +43,7 @@ jobs:
           tag = sys.argv[1]
           packages = json.load(open(sys.argv[2]))["packages"]
           publishable = {p["name"]: p["version"] for p in packages if p.get("publish") is None}
-          expected = {"radicom-dict", "radicom", "radicom-json", "radicom-network"}
+          expected = {"radicom-dict", "radicom", "radicom-json", "radicom-network", "radicom-image"}
 
           problems = []
           if set(publishable) != expected:
@@ -113,7 +113,7 @@ jobs:
       - name: Publishable metadata and shipped files
         run: |
           cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/meta.json"
-          for pkg in radicom-dict radicom radicom-json radicom-network; do
+          for pkg in radicom-dict radicom radicom-json radicom-network radicom-image; do
             echo "::group::$pkg"
             files=$(cargo package -p "$pkg" --list | tr -d '\r')
             printf '%s\n' "$files"
@@ -210,7 +210,7 @@ jobs:
             return 1
           }
 
-          for pkg in radicom-dict radicom radicom-json radicom-network; do
+          for pkg in radicom-dict radicom radicom-json radicom-network radicom-image; do
             if published "$pkg" "$version"; then
               echo "$pkg $version is already on crates.io, skipping"
             else
@@ -241,7 +241,7 @@ jobs:
               git log "${tag}" --pretty=tformat:"- %s" --no-merges
             fi
             echo ""
-            echo "**Crates published**: \`radicom-dict\`, \`radicom\`, \`radicom-json\`, \`radicom-network\` at \`${tag#v}\`."
+            echo "**Crates published**: \`radicom-dict\`, \`radicom\`, \`radicom-json\`, \`radicom-network\`, \`radicom-image\` at \`${tag#v}\`."
             if [ -n "$prev" ]; then
               echo ""
               echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${prev}...${tag}"

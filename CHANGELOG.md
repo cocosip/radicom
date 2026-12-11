@@ -1,5 +1,76 @@
 # Changelog
 
+## [0.5.0] - 2026-12-12
+
+### Added
+
+- Image pipeline under the `render` feature (design `docs/image-pipeline-design.md`):
+  - metadata and the pull API: `ImageInfo`, `WindowSource`, `RenderedImage`,
+    `DicomImage::{info, render_with_info}`;
+  - typed input: `FrameFormat`, `FrameLayout`, `FrameReader` (`read_band`,
+    `read_rect`), `Band`, `DecodedFrame`, `FrameView`, `DicomImage::decode_frame`;
+  - push API: `ImageSink`, `ImageLayout`, `RowFormat`, `RawImageSink`,
+    `render_frame_into`, `render_frame_view`;
+  - streaming export: `PngSink` (per-row adaptive filter, IDAT chunks) and
+    `BmpSink` (top-down), used by `RenderedImage::save` and `DicomImage::save`;
+  - output regions: `PixelRect`, `DicomImage::render_region_into`,
+    `ImageLayout::origin`;
+  - 16-bit/float output: `RowFormat::{Gray16, Rgba16, F32}`, `RenderedImage16`,
+    `DicomImage::render16` and 16-bit PNG;
+  - sequences and control: `DicomImage::frames`, `render_sequence_into`,
+    `ImageSink::{frame_begin, frame_end}`, `RenderControl`, `RenderProgress`;
+  - decoded-frame cache: `CachePolicy`, `DicomImage::{set_cache_policy,
+    set_cache_budget, clear_cache}`;
+  - geometry: rotation, flips, pan and both scale stages are fused into the band
+    loop, so a region reads only its own source rectangle.
+- `radicom-image` crate: `image` 0.25 adapters (`to_rgba8`/`to_rgb8`/`to_gray8`,
+  `from_*`, `render_*`, `RgbaSink`, `imageops` rotate/resize/crop and in-memory
+  encoders). It depends on `radicom` and is not a core dependency.
+- Experimental in-core modules (no separate feature, not a commitment):
+  `radicom::graphics` (GSPS/annotation rasterizer), `render::tiled` (WSI tile
+  composition), `render::icc` (matrix/TRC, `mft1`/`mft2`, `kTRC` profiles) and
+  `radicom::secondary_capture`.
+- `Codec::decode_frame_to` and `StreamSink`: an opt-in codec streaming
+  capability; `DecodedFrame` spools a streamed frame to a private temporary file
+  and reads bands from it. No codec in this workspace implements it.
+- `DicomImage::open_with_options` opens the image from a file with explicit `ReadOptions` (lazy
+  windows, the in-memory threshold and the temp spill directory); `DicomImage::open` keeps the
+  defaults.
+
+### Changed
+
+- `render()`/`render_with_info()` now run on the band engine (same bytes as
+  before; the previous whole-frame photometric loops remain only as the
+  `#[cfg(test)]` reference). `render()` still materializes a whole frame (4N) by
+  contract; use a sink or `render_region_into` for large images.
+- **BREAKING**: `Band` and `RectData` are `#[non_exhaustive]`. Their fields are read as before, but
+  a struct literal can no longer be built outside the crate.
+- The experimental `Tile`, `Polyline`, `Rectangle`, `Ellipse` and `Text` structs are
+  `#[non_exhaustive]` as well; they are built through their `new` constructors.
+- `RowFormat::Gray16` output requires a monochrome image: a colour render (RGB/YBR/palette source,
+  colormap or overlay) is a typed error instead of one channel of BGRA.
+- A region render sends the sink the source frame's `ImageInfo` and puts the region size and
+  `origin` in `ImageLayout`, so `ImageInfo.width/height` are no longer overwritten with the region
+  size.
+- `set_cache_policy(CachePolicy::None)` and `set_cache_budget(0)` drop the frames cached so far, not
+  just stop future caching.
+- A streamed codec decode spools the frame to a private file in the OS temp directory and unlinks it
+  as soon as the reading window owns the handle.
+- TLS certificate and key loading uses `rustls-pki-types` PEM parsing: the unmaintained
+  `rustls-pemfile` dependency is gone, and PKCS#8, PKCS#1 and SEC1 private keys are accepted.
+- Dependency patch updates: `chrono` 0.4.46, `serde` 1.0.230, `cc` 1.14, `moxcms` 0.8.2,
+  `pxfm` 0.2.1, `schannel` 0.1.31, `find-msvc-tools` 0.1.18. `chrono` is unmaintained upstream
+  (RUSTSEC-2026-0543, no fixed version); it is confined to DICOM date/time parsing and the
+  anonymizer date shift, and migrating to `time` is follow-up work.
+
+### Fixed
+
+- MSB-first multi-frame single-bit frames (Multi-frame Single Bit Secondary Capture) render
+  correctly, including a frame that starts mid-byte.
+- 4:2:2 and 4:2:0 regions whose source rectangle is not even-aligned render through the fused band
+  loop, which widens the source rectangle, instead of failing the direct rectangle read.
+- A sink error aborts the render before `end` is called; the remaining rows are not rendered.
+
 ## [0.4.3] - 2026-12-10
 
 ### Added

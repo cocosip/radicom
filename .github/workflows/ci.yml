@@ -106,7 +106,7 @@ jobs:
       - name: Publishable metadata and shipped files
         run: |
           cargo metadata --format-version 1 --no-deps > "$RUNNER_TEMP/meta.json"
-          for pkg in radicom-dict radicom radicom-json radicom-network; do
+          for pkg in radicom-dict radicom radicom-json radicom-network radicom-image; do
             echo "::group::$pkg"
             listing=$(cargo package -p "$pkg" --list | tr -d '\r')
             printf '%s\n' "$listing"
