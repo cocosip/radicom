@@ -40,8 +40,15 @@ implementations through the registration point.
 
 Deliberate, tested ceilings. Change one only together with the tests that describe it.
 
-- The stateless compressed renderer decodes the full dataset once per render; there is no decoded-frame
-  cache.
+- Encapsulated frames are decoded whole by their codec; `DicomImage` caches the most recent decode.
+  Region rendering reduces output/encoding memory, not decode memory. Every output region is banded:
+  an identity region reads its rectangle, and a transform, scale or overlay reads the source
+  rectangle each output band maps to, so a tile never materializes a whole frame. `render()` and
+  `render_frame` stay whole-frame (4N) by contract; use `render_into`/`render_region_into`/
+  `DicomImage::save` for bounded memory.
+- An automatic window costs one extra band pass over the source rows (bounded memory); an explicit
+  window avoids it. Two scales (`SpatialTransform::scale` plus the render scale) remain two
+  resampling passes.
 - Concrete request objects (`CEchoRequest`, `CStoreRequest`, `CFindRequest`, `CGetRequest`,
   `CMoveRequest`, and `NServiceRequest`) convert into `DicomRequest` and `DicomClient::send_requests` covers
   heterogeneous C-ECHO, C-STORE, C-FIND, C-GET, C-MOVE and N-service requests. It admits at most

@@ -17,6 +17,7 @@ Compressed transfer syntaxes are supported through the companion **[radicom-code
 | **`radicom`** | Core library: data model, file I/O, pixel data, rendering, printing, media (DICOMDIR), SR, anonymization, XML/JSON helpers, codec interfaces |
 | **`radicom-network`** | Async (tokio) DICOM networking: PDU codec, association negotiation, DIMSE C-/N-services, SCU client, SCP server, TLS |
 | **`radicom-json`** | DICOM JSON Model (PS3.18) and Native XML serialization |
+| **`radicom-image`** | `image` crate adapters for rendered BGRA and 16-bit output |
 | **`radicom-dict`** | Generated UID constants and public/private dictionary tables (no DICOM tags: those are inherent constants on `radicom`'s `Tag`) |
 
 The codec implementations are a separate companion workspace, not a member of this one: see
@@ -75,6 +76,7 @@ target fails with `CodecError::NotRegistered`.
 | Structured Reports | Content tree, 15 ValueTypes / 7 relationships, code items, measured values, referenced SOPs | ✅ | `radicom::sr` |
 | Anonymization | PS3.15 profiles, date shifting, UID remapping, recursive sequence handling, custom profiles | ✅ | `radicom::anonymizer` |
 | JSON / XML | DICOM JSON Model (PS3.18), Native XML export | ✅ | `radicom-json` |
+| Image interop | `image` crate types and 16-bit buffers | ✅ | `radicom-image` |
 | DIMSE | C-ECHO/STORE/FIND/MOVE/GET, N-EVENT-REPORT/GET/SET/ACTION/CREATE/DELETE | ✅ | `radicom-network` |
 | Network transports | tokio TCP, rustls TLS (PEM), max-PDU negotiation, role selection, user identity | ✅ (feature `tls`) | `radicom-network` |
 | Observability | Structured tracing events and metrics hooks | ✅ | `radicom-network` |
@@ -263,22 +265,47 @@ while `Transcoder::with_strict_dicom_vr(bool)` is the go-dicom-style alias that 
 ### Rendering to an Image
 
 Requires the `render` feature. `RawImage` exposes `width()`, `height()`, `pixels()` (BGRA32 as `u32`) and
-`as_bytes()`, and can be written to PNG/BMP.
+`as_bytes()`. Rendering goes through a band engine: the pull API returns a whole `RenderedImage`, while
+`render_into`, `render_region_into` and `DicomImage::save` stream rows into a sink. A rotation, flip,
+pan, scale, overlay or colour map is fused into the band loop, so neither the source frame nor the
+output is materialized.
 
 ```rust
 use radicom::io::file::DicomFile;
-use radicom::render::render_frame;
+use radicom::render::{DicomImage, PixelRect, RawImage, RawImageSink};
 
 fn main() -> Result<(), radicom::Error> {
     let file = DicomFile::open("ct_image.dcm")?;
+    let mut image = DicomImage::from_dataset(&file.dataset)?;
+    image.set_window(40.0, 400.0);       // explicit window; otherwise the dataset decides
+    image.transform().rotate(90);        // tiled: a region reads only the source it maps to
 
-    // Applies Modality LUT, VOI (window center/width), presentation LUT and color conversion.
-    let image = render_frame(&file.dataset, 0)?;
-    image.save("output.png")?;             // or to_png() / to_bmp()
-    println!("rendered {}x{}", image.width(), image.height());
+    // Pull: whole frame in memory (4N), plus the window that was actually applied.
+    let rendered = image.render_with_info()?;
+    rendered.save("output.png")?;        // streaming PNG/BMP encoder
+    radicom::secondary_capture::save(&rendered, "output.dcm")?; // Secondary Capture
+    let high = image.render16(radicom::render::RowFormat::Gray16)?;
+    high.save("output-16.png")?;         // 16-bit PNG
+
+    // Push: peak memory is a band, not the frame; `.bmp` selects BMP, else PNG.
+    image.save("streamed.png")?;
+
+    // One tile in final output coordinates (after transform and scale).
+    let mut tile = RawImage::new(256, 256, vec![0; 256 * 256 * 4]);
+    image.render_region_into(
+        PixelRect::new(0, 0, 256, 256),
+        &mut RawImageSink::new(&mut tile),
+    )?;
     Ok(())
 }
 ```
+
+For a one-off frame without a `DicomImage`, `render_frame(&dataset, frame)` remains available. The
+pre-render metadata snapshot is `ImageInfo::from_dataset`; `DecodedFrame::decode` exposes raw band or
+rectangle reads (`FrameReader::read_band` / `read_rect`) for custom preprocessing.
+
+Encapsulated frames are decoded lazily. `DicomImage::set_cache_policy` selects `CachePolicy::None`,
+`DecodedFrame` (default) or `AllFrames`, and `set_cache_budget` / `clear_cache` bound and reset it.
 
 ### Writing a DICOM File
 
