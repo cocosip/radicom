@@ -1,17 +1,82 @@
-//! Grayscale rendering and a zero-dependency PNG writer (REND-01/03/04/07).
+//! DICOM image rendering: a band engine behind a pull API, a push (sink) API and
+//! an output-region API.
 //!
-//! This round delivers the smallest vertical slice that satisfies the milestone
-//! acceptance test — "render a 16-bit CT frame to PNG correctly":
-//! modality rescale → VOI (window) LUT → 8-bit grayscale → `RawImage`
-//! (BGRA32, REND-07 default backend) → PNG bytes (zlib via the existing flate2,
-//! so no new dependency). Colour/palette pipelines, overlays, spatial
-//! transforms and the optional `image` crate backend are later REND work.
+//! The pipeline is modality rescale → VOI (window) LUT → palette/colour
+//! conversion → composited overlays → transform (rotation, flips, pan) → scale,
+//! all fused into one band loop. A band partitions **output** rows, so a region
+//! reads only the source rectangle it maps to and peak memory stays at one band
+//! instead of a whole frame.
 //!
-//! fo-dicom's three-tier `CacheType` (None/PixelData/LookupTables/Display) is a
-//! deliberate non-goal here. A
-//! render is per-frame and short-lived, `DicomImage` already parses the LUTs and
-//! geometry once into `Arc`s and reuses them across frames, and the caller owns
-//! the returned `RawImage`. A cache would add eviction/state for no measured win.
+//! # Entry points
+//!
+//! | Want | Call |
+//! |---|---|
+//! | one frame as a whole [`RawImage`] (`4N` bytes) | [`DicomImage::render`], [`render_frame`] |
+//! | the same plus the window that was applied | [`DicomImage::render_with_info`] |
+//! | stream rows without materialising the frame | [`DicomImage::render_into`], [`DicomImage::save`] |
+//! | one tile of the final output | [`DicomImage::render_region_into`] |
+//! | every frame of a series into one sink | [`DicomImage::frames`], [`DicomImage::render_sequence_into`] |
+//! | 16-bit or float samples | [`DicomImage::render16`], [`RowFormat`] |
+//! | raw samples preprocessed by the caller | [`FrameReader`], [`FrameView`], [`render_frame_view`] |
+//!
+//! Metadata comes from [`ImageInfo`] ([`WindowSource`] says where the window came
+//! from) and never reads pixels; a push render reports the applied window,
+//! rescale, invert and LUT through [`ImageInfo`] plus [`ImageLayout`] (output
+//! size, region origin, row format, colour). [`CachePolicy`] caches decoded
+//! encapsulated frames. [`RowTarget`] + [`RowSink`] adapt the row stream to a
+//! platform or GPU backend without adding a backend here; the `radicom-image`
+//! crate adds `image`-crate types and encoders on top of this module.
+//!
+//! `render()` is the one entry point that materialises a whole display frame by
+//! contract; sinks, regions and sequences keep peak memory at one band.
+//!
+//! # Examples
+//!
+//! ```
+//! use radicom::render::{DicomImage, PixelRect, RawImage, RawImageSink};
+//! # use radicom::model::dataset::Dataset;
+//! # use radicom::model::vr::Vr;
+//! # use radicom::Tag;
+//! #
+//! # fn sample() -> Dataset {
+//! #     let mut dataset = Dataset::new();
+//! #     dataset.insert_value(Tag::ROWS, 2u16);
+//! #     dataset.insert_value(Tag::COLUMNS, 2u16);
+//! #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+//! #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+//! #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+//! #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+//! #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+//! #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+//! #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+//! #     dataset.set_transfer_syntax(
+//! #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+//! #     );
+//! #     radicom::pixel::PixelData::create_new(&mut dataset)
+//! #         .unwrap()
+//! #         .add_frame([10u8, 40, 70, 100])
+//! #         .unwrap();
+//! #     dataset
+//! # }
+//! #
+//! # fn demo() -> Result<(), radicom::Error> {
+//! let image = DicomImage::from_dataset(&sample())?;
+//!
+//! // Pull: the whole frame (4N) plus the window that was applied.
+//! let rendered = image.render_with_info()?;
+//! assert_eq!((rendered.width(), rendered.height()), (2, 2));
+//!
+//! // Region: one tile of the final output, at its own position.
+//! let mut tile = RawImage::new(1, 1, vec![0; 4]);
+//! image.render_region_into(
+//!     PixelRect::new(1, 1, 1, 1),
+//!     &mut RawImageSink::new(&mut tile),
+//! )?;
+//! assert_eq!(tile.width(), 1);
+//! # Ok(())
+//! # }
+//! # demo().unwrap();
+//! ```
 
 use std::sync::Arc;
 
@@ -913,14 +978,11 @@ fn linear_exact(value: f64, center: f64, width: f64) -> f64 {
 }
 
 /// True for the Multi-frame Single Bit Secondary Capture SOP class, whose 1-bit
-/// pixel stream is MSB first (fo-dicom `PixelDataFactory` reverses it).
+/// pixel stream is MSB first (fo-dicom `PixelDataFactory` reverses it). The bit
+/// order is decided once, in the pixel layer, because it also governs how a
+/// frame that starts mid-byte is re-aligned there.
 fn is_multi_frame_single_bit(dataset: &Dataset) -> bool {
-    dataset
-        .try_get_str_ref(Tag::SOP_CLASS_UID)
-        .map(|uid| {
-            uid.trim() == crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE
-        })
-        .unwrap_or(false)
+    crate::pixel::is_multi_frame_single_bit(dataset)
 }
 
 /// True for X-Ray Angiographic / X-Ray Radiofluoroscopic Image Storage SOP
@@ -2262,6 +2324,17 @@ impl DicomImage {
         Self::from_dataset(&file.dataset)
     }
 
+    /// Opens a DICOM file with explicit read options (lazy windows, the
+    /// in-memory threshold and the temp spill directory) and wraps its main
+    /// dataset.
+    pub fn open_with_options(
+        path: impl AsRef<std::path::Path>,
+        options: &crate::io::file::ReadOptions,
+    ) -> Result<Self, Error> {
+        let file = crate::io::file::DicomFile::open_with_options(path, options)?;
+        Self::from_dataset(&file.dataset)
+    }
+
     /// Image width, resolved once at construction.
     pub fn width(&self) -> u32 {
         self.width
@@ -2361,15 +2434,23 @@ impl DicomImage {
         self.cache_policy
     }
 
-    /// Sets the decoded-frame cache policy.
+    /// Sets the decoded-frame cache policy; `CachePolicy::None` also drops what
+    /// is cached now.
     pub fn set_cache_policy(&mut self, policy: CachePolicy) -> &mut Self {
         self.cache_policy = policy;
+        if policy == CachePolicy::None {
+            self.clear_cache();
+        }
         self
     }
 
-    /// Sets the decoded-frame cache budget in bytes; `0` disables caching.
+    /// Sets the decoded-frame cache budget in bytes; `0` disables caching and
+    /// drops what is cached now.
     pub fn set_cache_budget(&mut self, bytes: usize) -> &mut Self {
         self.cache_budget = bytes;
+        if bytes == 0 {
+            self.clear_cache();
+        }
         self
     }
 
@@ -2403,6 +2484,48 @@ impl DicomImage {
     ///
     /// A missing profile is a no-op; an unsupported (LUT/gray) or malformed
     /// profile is an error rather than silently showing wrong colours.
+    ///
+    /// For an explicit profile (one that is not the dataset's), decode it with
+    /// [`IccTransform::from_profile`] and apply it with
+    /// [`IccTransform::apply_to`] or [`IccSink`].
+    ///
+    /// # Examples
+    ///
+    /// A dataset without an embedded profile renders unchanged:
+    ///
+    /// ```
+    /// use radicom::render::DicomImage;
+    /// # use radicom::model::dataset::Dataset;
+    /// # use radicom::model::vr::Vr;
+    /// # use radicom::Tag;
+    /// # fn sample() -> Dataset {
+    /// #     let mut dataset = Dataset::new();
+    /// #     dataset.insert_value(Tag::ROWS, 2u16);
+    /// #     dataset.insert_value(Tag::COLUMNS, 2u16);
+    /// #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+    /// #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+    /// #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+    /// #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+    /// #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+    /// #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+    /// #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+    /// #     dataset.set_transfer_syntax(
+    /// #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+    /// #     );
+    /// #     radicom::pixel::PixelData::create_new(&mut dataset)
+    /// #         .unwrap()
+    /// #         .add_frame([10u8, 40, 70, 100])
+    /// #         .unwrap();
+    /// #     dataset
+    /// # }
+    /// # fn demo() -> Result<(), radicom::Error> {
+    /// let image = DicomImage::from_dataset(&sample())?;
+    /// let rendered = image.render_with_icc()?;
+    /// assert_eq!((rendered.width(), rendered.height()), (2, 2));
+    /// # Ok(())
+    /// # }
+    /// # demo().unwrap();
+    /// ```
     pub fn render_with_icc(&self) -> Result<RenderedImage, Error> {
         let mut rendered = self.render_with_info()?;
         if let Some(transform) = IccTransform::from_dataset(self.dataset())? {
@@ -2421,6 +2544,42 @@ impl DicomImage {
     }
 
     /// Iterates every frame, rendering one at a time.
+    ///
+    /// ```
+    /// use radicom::render::DicomImage;
+    /// # use radicom::model::dataset::Dataset;
+    /// # use radicom::model::vr::Vr;
+    /// # use radicom::Tag;
+    /// # fn sample() -> Dataset {
+    /// #     let mut dataset = Dataset::new();
+    /// #     dataset.insert_value(Tag::ROWS, 2u16);
+    /// #     dataset.insert_value(Tag::COLUMNS, 2u16);
+    /// #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+    /// #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+    /// #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+    /// #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+    /// #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+    /// #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+    /// #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+    /// #     dataset.set_transfer_syntax(
+    /// #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+    /// #     );
+    /// #     radicom::pixel::PixelData::create_new(&mut dataset)
+    /// #         .unwrap()
+    /// #         .add_frame([10u8, 40, 70, 100])
+    /// #         .unwrap();
+    /// #     dataset
+    /// # }
+    /// # fn demo() -> Result<(), radicom::Error> {
+    /// let image = DicomImage::from_dataset(&sample())?;
+    /// for frame in image.frames() {
+    ///     let rendered = frame?;
+    ///     assert_eq!((rendered.width(), rendered.height()), (2, 2));
+    /// }
+    /// # Ok(())
+    /// # }
+    /// # demo().unwrap();
+    /// ```
     pub fn frames(&self) -> FrameSequence<'_> {
         FrameSequence::new(self, 0..self.number_of_frames())
     }
@@ -2430,6 +2589,73 @@ impl DicomImage {
     /// Each frame is wrapped in [`ImageSink::frame_begin`]/[`ImageSink::frame_end`];
     /// single-frame sinks (PNG/BMP) receive each frame as a separate image and
     /// should not be used for sequences.
+    ///
+    /// # Examples
+    ///
+    /// A sink that delimits frames is what this entry point is for:
+    ///
+    /// ```
+    /// use radicom::render::{DicomImage, ImageInfo, ImageLayout, ImageSink};
+    /// # use radicom::model::dataset::Dataset;
+    /// # use radicom::model::vr::Vr;
+    /// # use radicom::Tag;
+    /// #
+    /// #[derive(Default)]
+    /// struct Counter {
+    ///     frames: usize,
+    ///     rows: usize,
+    /// }
+    ///
+    /// impl ImageSink for Counter {
+    ///     fn begin(&mut self, _info: &ImageInfo, _layout: ImageLayout) -> Result<(), radicom::Error> {
+    ///         Ok(())
+    ///     }
+    ///
+    ///     fn row(&mut self, _y: u32, _row: &[u8]) -> Result<(), radicom::Error> {
+    ///         self.rows += 1;
+    ///         Ok(())
+    ///     }
+    ///
+    ///     fn end(&mut self) -> Result<(), radicom::Error> {
+    ///         Ok(())
+    ///     }
+    ///
+    ///     fn frame_begin(&mut self, _info: &ImageInfo, _layout: ImageLayout) -> Result<(), radicom::Error> {
+    ///         self.frames += 1;
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// # fn sample() -> Dataset {
+    /// #     let mut dataset = Dataset::new();
+    /// #     dataset.insert_value(Tag::ROWS, 2u16);
+    /// #     dataset.insert_value(Tag::COLUMNS, 2u16);
+    /// #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+    /// #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+    /// #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+    /// #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+    /// #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+    /// #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+    /// #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+    /// #     dataset.set_transfer_syntax(
+    /// #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+    /// #     );
+    /// #     radicom::pixel::PixelData::create_new(&mut dataset)
+    /// #         .unwrap()
+    /// #         .add_frame([10u8, 40, 70, 100])
+    /// #         .unwrap();
+    /// #     dataset
+    /// # }
+    /// # fn demo() -> Result<(), radicom::Error> {
+    /// let image = DicomImage::from_dataset(&sample())?;
+    /// let mut counter = Counter::default();
+    /// image.render_sequence_into([0], &mut counter)?;
+    /// assert_eq!(counter.frames, 1);
+    /// assert_eq!(counter.rows, 2);
+    /// # Ok(())
+    /// # }
+    /// # demo().unwrap();
+    /// ```
     pub fn render_sequence_into(
         &self,
         frames: impl IntoIterator<Item = u32>,
@@ -2441,7 +2667,11 @@ impl DicomImage {
             let decoded = DecodedFrame::decode(dataset, decode_frame)?;
             let (params, _) =
                 self.render_params(dataset, decoded.reader(), decode_frame, overlay_frame)?;
-            let (effective, layout) = engine::output_layout(decoded.info(), &params)?;
+            let (effective, layout) =
+                engine::output_layout(decoded.info(), &params, sink.preferred_format())?;
+            // Reject a format the pixels cannot fill before the sink is started,
+            // so a sequence sink never sees a `frame_begin` without a frame.
+            engine::check_output_format(layout.format, layout.color)?;
             sink.frame_begin(&effective, layout)?;
             render_frame_into(decoded.reader(), decoded.info(), &params, sink)?;
             sink.frame_end()?;
@@ -2449,7 +2679,11 @@ impl DicomImage {
         Ok(())
     }
 
-    /// Renders the current frame.
+    /// Renders the current frame into a whole-frame [`RawImage`].
+    ///
+    /// This is the display API contract: the result is `width * height * 4`
+    /// bytes, so use [`Self::render_into`], [`Self::render_region_into`] or
+    /// [`Self::save`] when a large frame must not be materialized.
     pub fn render(&self) -> Result<RawImage, Error> {
         self.render_frame(self.frame)
     }
@@ -2519,7 +2753,10 @@ impl DicomImage {
             let decoded_frame = if isolated { 0 } else { frame };
             let bytes = decoded_frame_bytes(&decoded, isolated);
             let decoded = Arc::new(decoded);
-            if !isolated {
+            // A codec without frame isolation decodes the whole series at once;
+            // that buffer is cached only while it fits the budget, because it
+            // cannot be split or evicted per frame.
+            if !isolated && bytes <= self.cache_budget {
                 cache.whole = true;
                 cache.dataset = Some(Arc::clone(&decoded));
                 cache.frames.clear();
@@ -2544,11 +2781,100 @@ impl DicomImage {
     /// A transform, a scale and an output region are banded: each band reads only
     /// the source rows it needs (design §6.2). The sink receives metadata whose
     /// window/rescale/invert fields are the ones actually applied.
+    ///
+    /// # Examples
+    ///
+    /// Peak memory is one band, so the encoded bytes can go straight into a
+    /// `Vec`:
+    ///
+    /// ```
+    /// use radicom::render::{DicomImage, PngSink};
+    /// # use radicom::model::dataset::Dataset;
+    /// # use radicom::model::vr::Vr;
+    /// # use radicom::Tag;
+    /// # fn sample() -> Dataset {
+    /// #     let mut dataset = Dataset::new();
+    /// #     dataset.insert_value(Tag::ROWS, 2u16);
+    /// #     dataset.insert_value(Tag::COLUMNS, 2u16);
+    /// #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+    /// #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+    /// #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+    /// #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+    /// #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+    /// #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+    /// #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+    /// #     dataset.set_transfer_syntax(
+    /// #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+    /// #     );
+    /// #     radicom::pixel::PixelData::create_new(&mut dataset)
+    /// #         .unwrap()
+    /// #         .add_frame([10u8, 40, 70, 100])
+    /// #         .unwrap();
+    /// #     dataset
+    /// # }
+    /// # fn demo() -> Result<(), radicom::Error> {
+    /// let image = DicomImage::from_dataset(&sample())?;
+    /// let mut png = Vec::new();
+    /// image.render_into(&mut PngSink::new(&mut png))?;
+    /// assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    /// # Ok(())
+    /// # }
+    /// # demo().unwrap();
+    /// ```
     pub fn render_into(&self, sink: &mut dyn ImageSink) -> Result<(), Error> {
         self.render_into_inner(sink, None)
     }
 
     /// [`Self::render_into`] with cancellation and progress control.
+    ///
+    /// # Examples
+    ///
+    /// The control is `Clone`: hand the clone to another thread and call
+    /// [`RenderControl::cancel`] to stop before the next band.
+    ///
+    /// ```
+    /// use radicom::render::{DicomImage, RawImage, RawImageSink, RenderControl};
+    /// # use radicom::model::dataset::Dataset;
+    /// # use radicom::model::vr::Vr;
+    /// # use radicom::Tag;
+    /// # fn sample() -> Dataset {
+    /// #     let mut dataset = Dataset::new();
+    /// #     dataset.insert_value(Tag::ROWS, 2u16);
+    /// #     dataset.insert_value(Tag::COLUMNS, 2u16);
+    /// #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+    /// #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+    /// #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+    /// #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+    /// #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+    /// #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+    /// #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+    /// #     dataset.set_transfer_syntax(
+    /// #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+    /// #     );
+    /// #     radicom::pixel::PixelData::create_new(&mut dataset)
+    /// #         .unwrap()
+    /// #         .add_frame([10u8, 40, 70, 100])
+    /// #         .unwrap();
+    /// #     dataset
+    /// # }
+    /// # fn demo() -> Result<(), radicom::Error> {
+    /// let image = DicomImage::from_dataset(&sample())?;
+    /// let mut control = RenderControl::new();
+    /// control.on_progress(|progress| {
+    ///     let _ = (progress.frame, progress.rows_done, progress.rows_total);
+    /// });
+    /// let handle = control.clone();
+    /// handle.cancel();
+    ///
+    /// let mut pixels = RawImage::new(2, 2, vec![0; 16]);
+    /// let error = image
+    ///     .render_into_with_control(&mut RawImageSink::new(&mut pixels), &control)
+    ///     .unwrap_err();
+    /// assert!(error.to_string().contains("cancelled"));
+    /// # Ok(())
+    /// # }
+    /// # demo().unwrap();
+    /// ```
     pub fn render_into_with_control(
         &self,
         sink: &mut dyn ImageSink,
@@ -2586,7 +2912,11 @@ impl DicomImage {
     /// `ImageLayout.origin` carries its position, and `row(y)` is region-local.
     /// Without a transform, scale or overlay the rectangle is read directly;
     /// otherwise each band reads the source rectangle it maps to (design §6.4),
-    /// so a tile never costs a whole frame.
+    /// so a tile never costs a whole frame. A 4:2:2 or 4:2:0 frame cannot be
+    /// read at an odd `x` (or, for 4:2:0, an odd `y`), so such a region is
+    /// widened to the even boundary by the band loop.
+    ///
+    /// The [module example](crate::render) renders one tile.
     pub fn render_region_into(
         &self,
         rect: PixelRect,
@@ -2604,8 +2934,10 @@ impl DicomImage {
     /// Renders the current frame into a 16-bit or float buffer.
     ///
     /// `format` is `Gray16`, `Rgba16` or `F32`. Monochrome `Gray16` uses the
-    /// window at full 16-bit precision; other combinations expand the 8-bit
-    /// display value to the target range.
+    /// window at full 16-bit precision; `Rgba16`/`F32` are emitted from the
+    /// source samples where possible and from the 8-bit display band otherwise.
+    /// `Gray16` needs monochrome pixels, so a colour render (RGB, YBR, palette,
+    /// a colormap or an overlay) returns an error instead of one channel.
     pub fn render16(&self, format: RowFormat) -> Result<RenderedImage16, Error> {
         if !matches!(
             format,
@@ -2874,6 +3206,10 @@ impl RenderedImage {
     /// Colour output is detected from the pixels, so a grayscale image with a
     /// colormap or an overlay keeps an RGB PNG while a plain grayscale render
     /// stays single-channel.
+    ///
+    /// A [`RenderedImage`] carries pixels, not an [`ImageLayout`], so this scan
+    /// stands in for the layout colour a streaming render (`DicomImage::save`)
+    /// already knows.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<(), Error> {
         let path = path.as_ref();
         let writer = std::io::BufWriter::new(std::fs::File::create(path)?);
@@ -4360,6 +4696,23 @@ mod tests {
             greys(&render_frame(&plain, 0).unwrap()),
             vec![0, 0, 0, 0, 0, 0, 0, 255]
         );
+    }
+
+    #[test]
+    fn multi_frame_single_bit_frames_that_start_mid_byte_are_msb_first() {
+        // Three 3-pixel frames packed MSB first: frame 0 = [1,0,0], frame 1 =
+        // [0,1,0], frame 2 = [0,0,1]. Only frame 0 starts on a byte boundary, so
+        // the re-alignment and the trailing mask must both keep the high bits.
+        let mut ds = single_bit_image(3, 1, &[0x88, 0x80]);
+        ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, "3");
+        ds.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE,
+        );
+        assert_eq!(greys(&render_frame(&ds, 0).unwrap()), vec![255, 0, 0]);
+        assert_eq!(greys(&render_frame(&ds, 1).unwrap()), vec![0, 255, 0]);
+        assert_eq!(greys(&render_frame(&ds, 2).unwrap()), vec![0, 0, 255]);
     }
 
     /// Builds a 32-bit MONOCHROME2 frame from raw `u32` sample bits (signed
@@ -7346,6 +7699,35 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn open_with_options_reads_through_lazy_windows() {
+        use crate::io::file::{DicomFile, FileReadOption, ReadOptions};
+        use crate::io::writer::WriteOptions;
+
+        let samples: Vec<u16> = (0..16).map(|i| i * 1000).collect();
+        let mut ds = gray_image(4, 4, 16, &samples, Some(8000.0), Some(16000.0));
+        ds.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+        );
+        ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.6");
+        let expected = DicomImage::from_dataset(&ds).unwrap().render().unwrap();
+        let bytes = DicomFile::from_dataset(ds)
+            .to_bytes(&WriteOptions::default())
+            .unwrap();
+        let path = stream_temp_path("dcm");
+        std::fs::write(&path, &bytes).unwrap();
+        let options = ReadOptions {
+            read: FileReadOption::ReadLargeOnDemand,
+            large_object_size: 1024,
+            ..ReadOptions::default()
+        };
+        let image = DicomImage::open_with_options(&path, &options).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(image.render().unwrap().as_bytes(), expected.as_bytes());
+    }
+
     // -- P2: typed input, bands, sinks -------------------------------------
 
     fn engine_image(ds: &Dataset, params: &RenderParams) -> RawImage {
@@ -7508,7 +7890,16 @@ mod tests {
         );
         {
             let mut sink = RawImageSink::new(&mut source);
-            engine::render_identity_into(reader, info, params, (0, 0), None, &mut sink).unwrap();
+            engine::render_identity_into(
+                reader,
+                info,
+                params,
+                (info.width, info.height),
+                (0, 0),
+                None,
+                &mut sink,
+            )
+            .unwrap();
         }
         let image = if params.transform.changes_pixels() {
             params.transform.apply_to(&source)
@@ -8283,6 +8674,305 @@ mod tests {
                 "{rect:?} should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn misaligned_subsampled_regions_match_the_full_render() {
+        // 4:2:2 can only be read at an even x/width and 4:2:0 also at an even y,
+        // so these legal output rectangles take the fused loop, which widens
+        // the source rectangle itself.
+        let frames = [
+            ybr422_image_of("YBR_FULL_422", 4, 2, &[100u8; 16]),
+            ybr420_image(
+                4,
+                2,
+                &[100, 90, 110, 120, 100, 90, 110, 120, 128, 120, 130, 140],
+            ),
+        ];
+        for ds in &frames {
+            let full = render_frame(ds, 0).unwrap();
+            let decoded = DecodedFrame::decode(ds, 0).unwrap();
+            let params = RenderParams::from_dataset(ds, 0).unwrap();
+            for rect in [
+                PixelRect::new(1, 0, 1, 2),
+                PixelRect::new(0, 0, 3, 2),
+                PixelRect::new(0, 1, 2, 1),
+            ] {
+                let mut sink = CollectSink::default();
+                render_region_into(decoded.reader(), decoded.info(), &params, rect, &mut sink)
+                    .unwrap();
+                let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+                assert_eq!(rows, full_pixel_rows(&full, rect), "{rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn gray16_output_requires_monochrome_pixels() {
+        let ds = rgb_frame(2, 1, 8);
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let mut bytes = Vec::new();
+        let error = {
+            let mut sink = PngSink::with_format(&mut bytes, RowFormat::Gray16);
+            render_frame_into(decoded.reader(), decoded.info(), &params, &mut sink).unwrap_err()
+        };
+        assert!(format!("{error}").contains("Gray16"), "{error}");
+        assert!(
+            bytes.is_empty(),
+            "the sink is never started for a rejected format"
+        );
+
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        assert!(image.render16(RowFormat::Gray16).is_err());
+    }
+
+    #[test]
+    fn a_missing_palette_fails_before_the_sink_starts() {
+        let ds = palette_image();
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        params.palette = None;
+        let mut sink = CollectSink::default();
+        assert!(render_frame_into(decoded.reader(), decoded.info(), &params, &mut sink).is_err());
+        assert!(
+            sink.layout.is_none(),
+            "a renderer that cannot be built never starts the sink"
+        );
+    }
+
+    #[test]
+    fn a_sequence_frame_begin_reports_the_sink_format() {
+        struct RecordingSink {
+            layout: Option<ImageLayout>,
+        }
+        impl ImageSink for RecordingSink {
+            fn preferred_format(&self) -> RowFormat {
+                RowFormat::Gray16
+            }
+            fn begin(&mut self, _info: &ImageInfo, layout: ImageLayout) -> Result<(), Error> {
+                self.layout = Some(layout);
+                Ok(())
+            }
+            fn row(&mut self, _y: u32, _row: &[u8]) -> Result<(), Error> {
+                Ok(())
+            }
+            fn end(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn frame_begin(&mut self, _info: &ImageInfo, layout: ImageLayout) -> Result<(), Error> {
+                self.layout = Some(layout);
+                Ok(())
+            }
+        }
+
+        let ds = gray_image(2, 2, 16, &[0, 1000, 2000, 3000], Some(2000.0), Some(4000.0));
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let mut sink = RecordingSink { layout: None };
+        image.render_sequence_into([0], &mut sink).unwrap();
+        assert_eq!(sink.layout.unwrap().format, RowFormat::Gray16);
+    }
+
+    #[test]
+    fn a_sequence_never_announces_a_frame_it_will_reject() {
+        struct CountingSink {
+            frames: usize,
+        }
+        impl ImageSink for CountingSink {
+            fn preferred_format(&self) -> RowFormat {
+                RowFormat::Gray16
+            }
+            fn begin(&mut self, _info: &ImageInfo, _layout: ImageLayout) -> Result<(), Error> {
+                Ok(())
+            }
+            fn row(&mut self, _y: u32, _row: &[u8]) -> Result<(), Error> {
+                Ok(())
+            }
+            fn end(&mut self) -> Result<(), Error> {
+                Ok(())
+            }
+            fn frame_begin(
+                &mut self,
+                _info: &ImageInfo,
+                _layout: ImageLayout,
+            ) -> Result<(), Error> {
+                self.frames += 1;
+                Ok(())
+            }
+        }
+
+        // An RGB frame cannot fill Gray16, and the sink must not be told a frame
+        // started when the render is rejected.
+        let ds = rgb_frame(2, 1, 8);
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        let mut sink = CountingSink { frames: 0 };
+        assert!(image.render_sequence_into([0], &mut sink).is_err());
+        assert_eq!(sink.frames, 0);
+    }
+
+    #[test]
+    fn a_sink_error_in_row_aborts_the_render_without_end() {
+        struct FailingSink {
+            rows: usize,
+            ended: bool,
+        }
+        impl ImageSink for FailingSink {
+            fn begin(&mut self, _info: &ImageInfo, _layout: ImageLayout) -> Result<(), Error> {
+                Ok(())
+            }
+            fn row(&mut self, _y: u32, _row: &[u8]) -> Result<(), Error> {
+                self.rows += 1;
+                if self.rows == 2 {
+                    return Err(Error::other("the sink gave up"));
+                }
+                Ok(())
+            }
+            fn end(&mut self) -> Result<(), Error> {
+                self.ended = true;
+                Ok(())
+            }
+        }
+
+        let ds = gray_image(
+            4,
+            4,
+            8,
+            &(0..16).map(|i| (i * 8) as u16).collect::<Vec<_>>(),
+            Some(128.0),
+            Some(256.0),
+        );
+        let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+        let params = RenderParams::from_dataset(&ds, 0).unwrap();
+        let mut sink = FailingSink {
+            rows: 0,
+            ended: false,
+        };
+        let error =
+            render_frame_into(decoded.reader(), decoded.info(), &params, &mut sink).unwrap_err();
+        assert!(format!("{error}").contains("gave up"), "{error}");
+        assert_eq!(sink.rows, 2, "the sink is not called after its first error");
+        assert!(!sink.ended, "a failed render never ends the sink");
+    }
+
+    #[test]
+    fn region_tiles_stitch_into_the_full_render() {
+        let ds = gray_image(
+            4,
+            3,
+            8,
+            &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+            Some(128.0),
+            Some(256.0),
+        );
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.transform().rotate(90);
+        image.transform().flip_x = true;
+        image.set_scale(1.5);
+        let full = image.render().unwrap();
+        let (width, height) = (full.width(), full.height());
+        let mut stitched = RawImage::new(
+            width,
+            height,
+            vec![0u8; width as usize * height as usize * 4],
+        );
+        for y in (0..height).step_by(3) {
+            for x in (0..width).step_by(3) {
+                let rect = PixelRect::new(x, y, (width - x).min(3), (height - y).min(3));
+                image
+                    .render_region_into(rect, &mut RawImageSink::with_origin(&mut stitched, (x, y)))
+                    .unwrap();
+            }
+        }
+        assert_eq!(stitched.as_bytes(), full.as_bytes());
+    }
+
+    #[test]
+    fn each_band_read_stays_within_the_band_budget() {
+        use crate::model::buffer::ByteBuffer;
+        use std::borrow::Cow;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct CountingBuffer {
+            inner: crate::model::buffer::MemoryBuffer,
+            requests: Arc<AtomicUsize>,
+            largest: Arc<AtomicUsize>,
+        }
+
+        impl CountingBuffer {
+            fn record(&self, len: usize) {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                self.largest.fetch_max(len, Ordering::SeqCst);
+            }
+        }
+
+        impl ByteBuffer for CountingBuffer {
+            fn size(&self) -> u64 {
+                self.inner.size()
+            }
+            fn is_memory(&self) -> bool {
+                true
+            }
+            fn data(&self) -> std::io::Result<Cow<'_, [u8]>> {
+                self.inner.data()
+            }
+            fn as_slice(&self) -> Option<&[u8]> {
+                self.inner.as_slice()
+            }
+            fn borrowed_range(&self, offset: u64, len: usize) -> Option<&[u8]> {
+                self.record(len);
+                self.inner.borrowed_range(offset, len)
+            }
+            fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                self.record(buf.len());
+                self.inner.get_byte_range(offset, buf)
+            }
+        }
+
+        let samples: Vec<u8> = (0..32 * 8 * 2).map(|i| (i % 256) as u8).collect();
+        let mut ds = gray_image(32, 8, 16, &[], Some(32768.0), Some(65536.0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let largest = Arc::new(AtomicUsize::new(0));
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ow,
+                Arc::new(CountingBuffer {
+                    inner: crate::model::buffer::MemoryBuffer::from(samples),
+                    requests: requests.clone(),
+                    largest: largest.clone(),
+                }),
+            ),
+        ));
+
+        let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+        params.band_bytes = 32 * 2; // exactly one 16-bit source row
+        let image = engine_image(&ds, &params);
+        assert_eq!((image.width(), image.height()), (32, 8));
+        assert!(
+            requests.load(Ordering::SeqCst) >= 8,
+            "a one-row budget must read one band per row"
+        );
+        assert!(
+            largest.load(Ordering::SeqCst) <= params.band_bytes,
+            "a band read {} bytes with a {}-byte budget",
+            largest.load(Ordering::SeqCst),
+            params.band_bytes
+        );
+
+        // The budget counts the BGRA tile and the converted row too: a 32-pixel
+        // 16-bit row costs 64 source + 128 tile + 256 Rgba16 bytes per row.
+        let layout = *DecodedFrame::decode(&ds, 0).unwrap().reader().layout();
+        params.band_bytes = 448 * 3;
+        assert_eq!(
+            engine::band_rows(&layout, (32, 8), &params, RowFormat::Rgba16),
+            3
+        );
+        assert_eq!(
+            engine::band_rows(&layout, (32, 8), &params, RowFormat::Bgra8),
+            7
+        );
     }
 
     #[test]

@@ -7,6 +7,13 @@
 //! `parse_dataset`, `write_dataset` and `get_frame` rows of the benchmark table;
 //! `json_roundtrip` lives in the radicom-json crate and `network_throughput` in
 //! radicom-network.
+//!
+//! Peak RSS is not readable from `std`. Record it outside this binary:
+//! `/usr/bin/time -v cargo bench -p radicom --features render` on Linux
+//! ("Maximum resident set size") or Task Manager / `Get-Process` on Windows.
+//! The 10000x10000 render and PNG cases exist only for that manual run: they are
+//! skipped unless `RADICOM_BENCH_LARGE` is set, and their datasets are built once
+//! before the timed closure so the case costs no extra per-iteration allocation.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -22,6 +29,11 @@ use std::sync::Arc;
 
 /// A `frames`-deep 512×512 16-bit MONOCHROME2 grayscale image with metadata.
 fn image_dataset(frames: u32) -> Dataset {
+    sized_image_dataset(512, 512, frames)
+}
+
+/// [`image_dataset`] at `rows`×`cols`, for the larger throughput cases.
+fn sized_image_dataset(rows: u16, cols: u16, frames: u32) -> Dataset {
     let mut ds = Dataset::new();
     // A file needs SOP Class/Instance UIDs to build its meta group.
     ds.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, "1.2.840.10008.5.1.4.1.1.7");
@@ -32,8 +44,8 @@ fn image_dataset(frames: u32) -> Dataset {
     );
     ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16); // SamplesPerPixel
     ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
-    ds.insert_value(Tag::ROWS, 512u16); // Rows
-    ds.insert_value(Tag::COLUMNS, 512u16); // Columns
+    ds.insert_value(Tag::ROWS, rows); // Rows
+    ds.insert_value(Tag::COLUMNS, cols); // Columns
     ds.insert_value(Tag::BITS_ALLOCATED, 16u16); // BitsAllocated
     ds.insert_value(Tag::BITS_STORED, 12u16); // BitsStored
     ds.insert_value(Tag::HIGH_BIT, 11u16); // HighBit
@@ -63,7 +75,7 @@ fn image_dataset(frames: u32) -> Dataset {
     }
     ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, frames.to_string()); // NumberOfFrames
 
-    let pixels = 512 * 512 * frames as usize;
+    let pixels = rows as usize * cols as usize * frames as usize;
     let mut bytes = Vec::with_capacity(pixels * 2);
     for i in 0..pixels {
         bytes.extend_from_slice(&((i % 4096) as u16).to_le_bytes());
@@ -136,6 +148,8 @@ fn main() {
     // render_frame (feature `render`): 16-bit CT frame → BGRA32
     #[cfg(feature = "render")]
     {
+        use radicom::render::{DicomImage, PngSink, RawImage, RawImageSink};
+
         let ds = image_dataset(1);
         let iters = 500;
         let ns = time_ops(iters, || {
@@ -143,6 +157,63 @@ fn main() {
             black_box(img);
         });
         report("render_frame", ns, iters);
+
+        // Streaming render at 4096x4096: 32 MiB source, 64 MiB BGRA output, so
+        // a whole frame stays well under a second and the case covers the real
+        // pull path (a 1024x1024 region would skip the bands it does not read).
+        // The output buffer is allocated once and reused by every iteration.
+        let ds_4096 = sized_image_dataset(4096, 4096, 1);
+        let image_4096 = DicomImage::from_dataset(&ds_4096).unwrap();
+        let mut out_4096 = RawImage::new(4096, 4096, vec![0u8; 4096 * 4096 * 4]);
+        let iters = 20;
+        let ns = time_ops(iters, || {
+            let mut sink = RawImageSink::new(&mut out_4096);
+            image_4096.render_into(&mut sink).unwrap();
+        });
+        report("render_into_4096", ns, iters);
+
+        // PNG throughput: the streaming encoder rendered into `io::sink()`, so
+        // the number is render + deflate with no filesystem in the way.
+        let iters = 5;
+        let ns = time_ops(iters, || {
+            let mut sink = PngSink::new(std::io::sink());
+            image_4096.render_into(&mut sink).unwrap();
+        });
+        report("png_4096", ns, iters);
+
+        // Whole-frame encoder on the 512x512 frame, for comparison with the
+        // streaming `PngSink` above.
+        let image_512 = radicom::render::render_frame(&ds, 0).unwrap();
+        let iters = 50;
+        let ns = time_ops(iters, || {
+            black_box(image_512.to_png());
+        });
+        report("to_png_512", ns, iters);
+
+        // 10000x10000 is 200 MB of 16-bit source and a 400 MB BGRA frame: both
+        // are built once, and the pair only runs for the manual peak-RSS run.
+        // Skip it for a normal `cargo bench` (opt in with RADICOM_BENCH_LARGE=1).
+        if std::env::var_os("RADICOM_BENCH_LARGE").is_some() {
+            let ds_large = sized_image_dataset(10000, 10000, 1);
+            let image_large = DicomImage::from_dataset(&ds_large).unwrap();
+            let mut out_large = RawImage::new(10000, 10000, vec![0u8; 10000 * 10000 * 4]);
+            let iters = 3;
+            let ns = time_ops(iters, || {
+                let mut sink = RawImageSink::new(&mut out_large);
+                image_large.render_into(&mut sink).unwrap();
+            });
+            report("render_into_10000", ns, iters);
+
+            // One iteration: a 100 M-pixel deflate is already several seconds.
+            let iters = 1;
+            let ns = time_ops(iters, || {
+                let mut sink = PngSink::new(std::io::sink());
+                image_large.render_into(&mut sink).unwrap();
+            });
+            report("png_10000", ns, iters);
+        } else {
+            println!("render_into_10000/png_10000 skipped (set RADICOM_BENCH_LARGE=1)");
+        }
     }
 
     // file vs memory parsing of a many-element dataset: the file path must not

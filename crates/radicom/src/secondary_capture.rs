@@ -34,6 +34,45 @@ const CONTEXT_TAGS: &[Tag] = &[
 ];
 
 /// Builds a Secondary Capture dataset from `image`.
+///
+/// # Examples
+///
+/// ```
+/// use radicom::render::DicomImage;
+/// use radicom::{secondary_capture, Tag};
+/// # use radicom::model::dataset::Dataset;
+/// # use radicom::model::vr::Vr;
+/// # fn sample() -> Dataset {
+/// #     let mut dataset = Dataset::new();
+/// #     dataset.insert_value(Tag::ROWS, 2u16);
+/// #     dataset.insert_value(Tag::COLUMNS, 2u16);
+/// #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+/// #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+/// #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+/// #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+/// #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+/// #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+/// #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+/// #     dataset.set_transfer_syntax(
+/// #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+/// #     );
+/// #     radicom::pixel::PixelData::create_new(&mut dataset)
+/// #         .unwrap()
+/// #         .add_frame([10u8, 40, 70, 100])
+/// #         .unwrap();
+/// #     dataset
+/// # }
+/// # fn demo() -> Result<(), radicom::Error> {
+/// let image = DicomImage::from_dataset(&sample())?;
+/// let rendered = image.render_with_info()?;
+///
+/// let dataset = secondary_capture::to_dataset(&rendered)?;
+/// assert!(dataset.contains(&Tag::PIXEL_DATA));
+/// assert!(dataset.contains(&Tag::SOP_CLASS_UID));
+/// # Ok(())
+/// # }
+/// # demo().unwrap();
+/// ```
 pub fn to_dataset(image: &RenderedImage) -> Result<Dataset, Error> {
     build(image, None)
 }

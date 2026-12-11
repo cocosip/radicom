@@ -52,6 +52,16 @@ pub struct ImageLayout {
 ///
 /// Rows are written in order. An error from any method aborts the render: the
 /// engine stops calling the sink and does not call `end`.
+///
+/// A sink is the extension point for a backend this crate does not ship: a file
+/// container, a platform buffer or a GPU upload. [`Self::row`] receives one
+/// output row at region-local index `y`; [`Self::band_target`] (optional) hands
+/// the engine a writable band when the backend can write in place; and
+/// [`Self::frame_begin`]/[`Self::frame_end`] delimit the frames of a sequence.
+/// [`RawImageSink`] and [`PngSink`](crate::render::PngSink) are the in-crate
+/// examples, and
+/// [`DicomImage::render_sequence_into`](crate::render::DicomImage::render_sequence_into)
+/// shows a sink that counts frames.
 pub trait ImageSink {
     /// The row format this sink wants. The engine negotiates through this
     /// method; the default is 8-bit BGRA.
@@ -181,6 +191,71 @@ impl ImageSink for RawImageSink<'_> {
 
 /// A row destination for backends that do not want to implement [`ImageSink`]
 /// directly, such as a GPU texture upload (design §13 F8).
+///
+/// # Examples
+///
+/// [`RowSink`] adapts a `RowTarget` to [`ImageSink`] without buffering:
+///
+/// ```
+/// use radicom::render::{DicomImage, RowFormat, RowSink, RowTarget};
+/// # use radicom::model::dataset::Dataset;
+/// # use radicom::model::vr::Vr;
+/// # use radicom::Tag;
+/// # fn sample() -> Dataset {
+/// #     let mut dataset = Dataset::new();
+/// #     dataset.insert_value(Tag::ROWS, 2u16);
+/// #     dataset.insert_value(Tag::COLUMNS, 2u16);
+/// #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+/// #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+/// #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+/// #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+/// #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+/// #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+/// #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+/// #     dataset.set_transfer_syntax(
+/// #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+/// #     );
+/// #     radicom::pixel::PixelData::create_new(&mut dataset)
+/// #         .unwrap()
+/// #         .add_frame([10u8, 40, 70, 100])
+/// #         .unwrap();
+/// #     dataset
+/// # }
+/// # fn demo() -> Result<(), radicom::Error> {
+/// #[derive(Default)]
+/// struct Collect {
+///     rows: Vec<Vec<u8>>,
+/// }
+///
+/// impl RowTarget for Collect {
+///     fn begin(
+///         &mut self,
+///         format: RowFormat,
+///         width: u32,
+///         height: u32,
+///     ) -> Result<(), radicom::Error> {
+///         let _ = (format, width, height); // allocate the texture here
+///         Ok(())
+///     }
+///
+///     fn upload_row(&mut self, _y: u32, row: &[u8]) -> Result<(), radicom::Error> {
+///         self.rows.push(row.to_vec());
+///         Ok(())
+///     }
+///
+///     fn finish(&mut self) -> Result<(), radicom::Error> {
+///         Ok(())
+///     }
+/// }
+///
+/// let image = DicomImage::from_dataset(&sample())?;
+/// let mut sink = RowSink::new(Collect::default());
+/// image.render_into(&mut sink)?;
+/// assert_eq!(sink.into_inner().rows.len(), 2);
+/// # Ok(())
+/// # }
+/// # demo().unwrap();
+/// ```
 pub trait RowTarget {
     /// Called once before the first row.
     fn begin(&mut self, format: RowFormat, width: u32, height: u32) -> Result<(), Error>;

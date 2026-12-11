@@ -20,8 +20,8 @@
 //! local coordinates.
 
 use super::engine::{
-    display_size, effective_info, output_is_color, render_identity_into, scaled_dimension,
-    valid_scale, write_band, RenderControl, RenderParams, RenderProgress,
+    check_output_format, display_size, effective_info, output_is_color, render_identity_into,
+    scaled_dimension, valid_scale, write_band, RenderControl, RenderParams, RenderProgress,
 };
 use super::frame::{shared_from_slice, FrameFormat, FrameLayout, FrameReader, PixelRect};
 use super::info::ImageInfo;
@@ -79,6 +79,8 @@ pub(super) fn render_geometry_into(
     let horizontal2 = Stage::new(b_width, out_width);
     let vertical2 = Stage::new(b_height, out_height);
 
+    let color = output_is_color(info, params);
+    check_output_format(sink.preferred_format(), color)?;
     sink.begin(
         &effective_info(info, params),
         ImageLayout {
@@ -86,7 +88,7 @@ pub(super) fn render_geometry_into(
             height: output.height,
             origin: (output.x, output.y),
             format: sink.preferred_format(),
-            color: output_is_color(info, params),
+            color,
         },
     )?;
 
@@ -531,6 +533,9 @@ fn aligned_source_rect(rect: PixelRect, layout: &FrameLayout) -> PixelRect {
 }
 
 /// Renders one source rectangle to BGRA through the identity band engine.
+///
+/// ponytail: one renderer (and its mono LUT) per band; hoist it if a profile
+/// shows the rebuild matters for a many-band rotation.
 fn render_source_rect(
     reader: &FrameReader,
     info: &ImageInfo,
@@ -550,9 +555,6 @@ fn render_source_rect(
     )?;
     let sub_reader =
         FrameReader::new(shared_from_slice(data.bytes), sub_layout).with_expanded_1bit();
-    let mut sub_info = info.clone();
-    sub_info.width = rect.width;
-    sub_info.height = rect.height;
     let mut sub_params = params.clone();
     sub_params.overlays = shifted_overlays(&params.overlays, rect);
     let mut image = RawImage::new(
@@ -562,7 +564,15 @@ fn render_source_rect(
     );
     {
         let mut sink = RawImageSink::new(&mut image);
-        render_identity_into(&sub_reader, &sub_info, &sub_params, (0, 0), None, &mut sink)?;
+        render_identity_into(
+            &sub_reader,
+            info,
+            &sub_params,
+            (rect.width, rect.height),
+            (0, 0),
+            None,
+            &mut sink,
+        )?;
     }
     Ok(image)
 }

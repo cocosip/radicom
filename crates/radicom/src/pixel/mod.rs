@@ -23,6 +23,8 @@ use std::sync::Arc;
 
 /// `(7FE0,0010)` Pixel Data.
 pub const PIXEL_DATA: Tag = Tag::PIXEL_DATA;
+/// `(0008,0016)` SOP Class UID.
+pub const SOP_CLASS_UID: Tag = Tag::SOP_CLASS_UID;
 /// `(0028,0002)` Samples per Pixel.
 pub const SAMPLES_PER_PIXEL: Tag = Tag::SAMPLES_PER_PIXEL;
 /// `(0028,0004)` Photometric Interpretation.
@@ -43,6 +45,21 @@ pub const BITS_STORED: Tag = Tag::BITS_STORED;
 pub const HIGH_BIT: Tag = Tag::HIGH_BIT;
 /// `(0028,0103)` Pixel Representation.
 pub const PIXEL_REPRESENTATION: Tag = Tag::PIXEL_REPRESENTATION;
+
+/// True for the Multi-frame Single Bit Secondary Capture SOP class, whose
+/// packed 1-bit stream is MSB first (PS3.3 C.7.6.3.1.2; fo-dicom
+/// `PixelDataFactory` reverses it).
+///
+/// The bit order decides how a frame that starts mid-byte is re-aligned, so
+/// both the re-alignment here and the render reader use this one check.
+pub(crate) fn is_multi_frame_single_bit(dataset: &Dataset) -> bool {
+    dataset
+        .try_get_str_ref(SOP_CLASS_UID)
+        .map(|uid| {
+            uid.trim() == crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE
+        })
+        .unwrap_or(false)
+}
 /// Descriptors `(0028,1101..1103)` and data `(0028,1201..1203)` of the palette LUTs.
 pub const RED_DESCRIPTOR: Tag = Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR;
 /// `(0028,1102)` Green Palette Color Lookup Table Descriptor.
@@ -315,6 +332,11 @@ macro_rules! pixel_read_methods {
                 let frame_bytes = frame_bits.div_ceil(8);
                 let shift = start_bit % 8;
                 let tail = frame_bits % 8;
+                // The SOP class decides whether bit 0 of the packed stream is
+                // the LSB or the MSB of its byte, so it also decides how a
+                // frame that starts mid-byte is shifted and how the trailing
+                // partial byte is masked.
+                let msb_first = is_multi_frame_single_bit(self.dataset);
                 if shift == 0 && tail == 0 {
                     return Ok(Arc::new(RangeBuffer::new(
                         buffer,
@@ -329,7 +351,16 @@ macro_rules! pixel_read_methods {
                 let mut frame = vec![0u8; frame_bytes];
                 if shift == 0 {
                     frame.copy_from_slice(&source[..frame_bytes]);
-                    } else {
+                } else if msb_first {
+                    // MSB first: the frame's leading sample is the high bit of
+                    // the first covering byte, so the frame is shifted left and
+                    // completed by the next byte's high bits.
+                    for (i, out) in frame.iter_mut().enumerate() {
+                        let high = source.get(i).copied().unwrap_or(0) << shift;
+                        let low = source.get(i + 1).map_or(0, |byte| byte >> (8 - shift));
+                        *out = high | low;
+                    }
+                } else {
                     for (i, out) in frame.iter_mut().enumerate() {
                         let low = source.get(i).copied().unwrap_or(0) >> shift;
                         let high = source.get(i + 1).map_or(0, |byte| byte << (8 - shift));
@@ -339,7 +370,13 @@ macro_rules! pixel_read_methods {
                 // Drop the next frame's bits from the final partial byte.
                 if tail != 0 {
                     if let Some(last) = frame.last_mut() {
-                        *last &= (1u8 << tail) - 1;
+                        // MSB first keeps the leading `tail` bits; LSB first
+                        // keeps the trailing ones.
+                        *last &= if msb_first {
+                            !((1u8 << (8 - tail)) - 1)
+                        } else {
+                            (1u8 << tail) - 1
+                        };
                     }
                 }
                 return Ok(Arc::new(MemoryBuffer::from(frame)));

@@ -220,6 +220,7 @@ impl FrameLayout {
 }
 
 /// One band of source rows in a [`FrameReader`]'s band representation.
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct Band<'a> {
     /// The band's bytes: one contiguous range, or one range per plane.
@@ -230,7 +231,10 @@ pub struct Band<'a> {
     pub rows: u32,
 }
 
-/// A rectangle in source pixel coordinates (design §6.4, P4).
+/// A rectangle. [`crate::render::DicomImage::render_region_into`] takes it in the
+/// final output coordinate space (after transform and scale; design §6.4, P4),
+/// where the whole frame is `(0, 0, width, height)`; [`FrameReader::read_rect`]
+/// takes the same type in source pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelRect {
     /// Left column.
@@ -256,6 +260,7 @@ impl PixelRect {
 }
 
 /// One source rectangle in a [`FrameReader`]'s normalised representation.
+#[non_exhaustive]
 #[derive(Debug)]
 pub struct RectData<'a> {
     /// The rectangle's bytes: one contiguous range, or one range per plane.
@@ -728,22 +733,19 @@ impl DecodedFrame {
     /// support and the caller should fall back to a whole-frame decode.
     ///
     /// The frame bytes are spooled to a unique temporary file and read back
-    /// through [`FileWindow`], so bands come from disk instead of RAM. On Unix
-    /// the file is unlinked once opened; on other platforms the OS reclaims it
-    /// after the last handle closes.
+    /// through [`FileWindow`], so bands come from disk instead of RAM. The path
+    /// is unlinked as soon as the window owns the handle (Windows deletes it on
+    /// the last handle close), so a successful decode leaves no file.
     fn decode_streamed(dataset: &Dataset, frame: u32) -> Result<Option<Self>, Error> {
         let pixel = PixelDataRef::from_dataset(dataset)?;
         let codec = codec_registry().get_codec(&pixel.transfer_syntax())?;
-        let mut sink = TempStreamSink::new()?;
+        let mut sink = TempStreamSink::new();
         match codec.decode_frame_to(&pixel, frame, &mut sink) {
-            None => {
-                sink.discard();
-                Ok(None)
-            }
-            Some(Err(error)) => {
-                sink.discard();
-                Err(error)
-            }
+            // A codec without streaming support writes nothing, so no spool was
+            // created; a failed decode leaves a partial spool that `Drop`
+            // removes.
+            None => Ok(None),
+            Some(Err(error)) => Err(error),
             Some(Ok(())) => sink.finish().map(Some),
         }
     }
@@ -760,28 +762,38 @@ impl DecodedFrame {
 }
 
 /// Spools one streamed decoded frame to a private temporary file.
+///
+/// The spool is created on the first write, so probing a codec that answers
+/// "no streaming" costs no file I/O, and `Drop` removes it on every path
+/// (none / error / finish). The bytes are read back through the handle that
+/// wrote them, so no path is ever reopened. The file is unlinked as soon as the
+/// window is built, on every platform: the window keeps its own handle.
 struct TempStreamSink {
     header: Option<StreamHeader>,
-    path: std::path::PathBuf,
-    file: Option<std::fs::File>,
+    spool: Option<(std::path::PathBuf, std::fs::File)>,
     written: u64,
 }
 
 impl TempStreamSink {
-    fn new() -> Result<Self, Error> {
-        let (path, file) =
-            crate::io::temp::create_unique_file(&std::env::temp_dir(), "radicom-decode", "raw")?;
-        Ok(TempStreamSink {
+    fn new() -> Self {
+        TempStreamSink {
             header: None,
-            path,
-            file: Some(file),
             written: 0,
-        })
+            spool: None,
+        }
     }
 
-    fn discard(mut self) {
-        drop(self.file.take());
-        let _ = std::fs::remove_file(&self.path);
+    /// The spool file, created on first use.
+    fn file(&mut self) -> Result<&mut std::fs::File, Error> {
+        if self.spool.is_none() {
+            let (path, file) = crate::io::temp::create_unique_file(
+                &std::env::temp_dir(),
+                "radicom-decode",
+                "raw",
+            )?;
+            self.spool = Some((path, file));
+        }
+        Ok(&mut self.spool.as_mut().expect("created above").1)
     }
 
     fn finish(mut self) -> Result<DecodedFrame, Error> {
@@ -789,21 +801,29 @@ impl TempStreamSink {
             .header
             .take()
             .ok_or_else(|| unsupported("a streamed codec produced no frame header"))?;
-        if let Some(file) = self.file.take() {
-            file.sync_all()?;
-        }
         let layout = layout_from_header(&header)?;
         let expected = frame_storage_len(&layout);
         if self.written != expected {
-            let _ = std::fs::remove_file(&self.path);
             return Err(unsupported(&format!(
                 "streamed frame has {} bytes, expected {expected}",
                 self.written
             )));
         }
-        let window = FileWindow::open(&self.path, 0, self.written)?;
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&self.path);
+        let Some((path, file)) = self.spool.take() else {
+            return Err(unsupported("a streamed codec wrote no frame bytes"));
+        };
+        if let Err(error) = file.sync_all() {
+            // The spool left `Drop`'s reach when it was taken, so the failure
+            // path removes it here.
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+        let window = FileWindow::from_shared(std::sync::Arc::new(file), 0, self.written);
+        // The window owns the handle now, so the path can go immediately; a
+        // platform that cannot delete an open file leaves the same handle
+        // serving the bytes and `Drop` is gone, so it is only a cleanup miss.
+        let _ = std::fs::remove_file(&path);
         let buffer: SharedBuffer = std::sync::Arc::new(window);
         let reader = FrameReader::new(buffer, layout);
 
@@ -851,15 +871,22 @@ impl StreamSink for TempStreamSink {
         if header.rows == 0 || header.columns == 0 {
             return Err(unsupported("a streamed frame has zero dimensions"));
         }
+        // Rows and Columns are US in DICOM; the decoded metadata carries them as
+        // u16, so a larger streamed frame would be truncated there.
+        if header.rows > u32::from(u16::MAX) || header.columns > u32::from(u16::MAX) {
+            return Err(unsupported(
+                "a streamed frame exceeds the DICOM Rows/Columns range",
+            ));
+        }
         self.header = Some(header.clone());
         Ok(())
     }
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| unsupported("a streamed frame is already finished"))?
-            .write_all(bytes)?;
+        if self.header.is_none() {
+            return Err(unsupported("a streamed frame wrote before it started"));
+        }
+        self.file()?.write_all(bytes)?;
         self.written += bytes.len() as u64;
         Ok(())
     }
@@ -869,6 +896,14 @@ impl StreamSink for TempStreamSink {
             return Err(unsupported("a streamed frame ended before it started"));
         }
         Ok(())
+    }
+}
+
+impl Drop for TempStreamSink {
+    fn drop(&mut self) {
+        if let Some((path, _)) = self.spool.take() {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 

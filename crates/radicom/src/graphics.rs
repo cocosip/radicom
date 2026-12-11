@@ -16,6 +16,7 @@ use crate::Tag;
 pub const ANNOTATION_COLOR: Color32 = Color32::new(255, 255, 0);
 
 /// A polyline (or a single point when it has one vertex).
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Polyline {
     /// Vertices in image pixels.
@@ -41,6 +42,7 @@ impl Polyline {
 }
 
 /// An axis-aligned rectangle.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Rectangle {
     /// Top-left corner in image pixels.
@@ -72,6 +74,7 @@ impl Rectangle {
 }
 
 /// An axis-aligned ellipse fitted into a bounding box.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Ellipse {
     /// Top-left corner of the bounding box in image pixels.
@@ -100,6 +103,7 @@ impl Ellipse {
 }
 
 /// A text annotation drawn with the built-in bitmap font.
+#[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct Text {
     /// Top-left position in image pixels.
@@ -285,14 +289,14 @@ fn ellipse_from_points(kind: &str, points: &[(i32, i32)], color: Color32) -> Opt
 
 fn midpoint(first: (i32, i32), second: (i32, i32)) -> (i32, i32) {
     (
-        ((first.0 + second.0) as f64 / 2.0).round() as i32,
-        ((first.1 + second.1) as f64 / 2.0).round() as i32,
+        ((i64::from(first.0) + i64::from(second.0)) as f64 / 2.0).round() as i32,
+        ((i64::from(first.1) + i64::from(second.1)) as f64 / 2.0).round() as i32,
     )
 }
 
 fn distance(first: (i32, i32), second: (i32, i32)) -> f64 {
-    let dx = f64::from(second.0 - first.0);
-    let dy = f64::from(second.1 - first.1);
+    let dx = (i64::from(second.0) - i64::from(first.0)) as f64;
+    let dy = (i64::from(second.1) - i64::from(first.1)) as f64;
     dx.hypot(dy)
 }
 
@@ -317,6 +321,20 @@ fn graphic_points(item: &Dataset) -> Vec<(i32, i32)> {
 }
 
 /// Draws every object onto `image`, clipping to its bounds.
+///
+/// # Examples
+///
+/// ```
+/// use radicom::graphics::{rasterize, GraphicObject, Polyline};
+/// use radicom::pixel::Color32;
+/// use radicom::render::RawImage;
+///
+/// let mut image = RawImage::new(2, 2, vec![0; 2 * 2 * 4]);
+/// let red = Color32::new(255, 0, 0);
+/// let line = GraphicObject::Polyline(Polyline::new(vec![(0, 0), (1, 0)], red));
+/// rasterize(&mut image, &[line]);
+/// assert_eq!(&image.as_bytes()[..4], &[0, 0, 255, 255]); // BGRA
+/// ```
 pub fn rasterize(image: &mut RawImage, objects: &[GraphicObject]) {
     for object in objects {
         match object {
@@ -328,11 +346,11 @@ pub fn rasterize(image: &mut RawImage, objects: &[GraphicObject]) {
     }
 }
 
-fn put_pixel(image: &mut RawImage, x: i32, y: i32, color: Color32) {
-    if x < 0 || y < 0 || x >= image.width() as i32 || y >= image.height() as i32 {
+fn put_pixel(image: &mut RawImage, x: i64, y: i64, color: Color32) {
+    if x < 0 || y < 0 || x >= i64::from(image.width()) || y >= i64::from(image.height()) {
         return;
     }
-    let index = (y as u32 * image.width() + x as u32) as usize * 4;
+    let index = (y as usize * image.width() as usize + x as usize) * 4;
     let bytes = image.as_bytes_mut();
     bytes[index] = color.b;
     bytes[index + 1] = color.g;
@@ -340,8 +358,8 @@ fn put_pixel(image: &mut RawImage, x: i32, y: i32, color: Color32) {
     bytes[index + 3] = 0xFF;
 }
 
-fn stamp(image: &mut RawImage, x: i32, y: i32, thickness: u32, color: Color32) {
-    let thickness = thickness.max(1) as i32;
+fn stamp(image: &mut RawImage, x: i64, y: i64, thickness: u32, color: Color32) {
+    let thickness = i64::from(thickness.max(1));
     let start = -thickness / 2;
     for dy in start..start + thickness {
         for dx in start..start + thickness {
@@ -350,13 +368,23 @@ fn stamp(image: &mut RawImage, x: i32, y: i32, thickness: u32, color: Color32) {
     }
 }
 
+fn point(position: (i32, i32)) -> (i64, i64) {
+    (i64::from(position.0), i64::from(position.1))
+}
+
 fn draw_line(
     image: &mut RawImage,
-    from: (i32, i32),
-    to: (i32, i32),
+    from: (i64, i64),
+    to: (i64, i64),
     thickness: u32,
     color: Color32,
 ) {
+    // A GSPS point may legally sit far outside the image; walking every
+    // off-image pixel would take billions of steps, so the segment is clipped
+    // to the image grown by the stamp size first.
+    let Some((from, to)) = visible_segment(image, from, to, thickness) else {
+        return;
+    };
     let (mut x, mut y) = from;
     let (x1, y1) = to;
     let dx = (x1 - x).abs();
@@ -381,6 +409,63 @@ fn draw_line(
     }
 }
 
+/// Clips `from`→`to` to the image grown by the stamp size.
+///
+/// Every stamp that can touch a visible pixel has its origin in that rectangle,
+/// so pixels are unchanged; a segment entirely outside it is `None`. A segment
+/// that leaves the image is clipped, so its entry/exit pixel can differ by one
+/// from an unclipped walk of the whole segment.
+fn visible_segment(
+    image: &RawImage,
+    from: (i64, i64),
+    to: (i64, i64),
+    thickness: u32,
+) -> Option<((i64, i64), (i64, i64))> {
+    let margin = i64::from(thickness) + 1;
+    let x_min = -margin;
+    let y_min = -margin;
+    let x_max = i64::from(image.width()) + margin;
+    let y_max = i64::from(image.height()) + margin;
+    let (x0, y0) = from;
+    let (x1, y1) = to;
+    let dx = (x1 - x0) as f64;
+    let dy = (y1 - y0) as f64;
+    let mut low = 0.0f64;
+    let mut high = 1.0f64;
+    for (p, q) in [
+        (-dx, (x0 - x_min) as f64),
+        (dx, (x_max - x0) as f64),
+        (-dy, (y0 - y_min) as f64),
+        (dy, (y_max - y0) as f64),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let ratio = q / p;
+        if p < 0.0 {
+            if ratio > high {
+                return None;
+            }
+            low = low.max(ratio);
+        } else {
+            if ratio < low {
+                return None;
+            }
+            high = high.min(ratio);
+        }
+    }
+    let at = |t: f64| {
+        (
+            (x0 as f64 + dx * t).round() as i64,
+            (y0 as f64 + dy * t).round() as i64,
+        )
+    };
+    Some((at(low), at(high)))
+}
+
 fn draw_polyline(image: &mut RawImage, line: &Polyline) {
     if line.points.is_empty() {
         return;
@@ -388,21 +473,27 @@ fn draw_polyline(image: &mut RawImage, line: &Polyline) {
     if line.points.len() == 1 {
         stamp(
             image,
-            line.points[0].0,
-            line.points[0].1,
+            i64::from(line.points[0].0),
+            i64::from(line.points[0].1),
             line.thickness,
             line.color,
         );
         return;
     }
     for pair in line.points.windows(2) {
-        draw_line(image, pair[0], pair[1], line.thickness, line.color);
+        draw_line(
+            image,
+            point(pair[0]),
+            point(pair[1]),
+            line.thickness,
+            line.color,
+        );
     }
     if line.closed {
         draw_line(
             image,
-            *line.points.last().expect("non-empty"),
-            line.points[0],
+            point(*line.points.last().expect("non-empty")),
+            point(line.points[0]),
             line.thickness,
             line.color,
         );
@@ -410,10 +501,11 @@ fn draw_polyline(image: &mut RawImage, line: &Polyline) {
 }
 
 fn fill_rectangle(image: &mut RawImage, rect: &Rectangle) {
-    let left = rect.top_left.0;
-    let top = rect.top_left.1;
-    let right = left + rect.width as i32;
-    let bottom = top + rect.height as i32;
+    let left = i64::from(rect.top_left.0).max(0);
+    let top = i64::from(rect.top_left.1).max(0);
+    let right = (i64::from(rect.top_left.0) + i64::from(rect.width)).min(i64::from(image.width()));
+    let bottom =
+        (i64::from(rect.top_left.1) + i64::from(rect.height)).min(i64::from(image.height()));
     for y in top..bottom {
         for x in left..right {
             put_pixel(image, x, y, rect.color);
@@ -427,10 +519,10 @@ fn draw_rectangle(image: &mut RawImage, rect: &Rectangle) {
         return;
     }
     let thickness = rect.thickness.max(1);
-    let left = rect.top_left.0;
-    let top = rect.top_left.1;
-    let right = left + rect.width as i32;
-    let bottom = top + rect.height as i32;
+    let left = i64::from(rect.top_left.0);
+    let top = i64::from(rect.top_left.1);
+    let right = left + i64::from(rect.width);
+    let bottom = top + i64::from(rect.height);
     draw_line(image, (left, top), (right, top), thickness, rect.color);
     draw_line(image, (right, top), (right, bottom), thickness, rect.color);
     draw_line(
@@ -444,8 +536,9 @@ fn draw_rectangle(image: &mut RawImage, rect: &Rectangle) {
 }
 
 fn draw_ellipse(image: &mut RawImage, ellipse: &Ellipse) {
-    let left = ellipse.top_left.0 as f64;
-    let top = ellipse.top_left.1 as f64;
+    let left = f64::from(ellipse.top_left.0);
+    let top = f64::from(ellipse.top_left.1);
+    let top_pixel = i64::from(ellipse.top_left.1);
     let rx = ellipse.width as f64 / 2.0;
     let ry = ellipse.height as f64 / 2.0;
     if rx <= 0.0 || ry <= 0.0 {
@@ -453,36 +546,43 @@ fn draw_ellipse(image: &mut RawImage, ellipse: &Ellipse) {
     }
     let cx = left + rx;
     let cy = top + ry;
-    for y in 0..=ellipse.height as i32 {
+    // Rows outside the image are clipped anyway; skipping them also bounds the
+    // loop for a hostile (dataset-derived) bounding box.
+    let first_row = (-top_pixel).max(0);
+    let last_row = (i64::from(image.height()) - 1 - top_pixel).min(i64::from(ellipse.height));
+    for y in first_row..=last_row {
         let dy = (top + y as f64 + 0.5 - cy) / ry;
         let inside = 1.0 - dy * dy;
         if inside < 0.0 {
             continue;
         }
         let span = rx * inside.sqrt();
-        let x0 = (cx - span).round() as i32;
-        let x1 = (cx + span).round() as i32;
+        let x0 = (cx - span).round() as i64;
+        let x1 = (cx + span).round() as i64;
+        let pixel_y = top_pixel + y;
         if ellipse.filled {
-            for x in x0..=x1 {
-                put_pixel(image, x, top as i32 + y, ellipse.color);
+            let first_column = x0.max(0);
+            let last_column = x1.min(i64::from(image.width()) - 1);
+            for x in first_column..=last_column {
+                put_pixel(image, x, pixel_y, ellipse.color);
             }
         } else {
-            put_pixel(image, x0, top as i32 + y, ellipse.color);
-            put_pixel(image, x1, top as i32 + y, ellipse.color);
+            put_pixel(image, x0, pixel_y, ellipse.color);
+            put_pixel(image, x1, pixel_y, ellipse.color);
         }
     }
 }
 
 fn draw_text(image: &mut RawImage, text: &Text) {
-    let scale = text.scale.max(1) as i32;
-    let mut cursor_x = text.position.0;
+    let scale = i64::from(text.scale.max(1));
+    let mut cursor_x = i64::from(text.position.0);
     for character in text.text.chars() {
         let glyph = glyph(character);
         for (column, bits) in glyph.iter().enumerate() {
-            for row in 0..7u8 {
+            for row in 0..7i64 {
                 if bits & (1 << row) != 0 {
-                    let x = cursor_x + column as i32 * scale;
-                    let y = text.position.1 + row as i32 * scale;
+                    let x = cursor_x + column as i64 * scale;
+                    let y = i64::from(text.position.1) + row * scale;
                     for dy in 0..scale {
                         for dx in 0..scale {
                             put_pixel(image, x + dx, y + dy, text.color);
@@ -612,6 +712,63 @@ mod tests {
         // Glyph 'A', column 0 is 0x7E: rows 1..=6 are set.
         assert_eq!(rgba(&image, 0, 1), [0, 0, 255, 255]);
         assert_eq!(rgba(&image, 0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn extreme_coordinates_are_clipped_without_panicking() {
+        let mut image = blank(8, 8);
+        let mut rectangle = Rectangle::new((i32::MAX - 1, 0), 2, 4, red());
+        rectangle.filled = true;
+        let mut ellipse = Ellipse::new((0, i32::MAX - 1), 2, 3, red());
+        ellipse.filled = true;
+        rasterize(
+            &mut image,
+            &[
+                GraphicObject::Rectangle(rectangle),
+                GraphicObject::Ellipse(ellipse),
+                GraphicObject::Text(Text::new((0, i32::MAX), "A", red())),
+            ],
+        );
+        assert_eq!(rgba(&image, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(rgba(&image, 7, 7), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn extreme_graphic_points_do_not_overflow() {
+        // Same-sign i32 extremes overflowed the old i32 midpoint math.
+        let points = [(i32::MAX, 0), (i32::MAX, 1), (0, i32::MAX), (0, i32::MAX)];
+        assert!(ellipse_from_points("ELLIPSE", &points, red()).is_none());
+    }
+
+    #[test]
+    fn off_image_lines_do_not_walk_the_whole_coordinate_range() {
+        let mut image = RawImage::new(4, 4, vec![0; 4 * 4 * 4]);
+        // A segment that spans the whole i32 range just below the image used to
+        // march ~4 billion pixels; the clip makes it a single range test.
+        let started = std::time::Instant::now();
+        draw_line(
+            &mut image,
+            (i64::from(i32::MIN), -5),
+            (i64::from(i32::MAX), -5),
+            1,
+            red(),
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "an off-image segment must not walk its whole length"
+        );
+        assert!(image.as_bytes().iter().all(|byte| *byte == 0));
+
+        // Crossing the image still paints the crossing row.
+        draw_line(&mut image, (-1_000_000, 2), (1_000_000, 2), 1, red());
+        assert!(
+            image
+                .as_bytes()
+                .chunks(4)
+                .filter(|pixel| pixel[2] != 0)
+                .count()
+                >= 4
+        );
     }
 
     fn graphic_data(values: &[f32]) -> Vec<u8> {

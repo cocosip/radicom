@@ -1,9 +1,9 @@
 //! ICC colour management for RGB display output (design §13 F2).
 //!
-//! This is a dependency-free matrix/TRC profile transform: the common RGB
-//! input-profile form (rXYZ/gXYZ/bXYZ + rTRC/gTRC/bTRC) is decoded from the ICC
-//! profile, applied in the D50 PCS, adapted to D65 and encoded as sRGB. LUT-based
-//! (`mft1`/`mft2`) profiles and grayscale profiles are rejected explicitly.
+//! This is a dependency-free input-profile transform applied in the D50 PCS,
+//! adapted to D65 and encoded as sRGB. Three profile forms are decoded: the
+//! common RGB matrix/TRC form (rXYZ/gXYZ/bXYZ + rTRC/gTRC/bTRC), LUT-based
+//! `mft1`/`mft2` profiles (`A2B0`), and grayscale profiles (`kTRC`).
 
 use crate::error::Error;
 use crate::model::dataset::Dataset;
@@ -123,6 +123,16 @@ struct Lut16 {
 }
 
 /// An RGB or grayscale ICC transform (matrix/TRC, `mft1`, `mft2` or gray).
+///
+/// # Usage
+///
+/// [`Self::from_profile`] decodes the bytes of a profile (the value of
+/// `ICC Profile (0028,2000)`), and [`Self::from_dataset`] returns `None` when
+/// the dataset carries none. [`Self::apply`] transforms one sRGB pixel and
+/// [`Self::apply_to`] rewrites a whole rendered image; [`IccSink`] wraps another
+/// sink for a streaming render, and
+/// [`DicomImage::render_with_icc`](crate::render::DicomImage::render_with_icc)
+/// runs that flow for the current frame.
 #[derive(Debug, Clone)]
 pub struct IccTransform {
     transform: Transform,
@@ -224,14 +234,14 @@ impl IccTransform {
     }
 
     /// Reads `ICC Profile (0028,2000)` from `dataset`; `Ok(None)` when absent.
+    ///
+    /// An unreadable profile buffer and a malformed profile are both errors.
     pub fn from_dataset(dataset: &Dataset) -> Result<Option<Self>, Error> {
         let Ok(element) = dataset.get_element(Tag::ICC_PROFILE) else {
             return Ok(None);
         };
         let buffer = element.encoded();
-        let Ok(bytes) = buffer.data() else {
-            return Ok(None);
-        };
+        let bytes = buffer.data()?;
         Self::from_profile(&bytes).map(Some)
     }
 
@@ -892,6 +902,34 @@ pub(crate) mod tests {
             ),
         ));
         assert!(IccTransform::from_dataset(&dataset).unwrap().is_some());
+    }
+
+    #[test]
+    fn an_unreadable_embedded_profile_is_an_error() {
+        #[derive(Debug)]
+        struct UnreadableBuffer;
+        impl crate::model::buffer::ByteBuffer for UnreadableBuffer {
+            fn size(&self) -> u64 {
+                1
+            }
+            fn is_memory(&self) -> bool {
+                false
+            }
+            fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+                Err(std::io::Error::other("the profile could not be read"))
+            }
+        }
+
+        let mut dataset = Dataset::new();
+        let bytes: crate::model::buffer::SharedBuffer = std::sync::Arc::new(UnreadableBuffer);
+        dataset.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::ICC_PROFILE,
+                crate::model::vr::Vr::Ob,
+                bytes,
+            ),
+        ));
+        assert!(IccTransform::from_dataset(&dataset).is_err());
     }
 
     #[test]

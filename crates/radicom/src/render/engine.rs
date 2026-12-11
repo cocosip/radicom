@@ -288,6 +288,7 @@ pub fn display_size(info: &ImageInfo, params: &RenderParams) -> Result<(u32, u32
 pub(crate) fn output_layout(
     info: &ImageInfo,
     params: &RenderParams,
+    format: RowFormat,
 ) -> Result<(ImageInfo, ImageLayout), Error> {
     let (width, height) = display_size(info, params)?;
     Ok((
@@ -296,7 +297,7 @@ pub(crate) fn output_layout(
             width,
             height,
             origin: (0, 0),
-            format: RowFormat::Bgra8,
+            format,
             color: output_is_color(info, params),
         },
     ))
@@ -349,7 +350,15 @@ fn render_frame_into_impl(
     let identity =
         !params.transform.changes_pixels() && (out_width, out_height) == (info.width, info.height);
     if identity {
-        return render_identity_into(reader, info, params, (0, 0), control, sink);
+        return render_identity_into(
+            reader,
+            info,
+            params,
+            (info.width, info.height),
+            (0, 0),
+            control,
+            sink,
+        );
     }
     super::fused::render_geometry_into(
         reader,
@@ -362,6 +371,66 @@ fn render_frame_into_impl(
 }
 
 /// Renders a contiguous in-memory frame into `sink`.
+///
+/// # Examples
+///
+/// Feed processed raw samples back to the engine (design §9.2):
+///
+/// ```
+/// use radicom::model::buffer::MemoryBuffer;
+/// use radicom::model::dataset::Dataset;
+/// use radicom::model::element::DicomElement;
+/// use radicom::model::item::DicomItem;
+/// use radicom::model::vr::Vr;
+/// use radicom::render::{
+///     render_frame_view, DecodedFrame, FrameView, RawImage, RawImageSink, RenderParams,
+/// };
+/// use radicom::Tag;
+/// use std::sync::Arc;
+///
+/// # fn demo() -> Result<(), radicom::Error> {
+/// let mut dataset = Dataset::new();
+/// dataset.insert_value(Tag::ROWS, 1u16);
+/// dataset.insert_value(Tag::COLUMNS, 2u16);
+/// dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+/// dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+/// dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+/// dataset.insert_value(Tag::BITS_STORED, 8u16);
+/// dataset.insert_value(Tag::HIGH_BIT, 7u16);
+/// dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+/// dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+/// dataset.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+///     Tag::PIXEL_DATA,
+///     Vr::Ob,
+///     Arc::new(MemoryBuffer::from(vec![10u8, 200])),
+/// )));
+/// dataset.set_transfer_syntax(
+///     radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+/// );
+///
+/// let decoded = DecodedFrame::decode(&dataset, 0)?;
+/// let layout = *decoded.reader().layout();
+/// let mut scratch = Vec::new();
+/// let frame = decoded
+///     .reader()
+///     .read_band(0, 1, &mut scratch)?
+///     .bytes
+///     .to_vec();
+/// // Custom processing belongs here; the layout and byte order stay the same.
+/// let processed = FrameView::new(layout, &frame)?;
+/// let params = RenderParams::from_dataset(&dataset, 0)?;
+/// let mut image = RawImage::new(2, 1, vec![0; 8]);
+/// render_frame_view(
+///     &processed,
+///     decoded.info(),
+///     &params,
+///     &mut RawImageSink::new(&mut image),
+/// )?;
+/// assert_eq!((image.width(), image.height()), (2, 1));
+/// # Ok(())
+/// # }
+/// # demo().unwrap();
+/// ```
 pub fn render_frame_view(
     view: &FrameView<'_>,
     info: &ImageInfo,
@@ -400,6 +469,10 @@ pub fn render_to_image(
 /// band. Every other geometry runs the fused band loop (`render/fused.rs`), which
 /// reads only the source rectangle each output band needs, so a tile never
 /// materializes the whole frame (design §6.4).
+///
+/// A 4:2:2 or 4:2:0 frame cannot be read at an odd `x` (or, for 4:2:0, an odd
+/// `y`), so such a region takes the fused path, which widens the source
+/// rectangle to the even boundary itself.
 pub fn render_region_into(
     reader: &FrameReader,
     info: &ImageInfo,
@@ -409,7 +482,8 @@ pub fn render_region_into(
 ) -> Result<(), Error> {
     let identity = !params.transform.changes_pixels()
         && !valid_scale(params.scale)
-        && params.overlays.is_empty();
+        && params.overlays.is_empty()
+        && region_aligned(reader.layout(), rect);
     if identity {
         let mut scratch = Vec::new();
         let source = reader.read_rect(rect, &mut scratch)?;
@@ -423,13 +497,11 @@ pub fn render_region_into(
         )?;
         let region_reader = FrameReader::new(super::frame::shared_from_slice(source.bytes), layout)
             .with_expanded_1bit();
-        let mut region_info = info.clone();
-        region_info.width = rect.width;
-        region_info.height = rect.height;
         return render_identity_into(
             &region_reader,
-            &region_info,
+            info,
             params,
+            (rect.width, rect.height),
             (rect.x, rect.y),
             None,
             sink,
@@ -438,29 +510,33 @@ pub fn render_region_into(
     super::fused::render_geometry_into(reader, info, params, rect, None, sink)
 }
 
+/// True when [`FrameReader::read_rect`] can read `rect` directly: 4:2:2 needs an
+/// even `x` and width, 4:2:0 also an even `y` (the shared chroma sample would
+/// otherwise be cut in two). A misaligned region takes the fused band loop.
+fn region_aligned(layout: &FrameLayout, rect: PixelRect) -> bool {
+    match layout.format {
+        FrameFormat::Ybr422 | FrameFormat::YbrPartial422 => {
+            rect.x.is_multiple_of(2) && rect.width.is_multiple_of(2)
+        }
+        FrameFormat::Ybr420 => {
+            rect.x.is_multiple_of(2) && rect.y.is_multiple_of(2) && rect.width.is_multiple_of(2)
+        }
+        _ => true,
+    }
+}
+
 pub(super) fn render_identity_into(
     reader: &FrameReader,
     info: &ImageInfo,
     params: &RenderParams,
+    output: (u32, u32),
     origin: (u32, u32),
     control: Option<&RenderControl>,
     sink: &mut dyn ImageSink,
 ) -> Result<(), Error> {
     let format = sink.preferred_format();
     let color = output_is_color(info, params);
-    sink.begin(
-        &effective_info(info, params),
-        ImageLayout {
-            width: info.width,
-            height: info.height,
-            origin,
-            format,
-            color,
-        },
-    )?;
-    let rows_per_band = band_rows(reader.layout(), info, params);
-    let mut scratch = Vec::new();
-    let mut band = Vec::new();
+    check_output_format(format, color)?;
     // A monochrome render can be emitted at full 16-bit precision; every other
     // combination is expanded from the 8-bit BGRA display band.
     let mono16 = format == RowFormat::Gray16
@@ -475,14 +551,27 @@ pub(super) fn render_identity_into(
     } else {
         Some(SourceRenderer::new(reader.layout(), info, params)?)
     };
+    let rows_per_band = band_rows(reader.layout(), output, params, format);
+    sink.begin(
+        &effective_info(info, params),
+        ImageLayout {
+            width: output.0,
+            height: output.1,
+            origin,
+            format,
+            color,
+        },
+    )?;
+    let mut scratch = Vec::new();
+    let mut band = Vec::new();
     let mut y0 = 0u32;
-    while y0 < info.height {
+    while y0 < output.1 {
         if let Some(control) = control {
             control.check()?;
         }
-        let rows = rows_per_band.min(info.height - y0);
+        let rows = rows_per_band.min(output.1 - y0);
         if precise {
-            let row_bytes = info.width as usize * format.bytes_per_pixel();
+            let row_bytes = output.0 as usize * format.bytes_per_pixel();
             renderer
                 .as_ref()
                 .expect("a precise renderer exists")
@@ -493,7 +582,7 @@ pub(super) fn render_identity_into(
             }
         } else if mono16 {
             let source = reader.read_band(y0, rows, &mut scratch)?;
-            let width = info.width as usize;
+            let width = output.0 as usize;
             band.clear();
             band.resize(width * rows as usize * 2, 0);
             let depth = reader.layout().depth;
@@ -542,14 +631,14 @@ pub(super) fn render_identity_into(
                 &mut scratch,
                 &mut band,
             )?;
-            write_band(sink, y0, rows, info.width, &band)?;
+            write_band(sink, y0, rows, output.0, &band)?;
         }
         y0 += rows;
         if let Some(control) = control {
             control.report(RenderProgress {
                 frame: info.frame,
                 rows_done: y0,
-                rows_total: info.height,
+                rows_total: output.1,
             });
         }
     }
@@ -639,12 +728,44 @@ fn convert_bgra_row(source: &[u8], width: u32, format: RowFormat, out: &mut [u8]
     }
 }
 
-fn band_rows(layout: &FrameLayout, info: &ImageInfo, params: &RenderParams) -> u32 {
-    let output_row = info.width as usize * 4;
+/// The output rows one band may cover without exceeding `band_bytes`.
+///
+/// The source band, the BGRA tile and — for a non-BGRA sink — the converted row
+/// all live at the same time, so all three count against the budget.
+pub(super) fn band_rows(
+    layout: &FrameLayout,
+    output: (u32, u32),
+    params: &RenderParams,
+    format: RowFormat,
+) -> u32 {
+    let width = output.0 as usize;
+    let rendered_row = width * 4;
+    let converted_row = if format == RowFormat::Bgra8 {
+        0
+    } else {
+        width * format.bytes_per_pixel()
+    };
     let source_row = layout.band_row_bytes().max(1);
-    let per_row = output_row.saturating_add(source_row).max(1);
+    let per_row = source_row
+        .saturating_add(rendered_row)
+        .saturating_add(converted_row)
+        .max(1);
     let rows = (params.band_bytes / per_row).max(1);
-    rows.min(info.height.max(1) as usize) as u32
+    rows.min(output.1.max(1) as usize) as u32
+}
+
+/// Rejects an output format the pixels cannot fill.
+///
+/// `Gray16` carries display luminance, so a colour render (a palette, an RGB or
+/// YBR source, a colormap or an overlay) has no luminance to emit; writing one
+/// channel of BGRA would silently return the blue channel.
+pub(super) fn check_output_format(format: RowFormat, color: bool) -> Result<(), Error> {
+    if format == RowFormat::Gray16 && color {
+        return Err(unsupported(
+            "Gray16 output needs monochrome pixels; this image renders to colour",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn effective_info(info: &ImageInfo, params: &RenderParams) -> ImageInfo {
@@ -817,7 +938,7 @@ impl<'a> SourceRenderer<'a> {
                 }
             }
         }
-        self.apply_overlays(out, y0);
+        self.apply_overlays(out, y0)?;
         Ok(())
     }
 
@@ -1239,16 +1360,14 @@ impl<'a> SourceRenderer<'a> {
         }
     }
 
-    fn apply_overlays(&self, out: &mut [u8], y0: u32) {
+    fn apply_overlays(&self, out: &mut [u8], y0: u32) -> Result<(), Error> {
         if self.overlays.is_empty() {
-            return;
+            return Ok(());
         }
         let width = self.width as i32;
         let rows = out.len() / (self.width * 4);
         for overlay in self.overlays {
-            let Ok(data) = overlay.bits.data() else {
-                continue;
-            };
+            let data = overlay.bits.data().map_err(Error::Io)?;
             let bytes = data.as_ref();
             let columns = overlay.columns as usize;
             let overlay_rows = overlay.rows as usize;
@@ -1284,6 +1403,7 @@ impl<'a> SourceRenderer<'a> {
                 }
             }
         }
+        Ok(())
     }
 }
 
