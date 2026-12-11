@@ -832,4 +832,14 @@ mod tests {
         let source = emit_dict_source(&public, &[], "2026b");
         assert!(source.contains(r#"pub const DICTIONARY_VERSION: &str = "2026b";"#));
     }
+
+    #[test]
+    fn the_image_adapter_round_trips_a_rendered_frame() {
+        let mut raw = radicom::render::RawImage::new(2, 1, vec![0; 8]);
+        raw.as_bytes_mut()
+            .copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let rgba = radicom_image::to_rgba8(&raw);
+        assert_eq!(rgba.get_pixel(0, 0).0, [3, 2, 1, 4]);
+        assert_eq!(radicom_image::from_rgba8(&rgba).as_bytes(), raw.as_bytes());
+    }
 }

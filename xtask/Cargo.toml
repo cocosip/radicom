@@ -15,3 +15,6 @@ flate2.workspace = true
 radicom.workspace = true
 radicom-json.workspace = true
 radicom-network.workspace = true
+
+[dev-dependencies]
+radicom-image.workspace = true
