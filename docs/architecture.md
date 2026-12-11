@@ -420,6 +420,9 @@ Changing it breaks `radicom-codecs`.
   `render_into` / `render_region_into` / `DicomImage::save` / `RenderedImage::save` (push).
   The pull entry points still produce a whole-frame `RawImage` (4N contract); the push entry points
   stream rows through an `ImageSink`.
+- `DicomImage::open_with_options(path, &ReadOptions)` applies explicit read options to the file
+  behind the image (lazy windows, the in-memory threshold and the temp spill directory);
+  `DicomImage::open` uses the defaults.
 - Typed input lives in `render::frame`: `FrameReader` reads one frame by band or rectangle without
   `data()` (memory sources borrow, file sources fill a scratch), `FrameLayout` validates the byte
   layout, and `DecodedFrame` pairs a reader with the decoded frame's `ImageInfo`. The engine converts
@@ -430,11 +433,16 @@ Changing it breaks `radicom-codecs`.
   fetches, and resampled with the whole-frame operators' grid and arithmetic. No render path
   materializes a whole source or display frame; the whole-frame operators remain only as the
   `#[cfg(test)]` byte reference.
+- Bands are rendered serially: the engine contains no `std::thread::scope`, and only the
+  `#[cfg(test)]` whole-frame reference splits rows across threads. Band-parallel rendering waits for
+  a measured need; `benches/core.rs` carries the 4096² render and PNG cases for that measurement.
 - Metadata and pull results are `ImageInfo` (source frame description, including window provenance
   `WindowSource`) and `RenderedImage { info, image }`. `DicomImage::info` never reads pixels;
   `render_with_info` reports the window/rescale/invert that was actually applied.
 - `DicomImage` also exposes `decode_frame`, `render_region_into` and `save`. Regions are in final
   output coordinates; `ImageLayout.origin` carries the tile position and `row(y)` is region-local.
+  The `ImageInfo` a sink receives always describes the source frame; for a region render the
+  `ImageLayout` carries the region size and `origin`.
   Identity regions stream the requested rectangle; every other geometry runs the fused band loop on
   the region's rows, so a tile reads one band of its own source rectangle, down to a single pixel.
 - An automatic window is resolved from bands (`GrayscaleRenderOptions::from_min_max_reader`), so it no
@@ -443,6 +451,9 @@ Changing it breaks `radicom-codecs`.
   are used by `RenderedImage::save` and `DicomImage::save`; the legacy `RawImage::save`/`to_png`/
   `to_bmp` remain whole-frame. A rendered `RenderedImage` already holds its pixels, so only
   `DicomImage::save` bounds render memory.
+- `render_sequence_into` renders one frame at a time and reports the sink's preferred format in
+  `frame_begin` (through `engine::output_layout`), so a sequence sink sees the negotiated
+  `RowFormat` before any rows.
 - `PngSink` picks a per-row filter (None/Sub/Up) before deflating; SIMD row kernels and parallel
   deflate remain deferred until a measured need, as the scalar path is the contract.
 - `DicomImage` resolves structure at construction (geometry, VOI/modality LUTs, palette, overlays,
@@ -480,8 +491,9 @@ Changing it breaks `radicom-codecs`.
 - `DicomGenerator::store_as_dicom` writes native grayscale slices: it forces Explicit VR Little Endian,
   `MONOCHROME2`, `SamplesPerPixel = 1` and an identity rescale, and drops inherited colour, planar,
   palette, ICC and lossy-compression attributes so the new series describes its own pixels.
-- An ICC profile `(0028,2000)` is exposed as an ordinary element but is not applied: the renderer does
-  not colour-manage, and no profile is written into a rendered image.
+- An ICC profile `(0028,2000)` is exposed as an ordinary element and is applied only on request:
+  `DicomImage::render_with_icc` runs the hand-written in-core `render::icc` helper (no external ICC
+  engine, no separate feature), and default rendering does not colour-manage.
 - The renderer rejects an odd `Columns` for `YBR_FULL_422`/`YBR_PARTIAL_422` (the stored layout is
   per-pixel-pair groups) and for `YBR_420` (the last chroma pair's shared luma column would be
   ambiguous, so a band read and a rectangle read could slice the planes differently) instead of
@@ -501,9 +513,11 @@ Changing it breaks `radicom-codecs`.
   builds an 8-bit MONOCHROME2 or RGB dataset from a `RenderedImage` through `PixelData`, optionally
   copying patient/study context, and saves it with the normal `DicomFile` writer.
 - Output formats are negotiated through `ImageSink::preferred_format`: `Bgra8`, `Gray16`, `Rgba16`
-  or `F32`. Monochrome `Gray16` uses a 16-bit window (`GrayscaleRenderOptions::map16`); colour
-  16-bit/F32 and transformed output expand the 8-bit display band. `PngSink` writes 16-bit
-  grayscale/RGBA PNGs; `DicomImage::render16` returns `RenderedImage16`.
+  or `F32`. Monochrome `Gray16` uses a 16-bit window (`GrayscaleRenderOptions::map16`); a colour
+  render (RGB/YBR/palette source, colormap or overlay) requested as `Gray16` is a typed error
+  (`engine::check_output_format`) instead of one channel. Colour 16-bit/F32 and transformed output
+  expand the 8-bit display band. `PngSink` writes 16-bit grayscale/RGBA PNGs;
+  `DicomImage::render16` returns `RenderedImage16`.
 - Annotations are a separate post-render pass (`radicom::graphics`): polylines, rectangles, ellipses
   and 5x7 bitmap text are clipped onto a `RawImage`, and GSPS `Graphic Annotation Sequence` items map
   to those objects. They are not part of the pixel pipeline.
@@ -514,11 +528,15 @@ Changing it breaks `radicom-codecs`.
 - The codec boundary stays frozen by adding only a default `Codec::decode_frame_to` capability:
   codecs may stream one frame into `StreamSink`, and `DecodedFrame::decode` spools it to a private
   temporary file so bands read from disk. Codecs that do not opt in keep the whole-frame decode.
-- Colour management (`render::icc::IccTransform`) reads an RGB matrix/TRC, `mft1`/`mft2` A2B0 or gray
-  `kTRC` profile from `ICC Profile (0028,2000)`; `render_with_icc` applies it after rendering,
-  `IccSink` wraps a streaming sink, and `PngSink::set_icc_profile` writes `iCCP`.
-- 4:2:2 rectangles need an even `x`/width and 4:2:0 needs an even `x`/`y`; otherwise the region
-  renderer falls back to cropping a whole output frame. The fallback is byte-identical.
+- Colour management is an in-core helper in `render::icc` (hand-written, with no external ICC engine
+  and no separate feature): `IccTransform` reads an RGB matrix/TRC, `mft1`/`mft2` A2B0 or gray
+  `kTRC` profile from `ICC Profile (0028,2000)`; `DicomImage::render_with_icc` applies it on request
+  after rendering, `IccSink` wraps a streaming sink, and `PngSink::set_icc_profile` writes `iCCP`
+  only for a caller-supplied profile. Default rendering does not colour-manage.
+- 4:2:2 rectangles need an even `x`/width and 4:2:0 needs an even `x`/`y` to be read directly; a
+  misaligned region instead runs the fused band loop, which widens the source rectangle to the even
+  boundary (`fused::aligned_source_rect`) and samples only the requested pixels. There is no
+  whole-frame fallback.
 - `RawImage` needs a non-zero size: a zero-sized PNG/BMP has an invalid header, so both `new` (documented
   panic) and `try_new` (typed error) refuse it.
 - Rendering failures must return an error, never silently produce a blank image. A frame shorter than
@@ -874,7 +892,7 @@ identical, so command goldens and existing callers are unaffected.
 
 | ID | Divergence | Reason |
 |---|---|---|
-| D7 | Four .NET image backends collapse into one `RawImage` plus an optional backend | no equivalent platform bindings in Rust |
+| D7 | Four .NET image backends collapse into one `RawImage` for the pull API, the row-oriented `ImageSink`/`RowTarget` abstraction for streaming, and the optional `radicom-image` adapter crate | no equivalent platform bindings in Rust |
 | D10 | No built-in codecs; `radicom-codecs` provides them | mirrors `FO-DICOM.Core` ↔ `fo-dicom.Codecs` |
 | D11 | No second JSON backend | serde covers it |
 | D12 | No `opentelemetry` dependency; `tracing` field conventions instead | avoid an extra dependency |
@@ -899,7 +917,12 @@ condition").
 
 Known limitations (recorded so they are not mistaken for conformance):
 
-- An ICC profile `(0028,2000)` is neither applied when rendering nor written into output images.
+- An ICC profile `(0028,2000)` is not applied by default rendering and is not written into output
+  images unless the caller asks: `render_with_icc` applies the in-core helper and
+  `PngSink::set_icc_profile` writes `iCCP` for the profile it is given.
+- A streamed codec decode spools the frame to a private file in the OS temp directory and unlinks it
+  as soon as the reading window takes the handle. On a platform that refuses to unlink an open file
+  the handle keeps serving the bytes, but the spool stays behind as a cleanup artifact.
 - `YBR_FULL_422`/`YBR_PARTIAL_422`/`YBR_420` frames with an odd `Columns` are rejected instead of
   rendered.
 - `(7FE0,0001)`/`(7FE0,0002)` extended offset tables are read as plain values and never generated; a

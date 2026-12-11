@@ -9,6 +9,50 @@
 //! materialising a [`RawImage`] first, the
 //! [`rotate`]/[`resize`]/[`crop`] helpers wrap `image::imageops` for any pixel
 //! depth, and the `encode*_with_format` functions encode to memory.
+//!
+//! # Examples
+//!
+//! ```
+//! use image::ImageFormat;
+//! use radicom::render::DicomImage;
+//! use radicom_image::{encode_with_format, from_rgba8, render_rgba8};
+//! # use radicom::model::dataset::Dataset;
+//! # use radicom::model::vr::Vr;
+//! # use radicom::Tag;
+//! # fn sample() -> Dataset {
+//! #     let mut dataset = Dataset::new();
+//! #     dataset.insert_value(Tag::ROWS, 2u16);
+//! #     dataset.insert_value(Tag::COLUMNS, 2u16);
+//! #     dataset.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+//! #     dataset.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+//! #     dataset.insert_value(Tag::BITS_ALLOCATED, 8u16);
+//! #     dataset.insert_value(Tag::BITS_STORED, 8u16);
+//! #     dataset.insert_value(Tag::HIGH_BIT, 7u16);
+//! #     dataset.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+//! #     dataset.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+//! #     dataset.set_transfer_syntax(
+//! #         radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+//! #     );
+//! #     radicom::pixel::PixelData::create_new(&mut dataset)
+//! #         .unwrap()
+//! #         .add_frame([10u8, 40, 70, 100])
+//! #         .unwrap();
+//! #     dataset
+//! # }
+//! # fn demo() -> Result<(), radicom::Error> {
+//! let image = DicomImage::from_dataset(&sample())?;
+//!
+//! // Render into an `image` buffer.
+//! let rgba = render_rgba8(&image)?;
+//! assert_eq!((rgba.width(), rgba.height()), (2, 2));
+//!
+//! // Encode from memory in any format `image` supports (PNG/JPEG/TIFF/WebP).
+//! let png = encode_with_format(&from_rgba8(&rgba), ImageFormat::Png)?;
+//! assert_eq!(&png[..4], b"\x89PNG");
+//! # Ok(())
+//! # }
+//! # demo().unwrap();
+//! ```
 
 use std::io::Cursor;
 
@@ -52,6 +96,11 @@ pub fn to_gray8(image: &RawImage) -> GrayImage {
 }
 
 /// Converts an 8-bit RGBA image to the renderer's BGRA layout.
+///
+/// # Panics
+///
+/// Panics when `image` has a zero width or height: [`RawImage`] has no
+/// zero-sized form.
 pub fn from_rgba8(image: &RgbaImage) -> RawImage {
     let mut bytes = Vec::with_capacity(image.len() * 4);
     for pixel in image.pixels() {
@@ -61,6 +110,11 @@ pub fn from_rgba8(image: &RgbaImage) -> RawImage {
 }
 
 /// Converts an 8-bit RGB image to the renderer's BGRA layout (opaque).
+///
+/// # Panics
+///
+/// Panics when `image` has a zero width or height: [`RawImage`] has no
+/// zero-sized form.
 pub fn from_rgb8(image: &RgbImage) -> RawImage {
     let mut bytes = Vec::with_capacity(image.len() * 4);
     for pixel in image.pixels() {
@@ -70,6 +124,11 @@ pub fn from_rgb8(image: &RgbImage) -> RawImage {
 }
 
 /// Converts an 8-bit grayscale image to the renderer's BGRA layout (opaque).
+///
+/// # Panics
+///
+/// Panics when `image` has a zero width or height: [`RawImage`] has no
+/// zero-sized form.
 pub fn from_gray8(image: &GrayImage) -> RawImage {
     let mut bytes = Vec::with_capacity(image.len() * 4);
     for pixel in image.pixels() {

@@ -89,16 +89,18 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.4.3"
-radicom-network = "0.4.3"   # only if you need DIMSE networking
-radicom-json = "0.4.3"      # only if you need DICOM JSON / XML
+radicom = "0.5.0"
+radicom-network = "0.5.0"   # only if you need DIMSE networking
+radicom-json = "0.5.0"      # only if you need DICOM JSON / XML
+radicom-image = "0.5.0"     # only if you need `image`-crate adapters
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
-`radicom-codecs` is a separate crate. Its published `0.4.x` line depends on `radicom` `^0.4.0`,
-so it pairs with this release; call `radicom_codecs::install()` once at startup. Do not mix in a
-`radicom-codecs` `0.3.x` (it depends on `radicom` 0.3): two core versions would be linked, each
-with its own codec registry, and `install()` would register the codecs in the 0.3 one. See
+`radicom-codecs` is a separate crate. Its published `0.4.x` line requires `radicom` `^0.4.0`, so a
+`radicom` `0.5` build needs a codecs release that raises that requirement to `^0.5.0`; call
+`radicom_codecs::install()` once at startup. Do not mix in a `radicom-codecs` `0.3.x` (it depends on
+`radicom` 0.3) or any codecs line pinned below the core version: two core versions would be linked,
+each with its own codec registry, and `install()` would register the codecs in the other one. See
 [Image Codecs](#image-codecs).
 
 Optional features of `radicom`:
@@ -108,7 +110,7 @@ Optional features of `radicom`:
 | `render` | The image rendering pipeline (`radicom::render`) |
 
 ```toml
-radicom = { version = "0.4.3", features = ["render"] }
+radicom = { version = "0.5.0", features = ["render"] }
 ```
 
 Anonymization (`radicom::anonymizer`) is always compiled in and needs no feature.
@@ -270,6 +272,9 @@ Requires the `render` feature. `RawImage` exposes `width()`, `height()`, `pixels
 pan, scale, overlay or colour map is fused into the band loop, so neither the source frame nor the
 output is materialized.
 
+`DicomImage::open` uses the default `ReadOptions`; `DicomImage::open_with_options(path, &options)`
+applies explicit ones (lazy windows, the in-memory threshold and the temp spill directory).
+
 ```rust
 use radicom::io::file::DicomFile;
 use radicom::render::{DicomImage, PixelRect, RawImage, RawImageSink};
@@ -302,10 +307,61 @@ fn main() -> Result<(), radicom::Error> {
 
 For a one-off frame without a `DicomImage`, `render_frame(&dataset, frame)` remains available. The
 pre-render metadata snapshot is `ImageInfo::from_dataset`; `DecodedFrame::decode` exposes raw band or
-rectangle reads (`FrameReader::read_band` / `read_rect`) for custom preprocessing.
+rectangle reads (`FrameReader::read_band` / `read_rect`) for custom preprocessing, and
+`render_frame_view` renders a `FrameView` you have processed yourself (the rustdoc example shows the
+whole flow). `RowTarget` + `RowSink` adapt rows to a GPU or platform backend when a full `ImageSink`
+is more than a caller needs.
+
+`RowFormat::Gray16` requires a monochrome image: a colour render (RGB/YBR/palette source, colormap
+or overlay) returns a typed error instead of one channel. `RenderedImage::save` carries no layout and
+scans the pixels to choose the PNG colour type, while `DicomImage::save` uses the colour the
+streaming render already knows, so the two can choose differently for a grayscale image with a
+colormap or overlay.
 
 Encapsulated frames are decoded lazily. `DicomImage::set_cache_policy` selects `CachePolicy::None`,
 `DecodedFrame` (default) or `AllFrames`, and `set_cache_budget` / `clear_cache` bound and reset it.
+
+Series, cancellation and the `image`-crate bridge:
+
+```rust
+use radicom::render::{DicomImage, PngSink, RenderControl};
+use radicom_image::{encode_with_format, from_rgba8, render_rgba8};
+
+fn main() -> Result<(), radicom::Error> {
+    let file = radicom::io::file::DicomFile::open("series.dcm")?;
+    let image = DicomImage::from_dataset(&file.dataset)?;
+
+    // Every frame, one at a time; a sequence sink sees frame_begin/frame_end.
+    for frame in image.frames() {
+        let rendered = frame?;
+        let _ = (rendered.width(), rendered.height());
+    }
+    // image.render_sequence_into(0..image.number_of_frames(), &mut sink)?;
+
+    // Long render: progress after every band, cancellation from another thread.
+    let mut control = RenderControl::new();
+    control.on_progress(|progress| {
+        eprintln!("{}/{} rows", progress.rows_done, progress.rows_total);
+    });
+    let handle = control.clone();
+    std::thread::spawn(move || handle.cancel());
+    image.render_into_with_control(&mut PngSink::new(std::io::sink()), &control)?;
+
+    // `radicom-image`: `image` crate types and in-memory encoders.
+    let rgba = render_rgba8(&image)?;                          // or RgbaSink + render_into
+    let png = encode_with_format(&from_rgba8(&rgba), image::ImageFormat::Png)?;
+    let _ = png;
+    Ok(())
+}
+```
+
+Experimental modules ship inside the `render` build with no separate feature and are not an API
+commitment (they may change in a minor release): `radicom::graphics::rasterize` draws
+`GraphicObject`s (`Polyline`/`Rectangle`/`Ellipse`/`Text`, or from GSPS) onto a rendered
+`RawImage`; `render::tiled::TiledImage` composes whole-slide tiles (`render_region(_into)` over the
+total pixel matrix); `DicomImage::render_with_icc` applies the dataset's ICC input profile
+(matrix/TRC, `mft1`/`mft2`, `kTRC`) instead of assuming sRGB; and `radicom::secondary_capture`
+turns a `RenderedImage` into a Secondary Capture dataset (`to_dataset`, `save`).
 
 ### Writing a DICOM File
 
@@ -829,14 +885,14 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 | Trigger | What runs |
 |---|---|
 | push / PR to `master` or `main` | `ci.yml`: clippy and tests with default **and** all features, docs and the dictionary check on Linux + Windows; the package-metadata, production-coverage (90% floor) and MSRV (1.89) jobs run on Ubuntu. **No publishing.** |
-| push of a `v*` tag | `release.yml`: the tag must equal every publishable crate's version; the release gates run on Ubuntu (`fmt --check`, clippy, tests, docs, gen-dict, 90% production coverage, package metadata, MSRV); then `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` are published to crates.io in that order, and finally a GitHub release is created whose notes list the commits since the previous tag |
+| push of a `v*` tag | `release.yml`: the tag must equal every publishable crate's version; the release gates run on Ubuntu (`fmt --check`, clippy, tests, docs, gen-dict, 90% production coverage, package metadata, MSRV); then `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` are published to crates.io in that order, and finally a GitHub release is created whose notes list the commits since the previous tag |
 
 `dev` is intentionally not wired to CI. Publishing requires a `CARGO_REGISTRY_TOKEN` repository secret (a
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.4.3
-git push origin v0.4.3
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -848,6 +904,19 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Behavior changes in 0.5.0
+
+`0.5.0` adds the image pipeline (design `docs/image-pipeline-design.md`) and the `radicom-image`
+crate. Every pre-existing API keeps its signature and the render bytes are unchanged; the
+pixel-pipeline types are new. Breaking points, all on those new types: `Band`, `RectData`, `Tile`,
+`Polyline`, `Rectangle`, `Ellipse` and `Text` are `#[non_exhaustive]` (build the graphics types with
+their `new` constructors).
+
+Behavioral differences to check before upgrading: `RowFormat::Gray16` is monochrome-only (a colour
+render is a typed error), a region render reports the source frame in `ImageInfo` and the region
+size in `ImageLayout`, and `set_cache_policy(CachePolicy::None)` / `set_cache_budget(0)` also drop
+the frames cached so far.
 
 ### Behavior changes in 0.4.3
 

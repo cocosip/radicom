@@ -31,7 +31,7 @@ implementations through the registration point.
 | `FO-DICOM.Instrumentation` | `tracing`-convention metrics emission |
 | `FO-DICOM.Json` (Newtonsoft backend) | serde. A second backend is redundant — divergence D11 |
 | `FO-DICOM.Dump` (WPF GUI) | `radicom-dump` CLI plus the library dump formatter |
-| WinForms / WPF / SkiaSharp / NetStandard image backends | one `RawImage` plus an optional backend — divergence D7 |
+| WinForms / WPF / SkiaSharp / NetStandard image backends | one `RawImage`, the row-oriented `ImageSink`/`RowTarget` sink and the optional `radicom-image` adapter — divergence D7 |
 | GDI+ print rendering extensions | cross-platform FilmBox layout rendering |
 | Managed codecs in Core (RLE, JPEG Lossless) | zero built-in codecs — divergence D10 |
 | Legacy client plumbing (`DicomClientConnection`, state shims) | replaced by the async expert layer |
@@ -49,6 +49,10 @@ Deliberate, tested ceilings. Change one only together with the tests that descri
 - An automatic window costs one extra band pass over the source rows (bounded memory); an explicit
   window avoids it. Two scales (`SpatialTransform::scale` plus the render scale) remain two
   resampling passes.
+- Band rendering is serial; band-parallel rendering is deferred until a benchmark shows the need.
+- `RowFormat::Gray16` is monochrome-only: a colour render returns a typed error, not one channel.
+- A 4:2:2/4:2:0 region that cannot be read at an even boundary goes through the fused band loop
+  rather than a whole-frame fallback.
 - Concrete request objects (`CEchoRequest`, `CStoreRequest`, `CFindRequest`, `CGetRequest`,
   `CMoveRequest`, and `NServiceRequest`) convert into `DicomRequest` and `DicomClient::send_requests` covers
   heterogeneous C-ECHO, C-STORE, C-FIND, C-GET, C-MOVE and N-service requests. It admits at most
@@ -75,6 +79,12 @@ Deliberate, tested ceilings. Change one only together with the tests that descri
   content is Implicit VR Little Endian when the outer syntax is big endian.
 - Concrete codecs, external peers, print/media hardware and non-Windows behaviour are not established by
   local tests.
+- Dependencies are pinned by requirement, not vendored; `cargo update` runs once per release and the
+  resolver is MSRV-aware, so it picks versions that build on 1.89. `chrono` is the one known unmaintained
+  dependency (RUSTSEC-2026-0543, all versions, no fix); it is confined to DICOM date/time parsing and
+  anonymizer date shifting, and migrating to `time` is follow-up work rather than a 0.5.0 change. TLS
+  certificate/key loading moved off the unmaintained `rustls-pemfile` to `rustls-pki-types` PEM parsing
+  in 0.5.0 (PKCS#8, PKCS#1 and SEC1 keys are accepted).
 
 ## 3. Testing
 
@@ -300,7 +310,7 @@ untracked `.cargo/` directory.
 | interop | local / self-hosted | DCMTK / fo-dicom matrix |
 | bench | local/manual | `cargo bench` against a baseline |
 | coverage | push to `master`/`main`, pull request, `workflow_dispatch` | `cargo run --package xtask -- coverage`, 90% production-line floor |
-| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Ubuntu release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` plus the SPDX-license check (`README.md` ships, every crate declares `MIT`) — plus the MSRV (1.89) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
+| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Ubuntu release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` plus the SPDX-license check (`README.md` ships, every crate declares `MIT`) — plus the MSRV (1.89) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
 
 ### 6.2 Versioning and publishing
 
@@ -308,24 +318,29 @@ untracked `.cargo/` directory.
   internal dependencies are declared once under `[workspace.dependencies]` with that same version. Cargo refuses
   to build when a pin disagrees with the member version, so a half-finished bump fails on the next build instead
   of failing halfway through a publish.
-- Bumping a release edits two blocks in the root manifest — `[workspace.package] version` and the four internal
-  pins under `[workspace.dependencies]` — followed by the normal checks, a commit, and a `vX.Y.Z` tag. Keep the
-  tag equal to the version: `release.yml` rejects any other tag.
+- Bumping a release edits two blocks in the root manifest — `[workspace.package] version` and the five internal
+  pins under `[workspace.dependencies]` (`radicom`, `radicom-dict`, `radicom-json`, `radicom-network`,
+  `radicom-image`) — followed by the normal checks, a commit, and a `vX.Y.Z` tag. Keep the tag equal to the
+  version: `release.yml` rejects any other tag.
 - A bump also renames the peer-visible Implementation Version Name (`RADICOM <workspace version>`, currently
-  `RADICOM 0.4.3`): file meta (`radicom`) and association user information (`radicom-network`) both derive it
+  `RADICOM 0.5.0`): file meta (`radicom`) and association user information (`radicom-network`) both derive it
   from `CARGO_PKG_VERSION`, and a compile-time check rejects any name longer than the 16-byte SH limit, so a
   pre-release version must be shortened first.
 - Publishing needs a `CARGO_REGISTRY_TOKEN` repository secret (crates.io API token with `publish-new` and
   `publish-update` scopes). CI reads it from the environment; nothing is written to disk.
 - Dependency order is load-bearing: a crate is publishable only after everything it depends on is on crates.io,
-  so `release.yml` publishes `radicom-dict` → `radicom` → `radicom-json` → `radicom-network`. `xtask` is
-  `publish = false`. `verify-tag` fails if a publishable crate's version differs from the tag or if the set of
-  publishable crates no longer matches that list, so a new crate cannot be added and silently forgotten.
+  so `release.yml` publishes `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` →
+  `radicom-image`. `xtask` is `publish = false`. `verify-tag` fails if a publishable crate's version differs
+  from the tag or if the set of publishable crates no longer matches that list, so a new crate cannot be added
+  and silently forgotten.
 - Release notes are generated, never hand-written: after every crate is on crates.io, `release.yml` lists each
   non-merge commit subject between the previous tag and this one, plus a `compare` link. The first release lists
   the whole history instead. A `workflow_dispatch` run with a tag input regenerates those notes for an existing
   tag without publishing anything, which is how a release that predates the notes job is backfilled.
-- The first public release was `v0.1.0`; the current release line is `v0.4.3`. `0.4.3` spills a deflated
+- The first public release was `v0.1.0`; the current release line is `v0.5.0`. `0.5.0` adds the image
+  pipeline (band engine, `ImageSink`, streaming export, regions, 16-bit output, sequences, cache and
+  cancellation; design `image-pipeline-design.md`) and the `radicom-image` crate, without changing the bytes
+  of the existing render entry points. `0.4.3` spills a deflated
   body past `ReadOptions::deflated_memory_limit` (128 MiB) to a temp file and parses it through file
   windows, so a 1 GiB deflated instance opens in single-digit megabytes; the receive path takes the same
   route and its temp files follow `SpoolConfig::dir`. It also transcodes encapsulated frames one at a
@@ -338,8 +353,8 @@ untracked `.cargo/` directory.
   `FromHostBytes`, Image Box density, `store_as_dicom`, directory builder error policy), plus the
   companion codec version requirement.
   Local `cargo package`
-  verification for `radicom`, `radicom-json` and `radicom-network` cannot resolve their own unpublished
-  dependencies; that is expected, and the tag run publishes the crates in dependency order.
+  verification for `radicom`, `radicom-json`, `radicom-network` and `radicom-image` cannot resolve their own
+  unpublished dependencies; that is expected, and the tag run publishes the crates in dependency order.
 
 ## 7. Conventions
 
