@@ -7,12 +7,12 @@
 #![cfg(feature = "tls")]
 
 use crate::error::{NetworkError, Result};
-use rustls_pemfile::{certs, pkcs8_private_keys, rsa_private_keys};
-use std::io::BufReader;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::path::Path;
 use std::sync::Arc;
 use tokio_rustls::rustls;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::server::WebPkiClientVerifier;
 use tokio_rustls::rustls::version::{TLS12, TLS13};
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, ServerConfig, SupportedProtocolVersion};
@@ -484,10 +484,9 @@ fn tls_err(e: std::io::Error) -> NetworkError {
 /// Loads a PEM certificate chain.
 fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     let data = std::fs::read(path).map_err(NetworkError::Io)?;
-    let parsed: std::result::Result<Vec<_>, _> =
-        certs(&mut BufReader::new(data.as_slice())).collect();
-    let chain =
-        parsed.map_err(|e| NetworkError::protocol_tls(format!("bad certificate PEM: {e}")))?;
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&data)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| NetworkError::protocol_tls(format!("bad certificate PEM: {e}")))?;
     if chain.is_empty() {
         return Err(NetworkError::protocol_tls(
             "certificate file holds no certificate",
@@ -496,31 +495,14 @@ fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
     Ok(chain)
 }
 
-/// Loads a PEM private key (PKCS#8 or PKCS#1).
+/// Loads a PEM private key (PKCS#8, PKCS#1 or SEC1).
 fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
     let data = std::fs::read(path).map_err(NetworkError::Io)?;
-    // keep the parse error: "no key" alone hides a truncated or mislabelled PEM
-    let mut parse_error: Option<String> = None;
-    match pkcs8_private_keys(&mut BufReader::new(data.as_slice()))
-        .next()
-        .transpose()
-    {
-        Ok(Some(key)) => return Ok(PrivateKeyDer::Pkcs8(key)),
-        Ok(None) => {}
-        Err(e) => parse_error = Some(e.to_string()),
-    }
-    match rsa_private_keys(&mut BufReader::new(data.as_slice()))
-        .next()
-        .transpose()
-    {
-        Ok(Some(key)) => return Ok(PrivateKeyDer::Pkcs1(key)),
-        Ok(None) => {}
-        Err(e) => parse_error = parse_error.or_else(|| Some(e.to_string())),
-    }
-    Err(NetworkError::protocol_tls(match parse_error {
-        Some(detail) => format!("private key file holds no usable key: {detail}"),
-        None => "private key file holds no usable key".to_string(),
-    }))
+    // The decoder's own message is kept: "no key" alone hides a truncated or
+    // mislabelled PEM, so an operator loses the detail that says what to fix.
+    PrivateKeyDer::from_pem_slice(&data).map_err(|error| {
+        NetworkError::protocol_tls(format!("private key file holds no usable key: {error}"))
+    })
 }
 
 /// Test-only verifier that accepts any certificate.
