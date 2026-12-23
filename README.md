@@ -89,10 +89,10 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.5.0"
-radicom-network = "0.5.0"   # only if you need DIMSE networking
-radicom-json = "0.5.0"      # only if you need DICOM JSON / XML
-radicom-image = "0.5.0"     # only if you need `image`-crate adapters
+radicom = "0.5.1"
+radicom-network = "0.5.1"   # only if you need DIMSE networking
+radicom-json = "0.5.1"      # only if you need DICOM JSON / XML
+radicom-image = "0.5.1"     # only if you need `image`-crate adapters
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
@@ -110,7 +110,7 @@ Optional features of `radicom`:
 | `render` | The image rendering pipeline (`radicom::render`) |
 
 ```toml
-radicom = { version = "0.5.0", features = ["render"] }
+radicom = { version = "0.5.1", features = ["render"] }
 ```
 
 Anonymization (`radicom::anonymizer`) is always compiled in and needs no feature.
@@ -205,6 +205,12 @@ assert!(file.dataset.item(&Tag::PIXEL_DATA).is_none());
 ```
 
 `FileReadOption` variants: `ReadLargeOnDemand` (default; leaves large values as lazy file windows), `SkipLargeTags`, `ReadAll`.
+
+Set `convert_wrong_length_to_un: true` to keep malformed binary numeric/AT values readable (pydicom's
+`convert_wrong_length_to_UN`): a value whose byte length is not a whole multiple of its VR unit is read
+as `UN` with its bytes unchanged, so it exports as `InlineBinary` in DICOM JSON/XML instead of failing
+the malformed-length check. This covers `AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`,
+`OF`, `OL` and `OV`; it is off by default.
 
 ### Accessing Pixel Data
 
@@ -891,8 +897,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.5.1
+git push origin v0.5.1
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -904,6 +910,16 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Behavior changes in 0.5.1
+
+`0.5.1` adds a compatibility option, `ReadOptions::convert_wrong_length_to_un` (default `false`),
+mirroring pydicom's `convert_wrong_length_to_UN`. With it enabled, a binary numeric or `AT` value
+(`AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`, `OF`, `OL`, `OV`) whose byte length is
+not a whole multiple of its VR unit is read as `UN` with its wire bytes unchanged (JSON/XML emit
+`InlineBinary`) instead of failing validation and numeric serialization. The default stays strict.
+As a new `ReadOptions` field, a literal that names every field must add it, or spread
+`..ReadOptions::default()`.
 
 ### Behavior changes in 0.5.0
 

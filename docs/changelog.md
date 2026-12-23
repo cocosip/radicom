@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.5.1] - 2026-12-23
+
+### Added
+
+- `ReadOptions::convert_wrong_length_to_un` (default `false`), the pydicom
+  `convert_wrong_length_to_UN` compatibility mode: a defined-length binary numeric or `AT` value
+  (`AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`, `OF`, `OL`, `OV`) whose byte length
+  is not a whole multiple of its VR unit is read as `UN` with its raw wire bytes preserved (no
+  byte-order swap). DICOM JSON and Native XML emit it as `InlineBinary` and validation accepts it,
+  instead of failing with a malformed-length error (#1).
+
+### Changed
+
+- `ReadOptions` gained `convert_wrong_length_to_un`: a literal that names every field must add it,
+  or spread `..ReadOptions::default()`. The default stays strict; only reads that opt in convert.
+- Dependency patch updates: `autocfg` 1.5.2, `cc` 1.15.0, `libc` 0.2.192, `mio` 1.2.6, `pem`
+  4.0.1, `pxfm` 0.2.2, `rustls` 0.23.49, `socket2` 0.6.7, `tokio` 1.55.0, `tracing` 0.1.45,
+  `tracing-attributes` 0.1.32, `tracing-core` 0.1.37, `uuid` 1.30.0, `zlib-rs` 0.6.10,
+  `zune-core` 0.5.5, `zune-jpeg` 0.5.17 (`windows-link` 0.101.0 added). The TLS client/server
+  builders now pass the workspace's `ring` provider explicitly (`builder_with_provider`), as
+  `rustls` 0.23.49 deprecated the implicit-provider constructors; negotiated TLS behavior is
+  unchanged.
+- The changelog moved to `docs/changelog.md`.
+
 ## [0.5.0] - 2026-12-12
 
 ### Added

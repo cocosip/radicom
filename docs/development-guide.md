@@ -323,7 +323,7 @@ untracked `.cargo/` directory.
   `radicom-image`) — followed by the normal checks, a commit, and a `vX.Y.Z` tag. Keep the tag equal to the
   version: `release.yml` rejects any other tag.
 - A bump also renames the peer-visible Implementation Version Name (`RADICOM <workspace version>`, currently
-  `RADICOM 0.5.0`): file meta (`radicom`) and association user information (`radicom-network`) both derive it
+  `RADICOM 0.5.1`): file meta (`radicom`) and association user information (`radicom-network`) both derive it
   from `CARGO_PKG_VERSION`, and a compile-time check rejects any name longer than the 16-byte SH limit, so a
   pre-release version must be shortened first.
 - Publishing needs a `CARGO_REGISTRY_TOKEN` repository secret (crates.io API token with `publish-new` and
@@ -337,7 +337,12 @@ untracked `.cargo/` directory.
   non-merge commit subject between the previous tag and this one, plus a `compare` link. The first release lists
   the whole history instead. A `workflow_dispatch` run with a tag input regenerates those notes for an existing
   tag without publishing anything, which is how a release that predates the notes job is backfilled.
-- The first public release was `v0.1.0`; the current release line is `v0.5.0`. `0.5.0` adds the image
+- The first public release was `v0.1.0`; the current release line is `v0.5.1`. `0.5.1` adds
+  `ReadOptions::convert_wrong_length_to_un` (default `false`, matching pydicom's
+  `convert_wrong_length_to_UN`): wrong-length fixed-unit binary numeric and `AT` values (`AT`, `US`,
+  `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`, `OF`, `OL`, `OV`) are preserved as `UN` so JSON/XML
+  emit them as `InlineBinary` instead of failing. It also refreshes the transitive dependency lockfile.
+  `0.5.0` adds the image
   pipeline (band engine, `ImageSink`, streaming export, regions, 16-bit output, sequences, cache and
   cancellation; design `image-pipeline-design.md`) and the `radicom-image` crate, without changing the bytes
   of the existing render entry points. `0.4.3` spills a deflated

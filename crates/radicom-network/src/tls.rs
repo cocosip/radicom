@@ -227,6 +227,16 @@ static CLIENT_CONFIGS: once_cell::sync::Lazy<
     std::sync::Mutex<std::collections::HashMap<ClientKey, Arc<ClientConfig>>>,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
+/// The rustls crypto provider this workspace enables (`ring` via tokio-rustls).
+///
+/// `ring::default_provider` is deprecated upstream in favour of the
+/// post-quantum-capable `aws-lc-rs`; the workspace pins `ring`, so switching
+/// providers is a separate change.
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 impl TlsOptions {
     /// Server material from a PEM certificate chain and private key.
     pub fn server(
@@ -268,7 +278,9 @@ impl TlsOptions {
 
         let chain = load_certs(cert_path)?;
         let key = load_key(key_path)?;
-        let builder = ServerConfig::builder_with_protocol_versions(self.min_version.versions());
+        let builder = ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(self.min_version.versions())
+            .map_err(|e| NetworkError::protocol_tls(e.to_string()))?;
         let config = match &self.client_ca_file {
             // a CA bundle for peers turns the association into mutual TLS
             Some(ca) => {
@@ -278,11 +290,12 @@ impl TlsOptions {
                         .add(cert)
                         .map_err(|e| NetworkError::protocol_tls(e.to_string()))?;
                 }
-                let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-                    .build()
-                    .map_err(|e| {
-                        NetworkError::protocol_tls(format!("bad client CA bundle: {e}"))
-                    })?;
+                let verifier =
+                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
+                        .build()
+                        .map_err(|e| {
+                            NetworkError::protocol_tls(format!("bad client CA bundle: {e}"))
+                        })?;
                 builder
                     .with_client_cert_verifier(verifier)
                     .with_single_cert(chain, key)
@@ -313,7 +326,9 @@ impl TlsOptions {
             }
         }
 
-        let builder = ClientConfig::builder_with_protocol_versions(self.min_version.versions());
+        let builder = ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(self.min_version.versions())
+            .map_err(|e| NetworkError::protocol_tls(e.to_string()))?;
         let builder = if self.accept_any {
             // testing only: accept any server certificate
             tracing::warn!("TLS client built with accept_any: the peer is not authenticated");
@@ -324,11 +339,14 @@ impl TlsOptions {
             // L5: the default WebPKI verifier still runs; the callback may only
             // override its verdict, never replace it
             let roots = Arc::new(roots);
-            let inner = rustls::client::WebPkiServerVerifier::builder(roots)
-                .build()
-                .map_err(|e| {
-                    NetworkError::protocol_tls(format!("cannot build the chain verifier: {e}"))
-                })?;
+            let inner = rustls::client::WebPkiServerVerifier::builder_with_provider(
+                roots,
+                crypto_provider(),
+            )
+            .build()
+            .map_err(|e| {
+                NetworkError::protocol_tls(format!("cannot build the chain verifier: {e}"))
+            })?;
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(CallbackVerifier { inner, callback }))
@@ -1180,7 +1198,9 @@ ZfpRQ7oSMvyXNqCGkIuXOez3UtiQ5pUwnznzQF4hBfzAlhysk9/VTzgwbQxMCjDOEd6m
         for cert in load_certs(&cert).unwrap() {
             roots.add(cert).unwrap();
         }
-        let config = ClientConfig::builder_with_protocol_versions(&[&TLS12])
+        let config = ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(&[&TLS12])
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
@@ -1506,9 +1526,12 @@ ZfpRQ7oSMvyXNqCGkIuXOez3UtiQ5pUwnznzQF4hBfzAlhysk9/VTzgwbQxMCjDOEd6m
         for cert in load_certs(&ca).unwrap() {
             roots.add(cert).unwrap();
         }
-        let inner = tokio_rustls::rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .expect("a non-empty trust store builds a verifier");
+        let inner = tokio_rustls::rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crypto_provider(),
+        )
+        .build()
+        .expect("a non-empty trust store builds a verifier");
         let verifier = CallbackVerifier {
             inner,
             callback: Arc::new(|_: CertValidation| true),
