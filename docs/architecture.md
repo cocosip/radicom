@@ -214,7 +214,8 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   parsed or normalised, so any 0–2^32-2 byte conformant string round-trips unchanged.
 - VM checks honour the multiplicity step: `2-2n` requires an even value count, `3-3n` a multiple of three.
 - A binary numeric/AT value must be a whole number of VR units; a length that is not a multiple of the
-  unit is rejected instead of being padded or truncated on write.
+  unit is rejected instead of being padded or truncated on write. Reading with
+  `ReadOptions::convert_wrong_length_to_un` opts into preserving such a value as `UN` instead (see §7).
 - Every value of Specific Character Set (0008,0005) must be one of the PS3.3 C.12.2 Defined Terms,
   matched exactly after trimming spaces (`iso_ir 100` is not a term); a zero-length first value means the
   default repertoire.
@@ -247,6 +248,13 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
 
 The reader emits observer events and does not build datasets directly. The recursion depth cap defaults
 to 256.
+
+Wrong-length binary numeric/AT values are a compatibility opt-in, not a default rewrite:
+`ReadOptions::convert_wrong_length_to_un` (default `false`, pydicom's `convert_wrong_length_to_UN`)
+reinterprets a defined-length value of `AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`,
+`OF`, `OL` or `OV` whose byte length is not a whole multiple of its VR unit as `UN`, preserving the
+raw wire bytes without a byte-order swap (so JSON/XML emit `InlineBinary` and validation accepts it).
+With the default, the VR stays typed and validation/serialization report the malformed length.
 
 Lenient reading is a core acceptance criterion, not a nicety:
 

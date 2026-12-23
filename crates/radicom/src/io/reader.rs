@@ -150,6 +150,10 @@ pub struct DicomReader {
     /// (`ReadOutcome::Suspended`) instead of an error. Whole-file parsing
     /// enables this so truncated files keep their readable prefix.
     pub partial_on_eof: bool,
+    /// Reinterpret a fixed-width binary numeric or `AT` value whose length is
+    /// not a whole multiple of its VR unit as `UN`, preserving its raw bytes
+    /// (pydicom's `convert_wrong_length_to_UN`).
+    pub convert_wrong_length_to_un: bool,
 }
 
 impl Default for DicomReader {
@@ -159,6 +163,7 @@ impl Default for DicomReader {
             max_depth: MAX_SEQUENCE_DEPTH,
             large_policy: LargeValuePolicy::Materialize,
             partial_on_eof: false,
+            convert_wrong_length_to_un: false,
         }
     }
 }
@@ -728,6 +733,33 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             if dict_vr != Vr::Un {
                 vr = dict_vr;
             }
+        }
+        // pydicom `convert_wrong_length_to_UN`: a fixed-width binary value that
+        // is not a whole number of its VR unit cannot be read as numbers. When
+        // the caller opted in, keep its bytes under UN (so JSON/XML emits
+        // InlineBinary). Reading it as UN also leaves the raw wire bytes
+        // unswapped, matching what pydicom returns for the converted value.
+        if self.options.convert_wrong_length_to_un
+            && length != 0xFFFF_FFFF
+            && matches!(
+                vr,
+                Vr::At
+                    | Vr::Us
+                    | Vr::Ss
+                    | Vr::Ul
+                    | Vr::Sl
+                    | Vr::Fl
+                    | Vr::Fd
+                    | Vr::Sv
+                    | Vr::Uv
+                    | Vr::Od
+                    | Vr::Of
+                    | Vr::Ol
+                    | Vr::Ov
+            )
+            && !(length as usize).is_multiple_of(vr.unit_size())
+        {
+            vr = Vr::Un;
         }
         let defined = (length != 0xFFFF_FFFF).then_some(length);
         let raw = (group, element);

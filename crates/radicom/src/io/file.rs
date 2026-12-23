@@ -120,6 +120,16 @@ pub struct ReadOptions {
     /// `DicomFile.Open(..., Encoding fallbackEncoding)`). `None` decodes the
     /// default repertoire (ISO-IR 6).
     pub fallback_encoding: Option<&'static encoding_rs::Encoding>,
+    /// Reinterpret a fixed-width binary numeric or `AT` value whose byte length
+    /// is not a whole multiple of its VR unit as `UN` (pydicom's
+    /// `convert_wrong_length_to_UN`, default `false`).
+    ///
+    /// The covered VRs are `AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`,
+    /// `OD`, `OF`, `OL` and `OV`. With this enabled, such a value keeps its
+    /// bytes verbatim and is exposed as `UN` (so DICOM JSON/XML serializes it
+    /// as `InlineBinary`) instead of failing as malformed. Off by default: the
+    /// reader stays lenient, while validation and the serializers remain strict.
+    pub convert_wrong_length_to_un: bool,
     /// Stream input up to this many bytes is parsed from memory; anything larger
     /// is spooled to a temporary file and parsed with the file's lazy value
     /// windows, so the whole instance is never held in RAM (M2, default 8 MiB).
@@ -151,6 +161,7 @@ impl Default for ReadOptions {
             read: FileReadOption::Default,
             large_object_size: 64 * 1024,
             fallback_encoding: None,
+            convert_wrong_length_to_un: false,
             stream_spool_threshold: 8 * 1024 * 1024,
             max_inflated_bytes: crate::io::reader::DEFAULT_MAX_INFLATED_BYTES,
             deflated_memory_limit: 128 * 1024 * 1024,
@@ -926,6 +937,7 @@ fn parse_windowed_body(
         large_object_size: options.large_object_size,
         large_policy: policy_of(options.read),
         partial_on_eof,
+        convert_wrong_length_to_un: options.convert_wrong_length_to_un,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
@@ -1033,6 +1045,7 @@ fn parse_slice_with_window(
         large_object_size: options.large_object_size,
         large_policy: policy_of(options.read),
         partial_on_eof,
+        convert_wrong_length_to_un: options.convert_wrong_length_to_un,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
