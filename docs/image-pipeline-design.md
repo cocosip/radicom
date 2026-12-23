@@ -48,7 +48,7 @@ and the regression test that locks it in.
   unaffected.
 - Add no dependency (streaming PNG keeps using `flate2`).
 - Keep the core interface small and extensible: platform/format adapters sit
-  outside the core, as `fo-dicom.Imaging.*` does for `IImage`.
+  outside the core, as `FO-DICOM.Imaging.*` does for `IImage`.
 
 ### Non-Goals
 
@@ -119,7 +119,7 @@ WSI composition is third-party (for example WSILIB):
 | `ImageGraphic` | `IPixelData.Render` → band engine | fo-dicom renders into `IImage.Pixels`; radicom renders into sink rows |
 | `IImage.DrawGraphics` | not ported | overlays are already composited at the pixel level; there is no CompositeGraphic |
 | `CacheType` | decoded-frame cache + parsed LUT cache | no display cache |
-| `fo-dicom.Imaging.ImageSharp` | optional `radicom-image` (later) | implements `ImageSink` / `From<RenderedImage>` only |
+| `FO-DICOM.Imaging.ImageSharp` | optional `radicom-image` (later) | implements `ImageSink` / `From<RenderedImage>` only |
 
 One semantic difference is deliberate. fo-dicom calls `IPixelData.Rescale(scale)`
 on raw samples *before* the LUT, and applies flip/rotation inside

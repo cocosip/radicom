@@ -12,7 +12,7 @@ facade, codec **interfaces** and transcoder, rendering pipeline.
 
 **Out of scope (`radicom-codecs`, a separate project)**: the concrete **implementations** of JPEG /
 JPEG-LS / JPEG 2000 / HTJ2K / RLE codecs. `radicom` defines only the interfaces, parameter system,
-registration mechanism and transcode flow. `radicom-codecs` mirrors `fo-dicom.Codecs` and injects its
+registration mechanism and transcode flow. `radicom-codecs` mirrors `FO-DICOM.Codecs` and injects its
 implementations through the registration point.
 
 | Item | Value |

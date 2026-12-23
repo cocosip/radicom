@@ -901,7 +901,7 @@ identical, so command goldens and existing callers are unaffected.
 | ID | Divergence | Reason |
 |---|---|---|
 | D7 | Four .NET image backends collapse into one `RawImage` for the pull API, the row-oriented `ImageSink`/`RowTarget` abstraction for streaming, and the optional `radicom-image` adapter crate | no equivalent platform bindings in Rust |
-| D10 | No built-in codecs; `radicom-codecs` provides them | mirrors `FO-DICOM.Core` ↔ `fo-dicom.Codecs` |
+| D10 | No built-in codecs; `radicom-codecs` provides them | mirrors `FO-DICOM.Core` ↔ `FO-DICOM.Codecs` |
 | D11 | No second JSON backend | serde covers it |
 | D12 | No `opentelemetry` dependency; `tracing` field conventions instead | avoid an extra dependency |
 | D13 | JSON `NumberMode::default()` is `PreferablyAsNumber`, not fo-dicom's `AsNumber` | fo-dicom writes `1` for `"0001"` and loses the stored text; `AsNumber` reproduces it when byte compatibility is required |

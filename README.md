@@ -8,7 +8,7 @@ A pure Rust implementation of the DICOM (Digital Imaging and Communications in M
 
 radicom covers the DICOM data model, file I/O, network communication (DIMSE), serialization, media files, structured reports, printing data models, anonymization, pixel data access, and the codec **interfaces** plus transcoder.
 
-Compressed transfer syntaxes are supported through the companion **[radicom-codecs](https://github.com/cocosip/radicom-codecs)** crate: twelve codecs (RLE Lossless, JPEG, JPEG-LS, JPEG 2000, HTJ2K) registered with one `radicom_codecs::install()` call. That split mirrors the relationship between `FO-DICOM.Core` and `fo-dicom.Codecs`.
+Compressed transfer syntaxes are supported through the companion **[radicom-codecs](https://github.com/cocosip/radicom-codecs)** crate: twelve codecs (RLE Lossless, JPEG, JPEG-LS, JPEG 2000, HTJ2K) registered with one `radicom_codecs::install()` call. That split mirrors the relationship between `FO-DICOM.Core` and `FO-DICOM.Codecs`.
 
 ## Workspace Layout
 
