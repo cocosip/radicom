@@ -4,6 +4,7 @@ A pure Rust implementation of the DICOM (Digital Imaging and Communications in M
 
 [![Crates.io](https://img.shields.io/crates/v/radicom.svg)](https://crates.io/crates/radicom)
 [![Docs.rs](https://docs.rs/radicom/badge.svg)](https://docs.rs/radicom)
+[![CI](https://github.com/cocosip/radicom/actions/workflows/ci.yml/badge.svg)](https://github.com/cocosip/radicom/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 radicom covers the DICOM data model, file I/O, network communication (DIMSE), serialization, media files, structured reports, printing data models, anonymization, pixel data access, and the codec **interfaces** plus transcoder.
