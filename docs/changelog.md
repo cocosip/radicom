@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.2] - 2026-12-23
+
+### Added
+
+- `PhotometricInterpretation::from_dataset` reads and parses `(0028,0004)` from a dataset and returns
+  `None` when the element is absent. Rendering, `DicomImage`, `PixelDataRef` and icon handling now
+  share this lookup.
+
+### Fixed
+
+- Photometric Interpretation parsing now trims whitespace and NUL padding, and accepts the legacy
+  `MONOCHROME` value as `MONOCHROME2`, matching fo-dicom. A non-conformant CS value such as
+  `MONOCHROME2\0` previously fell through to `Other`, so `render_frame` rejected the file as an
+  unsupported interpretation; the raw element value stays unchanged in the dataset. Grayscale
+  inversion and icon handling now use the same parsed value, so a NUL-padded `MONOCHROME1` renders
+  with the correct inverted polarity (#2).
+
 ## [0.5.1] - 2026-12-23
 
 ### Added

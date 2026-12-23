@@ -89,10 +89,10 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.5.1"
-radicom-network = "0.5.1"   # only if you need DIMSE networking
-radicom-json = "0.5.1"      # only if you need DICOM JSON / XML
-radicom-image = "0.5.1"     # only if you need `image`-crate adapters
+radicom = "0.5.2"
+radicom-network = "0.5.2"   # only if you need DIMSE networking
+radicom-json = "0.5.2"      # only if you need DICOM JSON / XML
+radicom-image = "0.5.2"     # only if you need `image`-crate adapters
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
@@ -110,7 +110,7 @@ Optional features of `radicom`:
 | `render` | The image rendering pipeline (`radicom::render`) |
 
 ```toml
-radicom = { version = "0.5.1", features = ["render"] }
+radicom = { version = "0.5.2", features = ["render"] }
 ```
 
 Anonymization (`radicom::anonymizer`) is always compiled in and needs no feature.
@@ -897,8 +897,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.5.1
-git push origin v0.5.1
+git tag v0.5.2
+git push origin v0.5.2
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -910,6 +910,15 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Behavior changes in 0.5.2
+
+`0.5.2` makes Photometric Interpretation parsing tolerant of non-conformant NUL padding and accepts the
+legacy `MONOCHROME` value as `MONOCHROME2`, matching fo-dicom. Files whose CS `(0028,0004)` ends in
+`\0` (instead of the standard space pad) now render: `MONOCHROME2\0` no longer fails as an unknown
+interpretation, and `MONOCHROME1\0` keeps its inverted display polarity, including icons. The reader
+still keeps the original element value; all PI lookups now share
+`PhotometricInterpretation::from_dataset` / `parse`.
 
 ### Behavior changes in 0.5.1
 
