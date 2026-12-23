@@ -220,9 +220,7 @@ macro_rules! pixel_read_methods {
 
         /// Photometric Interpretation (`(0028,0004)`), parsed from the stored string.
         pub fn photometric_interpretation(&self) -> Option<PhotometricInterpretation> {
-            self.dataset
-                .try_get_str_ref(PHOTOMETRIC_INTERPRETATION)
-                .map(PhotometricInterpretation::parse)
+            PhotometricInterpretation::from_dataset(self.dataset)
         }
 
         /// Transfer syntax of the backing dataset.

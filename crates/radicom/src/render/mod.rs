@@ -87,6 +87,7 @@ use crate::model::item::DicomItem;
 use crate::model::tag::Tag;
 use crate::model::vr::Vr;
 use crate::pixel::overlay::OverlayData;
+use crate::pixel::photometric::PhotometricInterpretation;
 use crate::pixel::PixelDataRef;
 
 /// `BitDepth` lives in `pixel` (the normalisation rule is shared with `media`);
@@ -458,10 +459,8 @@ impl GrayscaleRenderOptions {
             .unwrap_or(VoiFunction::Linear);
 
         let use_voi_lut = voi_lut.is_some();
-        let invert = dataset
-            .try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION)
-            .map(|pi| pi.trim() == "MONOCHROME1")
-            .unwrap_or(false);
+        let invert = PhotometricInterpretation::from_dataset(dataset)
+            .is_some_and(|pi| pi == PhotometricInterpretation::Monochrome1);
 
         // A modality LUT Sequence (0028,3000) replaces the rescale slope/intercept
         // at the modality stage (docs: the sequence LUT takes over). XA/XRF
@@ -742,10 +741,8 @@ impl GrayscaleRenderOptions {
             self.rescale_slope = 1.0;
             self.rescale_intercept = 0.0;
         }
-        self.invert = dataset
-            .try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION)
-            .map(|pi| pi.trim() == "MONOCHROME1")
-            .unwrap_or(false);
+        self.invert = PhotometricInterpretation::from_dataset(dataset)
+            .is_some_and(|pi| pi == PhotometricInterpretation::Monochrome1);
         self.voi_lut_function = voi_function_from_dataset(dataset).unwrap_or(VoiFunction::Linear);
     }
 
@@ -1630,10 +1627,7 @@ pub fn render_grayscale_frame(dataset: &Dataset, frame: u32) -> Result<RawImage,
         return Err(unsupported("only single-sample grayscale can be rendered"));
     }
     use crate::pixel::photometric::PhotometricInterpretation as Pi;
-    let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
-        Some(value) => Pi::parse(value),
-        None => Pi::infer_from_dataset(dataset),
-    };
+    let pi = Pi::from_dataset(dataset).unwrap_or_else(|| Pi::infer_from_dataset(dataset));
     if matches!(pi, Pi::Monochrome1 | Pi::Monochrome2) {
         return render_frame(dataset, frame);
     }
@@ -2010,11 +2004,8 @@ fn render_frame_legacy(dataset: &Dataset, frame: u32) -> Result<RawImage, Error>
         return render_frame_legacy(&decoded, frame);
     }
     use crate::pixel::photometric::PhotometricInterpretation as Pi;
-    let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
-        Some(s) => Pi::parse(s),
-        // ACR-NEMA files may omit PI; infer from samples + palette (docs).
-        None => Pi::infer_from_dataset(dataset),
-    };
+    // ACR-NEMA files may omit PI; infer from samples + palette (docs).
+    let pi = Pi::from_dataset(dataset).unwrap_or_else(|| Pi::infer_from_dataset(dataset));
     match pi {
         Pi::Monochrome1 | Pi::Monochrome2 => render_grayscale_frame_legacy(dataset, frame),
         Pi::Rgb => render_rgb_frame(dataset, frame),
@@ -2994,10 +2985,7 @@ impl DicomImage {
         overlay_frame: u32,
     ) -> Result<(RenderParams, Option<GrayscaleRenderOptions>), Error> {
         use crate::pixel::photometric::PhotometricInterpretation as Pi;
-        let pi = match dataset.try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION) {
-            Some(value) => Pi::parse(value),
-            None => Pi::infer_from_dataset(dataset),
-        };
+        let pi = Pi::from_dataset(dataset).unwrap_or_else(|| Pi::infer_from_dataset(dataset));
         let grayscale = matches!(pi, Pi::Monochrome1 | Pi::Monochrome2);
         let (mut resolved, window_source) = GrayscaleRenderOptions::from_dataset_frame_parts(
             dataset,
@@ -4079,6 +4067,98 @@ mod tests {
             0,
             "MONOCHROME1: value 255 → black (inverted)"
         );
+    }
+
+    #[test]
+    fn nul_padded_photometric_interpretation_renders_with_its_polarity() {
+        // Issue #2: some writers NUL-pad CS values instead of the standard space.
+        let m2 = gray_image(1, 2, 8, &[0, 255], Some(127.5), Some(255.0));
+        let mut nul_m2 = m2.clone();
+        nul_m2.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2\0");
+        let a = render_frame(&nul_m2, 0).expect("NUL-padded MONOCHROME2 renders");
+        assert_eq!(a.as_bytes()[0], 0, "value 0 → black");
+        assert_eq!(a.as_bytes()[4], 255, "value 255 → white");
+
+        let mut nul_m1 = m2.clone();
+        nul_m1.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME1\0");
+        let b = render_frame(&nul_m1, 0).expect("NUL-padded MONOCHROME1 renders");
+        assert_eq!(b.as_bytes()[0], 255, "NUL-padded MONOCHROME1 is inverted");
+        assert_eq!(b.as_bytes()[4], 0, "NUL-padded MONOCHROME1 is inverted");
+
+        // Both PI-driven inversion paths (render_frame and the public factory).
+        assert!(
+            GrayscaleRenderOptions::from_dataset(&nul_m1)
+                .unwrap()
+                .invert
+        );
+        assert!(
+            !GrayscaleRenderOptions::from_dataset(&nul_m2)
+                .unwrap()
+                .invert
+        );
+        let image = DicomImage::from_dataset(&nul_m1).unwrap();
+        assert_eq!(
+            image.render().unwrap().as_bytes()[0],
+            255,
+            "DicomImage uses the same parsed PI for inversion"
+        );
+    }
+
+    #[test]
+    fn legacy_monochrome_renders_as_monochrome2() {
+        let m2 = gray_image(1, 2, 8, &[0, 255], Some(127.5), Some(255.0));
+        for value in ["MONOCHROME", "MONOCHROME ", "MONOCHROME\0"] {
+            let mut ds = m2.clone();
+            ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, value);
+            let image = render_frame(&ds, 0).unwrap_or_else(|e| panic!("{value:?}: {e}"));
+            assert_eq!(image.as_bytes()[0], 0, "{value:?}: value 0 → black");
+            assert_eq!(image.as_bytes()[4], 255, "{value:?}: value 255 → white");
+        }
+    }
+
+    #[test]
+    fn nul_padded_photometric_interpretation_reads_from_wire_and_renders() {
+        use crate::io::file::{DicomFile, ReadOptions};
+        use crate::io::writer::WriteOptions;
+
+        // (0028,0004) CS: 11 content bytes plus the standard 0x20 pad = 12.
+        let needle = [0x28u8, 0x00, 0x04, 0x00, b'C', b'S', 0x0c, 0x00];
+        for (pi, at_zero, at_255) in [("MONOCHROME2", 0u8, 255u8), ("MONOCHROME1", 255, 0)] {
+            let mut ds = gray_image(1, 2, 8, &[0, 255], Some(127.5), Some(255.0));
+            ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, pi);
+            ds.insert_str(
+                Tag::SOP_CLASS_UID,
+                Vr::Ui,
+                crate::uids::SECONDARY_CAPTURE_IMAGE_STORAGE,
+            );
+            ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5");
+            let mut bytes = DicomFile::from_dataset(ds)
+                .to_bytes(&WriteOptions::default())
+                .unwrap();
+            let value_start = bytes
+                .windows(needle.len())
+                .position(|window| window == &needle[..])
+                .expect("written file contains (0028,0004) CS")
+                + needle.len();
+            assert_eq!(
+                bytes[value_start + 11],
+                0x20,
+                "{pi}: the writer uses the standard CS space pad"
+            );
+            bytes[value_start + 11] = 0x00; // reproduce the non-conformant NUL pad
+
+            let file = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+            assert_eq!(
+                file.dataset
+                    .get_str(Tag::PHOTOMETRIC_INTERPRETATION)
+                    .unwrap(),
+                format!("{pi}\0"),
+                "the reader keeps the raw value; tolerance belongs to PI parsing"
+            );
+            let image = render_frame(&file.dataset, 0).unwrap_or_else(|e| panic!("{pi}: {e}"));
+            assert_eq!(image.as_bytes()[0], at_zero, "{pi}: value 0");
+            assert_eq!(image.as_bytes()[4], at_255, "{pi}: value 255");
+        }
     }
 
     #[test]

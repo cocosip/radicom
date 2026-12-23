@@ -99,11 +99,14 @@ impl ColorSpace {
 }
 
 impl PhotometricInterpretation {
-    /// Parses the `(0028,0004)` value, trimming padding.
+    /// Parses the `(0028,0004)` value, trimming whitespace and NUL padding.
+    ///
+    /// Some writers NUL-pad CS values (fo-dicom trims both space and NUL);
+    /// the legacy `MONOCHROME` is accepted as `MONOCHROME2`.
     pub fn parse(value: &str) -> Self {
-        match value.trim() {
+        match value.trim_matches(|c: char| c.is_whitespace() || c == '\0') {
             "MONOCHROME1" => Self::Monochrome1,
-            "MONOCHROME2" => Self::Monochrome2,
+            "MONOCHROME" | "MONOCHROME2" => Self::Monochrome2,
             "PALETTE COLOR" => Self::PaletteColor,
             "RGB" => Self::Rgb,
             "YBR_FULL" => Self::YbrFull,
@@ -117,6 +120,16 @@ impl PhotometricInterpretation {
             "CMYK" => Self::Cmyk,
             _ => Self::Other,
         }
+    }
+
+    /// Reads and parses `(0028,0004)` from `dataset`, or `None` when absent.
+    ///
+    /// Legacy files that omit the element can fall back to
+    /// [`Self::infer_from_dataset`].
+    pub fn from_dataset(dataset: &Dataset) -> Option<Self> {
+        dataset
+            .try_get_str_ref(Tag::PHOTOMETRIC_INTERPRETATION)
+            .map(Self::parse)
     }
 
     /// The wire form; `Other` is not encodable, callers keep the original
@@ -254,6 +267,58 @@ mod tests {
             "padding trimmed"
         );
         assert_eq!(PhotometricInterpretation::Other.as_str(), None);
+    }
+
+    #[test]
+    fn fo_dicom_padding_and_legacy_aliases_are_accepted() {
+        let known = [
+            ("MONOCHROME1", PhotometricInterpretation::Monochrome1),
+            ("MONOCHROME2", PhotometricInterpretation::Monochrome2),
+            ("PALETTE COLOR", PhotometricInterpretation::PaletteColor),
+            ("RGB", PhotometricInterpretation::Rgb),
+            ("YBR_FULL", PhotometricInterpretation::YbrFull),
+            ("YBR_FULL_422", PhotometricInterpretation::YbrFull422),
+            ("YBR_PARTIAL_422", PhotometricInterpretation::YbrPartial422),
+            ("YBR_PARTIAL_420", PhotometricInterpretation::YbrPartial420),
+            ("YBR_ICT", PhotometricInterpretation::YbrIct),
+            ("YBR_RCT", PhotometricInterpretation::YbrRct),
+            ("HSV", PhotometricInterpretation::Hsv),
+            ("ARGB", PhotometricInterpretation::Argb),
+            ("CMYK", PhotometricInterpretation::Cmyk),
+        ];
+        for (value, expected) in known {
+            for (prefix, suffix) in [("", ""), ("", " "), ("", "\0"), ("\0", "\0")] {
+                assert_eq!(
+                    PhotometricInterpretation::parse(&format!("{prefix}{value}{suffix}")),
+                    expected,
+                    "{value:?} with prefix {prefix:?} and suffix {suffix:?}"
+                );
+            }
+        }
+        // fo-dicom treats legacy MONOCHROME as MONOCHROME2, NUL pad included.
+        for value in ["MONOCHROME", "MONOCHROME ", "MONOCHROME\0"] {
+            assert_eq!(
+                PhotometricInterpretation::parse(value),
+                PhotometricInterpretation::Monochrome2,
+                "{value:?} is the legacy alias"
+            );
+        }
+        assert_eq!(
+            PhotometricInterpretation::parse("VENDOR\0"),
+            PhotometricInterpretation::Other,
+            "trimming must not turn unknown values into known ones"
+        );
+    }
+
+    #[test]
+    fn from_dataset_reads_the_photometric_interpretation_element() {
+        let mut ds = Dataset::new();
+        assert_eq!(PhotometricInterpretation::from_dataset(&ds), None);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2\0");
+        assert_eq!(
+            PhotometricInterpretation::from_dataset(&ds),
+            Some(PhotometricInterpretation::Monochrome2)
+        );
     }
 
     #[test]

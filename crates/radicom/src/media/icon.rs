@@ -16,6 +16,7 @@ use crate::error::Error;
 use crate::model::dataset::Dataset;
 use crate::model::tag::Tag;
 use crate::model::vr::Vr;
+use crate::pixel::photometric::PhotometricInterpretation;
 use crate::pixel::PixelDataRef;
 
 /// The largest icon dimension DICOM allows (PS3.3 C.7.6.1.1.6).
@@ -151,9 +152,8 @@ fn build_icon(dataset: &Dataset, requested_frame: Option<u32>) -> Result<Option<
     let mut icon_pixels = downsample(&samples, width, height, icon_w, icon_h, offset, scale);
     // MONOCHROME1 displays the minimum as white, so invert after scaling (the
     // icon itself is always MONOCHROME2).
-    if dataset
-        .try_get_str(Tag::PHOTOMETRIC_INTERPRETATION)
-        .is_some_and(|pi| pi.trim() == "MONOCHROME1")
+    if PhotometricInterpretation::from_dataset(dataset)
+        .is_some_and(|pi| pi == PhotometricInterpretation::Monochrome1)
     {
         for pixel in &mut icon_pixels {
             *pixel = 255 - *pixel;
@@ -432,6 +432,26 @@ mod tests {
             bytes.as_ref(),
             &[255u8, 170, 85, 0][..],
             "MONOCHROME1 displays the minimum as white"
+        );
+    }
+
+    #[test]
+    fn a_nul_padded_monochrome1_source_is_inverted_after_scaling() {
+        let mut ds = source(2, 2, 1, 8, |x, y| ((y * 2 + x) * 85) as u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME1\0");
+        let icon = BasicIconGenerator.generate(&ds).unwrap().unwrap();
+        let bytes = icon
+            .get_element(Tag::PIXEL_DATA)
+            .unwrap()
+            .value()
+            .as_buffer()
+            .unwrap()
+            .data()
+            .unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            &[255u8, 170, 85, 0][..],
+            "NUL-padded MONOCHROME1 displays the minimum as white"
         );
     }
 

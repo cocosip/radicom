@@ -15,8 +15,6 @@ use crate::render::render_frame;
 
 /// `(0088,0200) Icon Image Sequence` (PS3.3 C.7.6.1.1.6).
 const ICON_IMAGE_SEQUENCE: Tag = Tag::ICON_IMAGE_SEQUENCE;
-/// `(0028,0004) Photometric Interpretation`.
-const PHOTOMETRIC_INTERPRETATION: Tag = Tag::PHOTOMETRIC_INTERPRETATION;
 /// `(0028,0008) Number of Frames`.
 const NUMBER_OF_FRAMES: Tag = Tag::NUMBER_OF_FRAMES;
 
@@ -33,10 +31,8 @@ impl IconImage {
     /// COLOR (docs), and forces NumberOfFrames to 1 so only the first frame
     /// is rendered.
     pub fn try_from_sequence_item(item: &Dataset) -> Result<IconImage, Error> {
-        let pi_text = item
-            .try_get_str_ref(PHOTOMETRIC_INTERPRETATION)
+        let pi = PhotometricInterpretation::from_dataset(item)
             .ok_or_else(|| invalid("icon item has no PhotometricInterpretation"))?;
-        let pi = PhotometricInterpretation::parse(pi_text);
         if !matches!(
             pi,
             PhotometricInterpretation::Monochrome1
@@ -117,7 +113,7 @@ mod tests {
     fn icon_item(pi: &str, fill: u8) -> Dataset {
         let mut ds = Dataset::new();
         ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
-        ds.insert_str(PHOTOMETRIC_INTERPRETATION, Vr::Cs, pi);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, pi);
         ds.insert_value(Tag::ROWS, 4u16); // rows
         ds.insert_value(Tag::COLUMNS, 4u16); // columns
         ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
@@ -146,6 +142,17 @@ mod tests {
     }
 
     #[test]
+    fn nul_padded_and_legacy_grayscale_icons_are_accepted() {
+        for pi in ["MONOCHROME2\0", "MONOCHROME", "MONOCHROME\0"] {
+            let icon = IconImage::try_from_sequence_item(&icon_item(pi, 100))
+                .unwrap_or_else(|e| panic!("{pi:?}: {e}"));
+            assert_eq!((icon.width(), icon.height()), (4, 4), "{pi:?}");
+            let image = icon.render().unwrap_or_else(|e| panic!("{pi:?}: {e}"));
+            assert_eq!((image.width(), image.height()), (4, 4), "{pi:?}");
+        }
+    }
+
+    #[test]
     fn palette_color_icon_is_accepted() {
         // validation passes for PALETTE COLOR even without a full LUT here; the
         // constructor only checks the PI (rendering would need the palette)
@@ -164,7 +171,7 @@ mod tests {
     #[test]
     fn an_icon_without_a_photometric_interpretation_is_rejected() {
         let mut item = icon_item("MONOCHROME2", 0);
-        item.remove(PHOTOMETRIC_INTERPRETATION);
+        item.remove(Tag::PHOTOMETRIC_INTERPRETATION);
         assert!(IconImage::try_from_sequence_item(&item).is_err());
     }
 

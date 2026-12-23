@@ -412,6 +412,10 @@ Changing it breaks `radicom-codecs`.
 
 - Photometric Interpretation dispatches to the correct conversion path; dispatch on the interpretation,
   **not** on samples-per-pixel (palette is single-sample but must use the palette path).
+- Photometric Interpretation parsing trims whitespace and NUL padding (some writers NUL-pad CS values),
+  and accepts the legacy `MONOCHROME` value as `MONOCHROME2`, matching fo-dicom. Every PI check must
+  go through `PhotometricInterpretation::parse`; raw string comparisons miss NUL-padded values,
+  including the MONOCHROME1 inversion.
 - Fixed stage order: Modality LUT → VOI LUT (window or LUT sequence) → Presentation LUT → color
   conversion.
 - A 16-bit VOI LUT output range is `0..2^n-1` and must be rescaled to that range — **not** shifted right
