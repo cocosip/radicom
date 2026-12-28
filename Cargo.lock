@@ -695,7 +695,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "radicom"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -713,11 +713,11 @@ dependencies = [
 
 [[package]]
 name = "radicom-dict"
-version = "0.5.2"
+version = "0.6.0"
 
 [[package]]
 name = "radicom-image"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "image",
  "radicom",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "radicom-json"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "base64",
  "quick-xml",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "radicom-network"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "quick-xml",

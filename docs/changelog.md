@@ -1,12 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0] - 2026-12-28
 
 ### Changed
 
 - Workspace MSRV raised from Rust 1.89 to 1.100.1: the newest minor line that has shipped a point
   release (1.100.1 fixes the Iterator-inference regression of 1.100.0; 1.101.0 has no point release
-  yet). Both CI `msrv` jobs pin 1.100.1; the `@stable` jobs still track the latest stable.
+  yet). Toolchains older than 1.100.1 can no longer build the workspace, which is why this is a
+  minor release. Both CI `msrv` jobs pin 1.100.1; the `@stable` jobs still track the latest stable.
 - Dependency updates: `quick-xml` 0.42 → 0.43 (direct); locked `async-trait` 0.1.95, `cc` 1.16.0,
   `flate2` 1.2.0, `js-sys` 0.3.108, `proc-macro2` 1.0.113, `pxfm` 0.2.4, `syn` 3.0.12,
   `thiserror` 2.0.27, `thiserror-impl` 2.0.27, `tokio` 1.55.1, `wasm-bindgen` 0.2.131,

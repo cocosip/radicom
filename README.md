@@ -90,15 +90,15 @@ Legend: ✅ implemented and tested. The codec **interfaces** (`Codec`, `CodecReg
 
 ```toml
 [dependencies]
-radicom = "0.5.2"
-radicom-network = "0.5.2"   # only if you need DIMSE networking
-radicom-json = "0.5.2"      # only if you need DICOM JSON / XML
-radicom-image = "0.5.2"     # only if you need `image`-crate adapters
+radicom = "0.6.0"
+radicom-network = "0.6.0"   # only if you need DIMSE networking
+radicom-json = "0.6.0"      # only if you need DICOM JSON / XML
+radicom-image = "0.6.0"     # only if you need `image`-crate adapters
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # networking examples
 ```
 
 `radicom-codecs` is a separate crate. Its published `0.4.x` line requires `radicom` `^0.4.0`, so a
-`radicom` `0.5` build needs a codecs release that raises that requirement to `^0.5.0`; call
+`radicom` `0.6` build needs a codecs release that raises that requirement to `^0.6.0`; call
 `radicom_codecs::install()` once at startup. Do not mix in a `radicom-codecs` `0.3.x` (it depends on
 `radicom` 0.3) or any codecs line pinned below the core version: two core versions would be linked,
 each with its own codec registry, and `install()` would register the codecs in the other one. See
@@ -111,7 +111,7 @@ Optional features of `radicom`:
 | `render` | The image rendering pipeline (`radicom::render`) |
 
 ```toml
-radicom = { version = "0.5.2", features = ["render"] }
+radicom = { version = "0.6.0", features = ["render"] }
 ```
 
 Anonymization (`radicom::anonymizer`) is always compiled in and needs no feature.
@@ -898,8 +898,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:
 
 ```pwsh
-git tag v0.5.2
-git push origin v0.5.2
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 The version lives once in the root `Cargo.toml` (`[workspace.package] version`, mirrored by the internal
@@ -911,6 +911,14 @@ Release notes are generated from the commit history, not written by hand: `relea
 commit subject between the previous tag and this one, plus a `compare` link (the first release lists the whole
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
+
+### Behavior changes in 0.6.0
+
+`0.6.0` raises the workspace MSRV from Rust 1.89 to Rust 1.100.1 — the newest minor line with a
+published point release, whose 1.100.1 patch fixes the Iterator-inference regression of 1.100.0 —
+and refreshes the dependency lockfile (`quick-xml` 0.43; every direct dependency is on its latest
+stable release). There are no public API changes; toolchains older than 1.100.1 can no longer
+build the workspace.
 
 ### Behavior changes in 0.5.2
 
