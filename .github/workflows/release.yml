@@ -63,7 +63,7 @@ jobs:
           PY
 
   test:
-    name: checks before release
+    name: checks before release (linux x64)
     if: github.event_name == 'push'
     needs: verify-tag
     runs-on: ubuntu-latest

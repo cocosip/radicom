@@ -303,7 +303,7 @@ untracked `.cargo/` directory.
 | Stage | Trigger | Content |
 |---|---|---|
 | clippy | push to `master`/`main`, pull request, `workflow_dispatch` | clippy `-D warnings` |
-| test | push to `master`/`main`, pull request, `workflow_dispatch` | unit + integration, default and all-features |
+| test | push to `master`/`main`, pull request, `workflow_dispatch` | unit + integration on Linux x64 and Windows x64, default and all-features |
 | test-linux-arm64 | push to `master`/`main`, pull request, `workflow_dispatch` | unit + integration on Linux arm64, default and all-features |
 | msrv | push to `master`/`main`, pull request, `workflow_dispatch` | MSRV (1.100.1) build |
 | docs | push to `master`/`main`, pull request, `workflow_dispatch` | rustdoc build |
@@ -312,7 +312,7 @@ untracked `.cargo/` directory.
 | interop | local / self-hosted | DCMTK / fo-dicom matrix |
 | bench | local/manual | `cargo bench` against a baseline |
 | coverage | push to `master`/`main`, pull request, `workflow_dispatch` | `cargo run --package xtask -- coverage`, 90% production-line floor |
-| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Ubuntu x64 release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` plus the SPDX-license check (`README.md` ships, every crate declares `MIT`) — plus the Linux arm64 tests (default **and** all features) and the MSRV (1.100.1) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
+| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Linux x64 release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` plus the SPDX-license check (`README.md` ships, every crate declares `MIT`) — plus the Linux arm64 tests (default **and** all features) and the MSRV (1.100.1) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
 
 ### 6.2 Versioning and publishing
 
