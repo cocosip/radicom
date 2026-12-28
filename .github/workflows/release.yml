@@ -136,14 +136,14 @@ jobs:
           done
 
   msrv:
-    name: msrv (1.89)
+    name: msrv (1.100.1)
     if: github.event_name == 'push'
     needs: verify-tag
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: dtolnay/rust-toolchain@1.100.1
 
       - uses: Swatinem/rust-cache@v2
 

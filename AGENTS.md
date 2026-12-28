@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-This repository is a Rust workspace targeting Rust 1.89+:
+This repository is a Rust workspace targeting Rust 1.100.1+:
 
 - `crates/radicom` contains the synchronous core: DICOM data model, file I/O, pixel and rendering APIs, media, SR, printing, and anonymization.
 - `crates/radicom-network` contains Tokio-based DIMSE networking, client/server support, and TLS.
@@ -32,7 +32,7 @@ Use `rustfmt` defaults, four-space indentation, idiomatic ownership, and `Result
 
 ## Testing Guidelines
 
-Add focused unit or integration tests with the feature they exercise. Prefer real fixtures from `tests-data/` for parsing and round-trip behavior. Golden tests fail on drift; regenerate them only for reviewed changes. External-peer tests in `crates/radicom-network/tests/interop.rs` require a configured DICOM peer and are ignored by normal runs.
+Add focused unit or integration tests with the feature they exercise. Prefer real fixtures from `tests-data/` for parsing and round-trip behavior. Golden tests fail on drift; regenerate them only for reviewed changes. External-peer tests in `crates/radicom-network/tests/interop.rs` require a configured DICOM peer and are ignored by normal runs. Put temporary test code, scratch crates and one-off probes under `target/tmp/` (ignored via the `/target` entry in `.gitignore`) and run them from there; they are never committed, and permanent tests belong beside the crate they exercise.
 
 ## Commits and Pull Requests
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Workspace MSRV raised from Rust 1.89 to 1.100.1: the newest minor line that has shipped a point
+  release (1.100.1 fixes the Iterator-inference regression of 1.100.0; 1.101.0 has no point release
+  yet). Both CI `msrv` jobs pin 1.100.1; the `@stable` jobs still track the latest stable.
+- Dependency updates: `quick-xml` 0.42 → 0.43 (direct); locked `async-trait` 0.1.95, `cc` 1.16.0,
+  `flate2` 1.2.0, `js-sys` 0.3.108, `proc-macro2` 1.0.113, `pxfm` 0.2.4, `syn` 3.0.12,
+  `thiserror` 2.0.27, `thiserror-impl` 2.0.27, `tokio` 1.55.1, `wasm-bindgen` 0.2.131,
+  `wasm-bindgen-macro` 0.2.131, `wasm-bindgen-macro-support` 0.2.131, `wasm-bindgen-shared` 0.2.131,
+  `zune-core` 0.5.6, `zune-jpeg` 0.5.19; added `adler32furious` 0.1.2 and `sirocco` 0.4.3 (via
+  `flate2` 1.2.0). Every direct dependency is on its latest stable release.
+- Removed the unused `radicom-image` entry from `[workspace.dependencies]` (no crate depends on it;
+  Cargo 1.100 reports it as `unused_workspace_dependencies`). The crate remains a workspace member
+  and inherits the workspace version.
+
 ## [0.5.2] - 2026-12-23
 
 ### Added

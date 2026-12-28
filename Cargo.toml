@@ -16,7 +16,7 @@ members = [
 # together in this file; cargo fails the build when they disagree.
 version = "0.5.2"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.100.1"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/cocosip/radicom"
@@ -29,7 +29,6 @@ radicom = { path = "crates/radicom", version = "0.5.2" }
 radicom-dict = { path = "crates/radicom-dict", version = "0.5.2" }
 radicom-json = { path = "crates/radicom-json", version = "0.5.2" }
 radicom-network = { path = "crates/radicom-network", version = "0.5.2" }
-radicom-image = { path = "crates/radicom-image", version = "0.5.2" }
 bytes = "1"
 thiserror = "2"
 image = { version = "0.25", default-features = false }
@@ -46,7 +45,7 @@ base64 = "0.23"
 tracing = "0.1"
 regex = "1"
 uuid = { version = "1", features = ["v4"] }
-quick-xml = "0.42"
+quick-xml = "0.43"
 futures = "0.3"
 async-trait = "0.1"
 

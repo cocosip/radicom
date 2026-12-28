@@ -80,7 +80,8 @@ Deliberate, tested ceilings. Change one only together with the tests that descri
 - Concrete codecs, external peers, print/media hardware and non-Windows behaviour are not established by
   local tests.
 - Dependencies are pinned by requirement, not vendored; `cargo update` runs once per release and the
-  resolver is MSRV-aware, so it picks versions that build on 1.89. `chrono` is the one known unmaintained
+  resolver is MSRV-aware, so it picks versions that build on 1.100.1. The MSRV is the newest minor line
+  that has shipped a point release; a fresh `.0` does not raise it. `chrono` is the one known unmaintained
   dependency (RUSTSEC-2026-0543, all versions, no fix); it is confined to DICOM date/time parsing and
   anonymizer date shifting, and migrating to `time` is follow-up work rather than a 0.5.0 change. TLS
   certificate/key loading moved off the unmaintained `rustls-pemfile` to `rustls-pki-types` PEM parsing
@@ -303,14 +304,14 @@ untracked `.cargo/` directory.
 |---|---|---|
 | clippy | push to `master`/`main`, pull request, `workflow_dispatch` | clippy `-D warnings` |
 | test | push to `master`/`main`, pull request, `workflow_dispatch` | unit + integration, default and all-features |
-| msrv | push to `master`/`main`, pull request, `workflow_dispatch` | MSRV (1.89) build |
+| msrv | push to `master`/`main`, pull request, `workflow_dispatch` | MSRV (1.100.1) build |
 | docs | push to `master`/`main`, pull request, `workflow_dispatch` | rustdoc build |
 | package | push to `master`/`main`, pull request, `workflow_dispatch` | `cargo package --list` metadata check: `README.md` ships and every crate declares its SPDX license |
 | fuzz | local/manual | both fuzz targets |
 | interop | local / self-hosted | DCMTK / fo-dicom matrix |
 | bench | local/manual | `cargo bench` against a baseline |
 | coverage | push to `master`/`main`, pull request, `workflow_dispatch` | `cargo run --package xtask -- coverage`, 90% production-line floor |
-| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Ubuntu release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` plus the SPDX-license check (`README.md` ships, every crate declares `MIT`) — plus the MSRV (1.89) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
+| release | push of a `v*` tag | `release.yml`: first `verify-tag` (the tag must equal every publishable crate's version, and the publishable set must equal the list `publish` pushes); then Ubuntu release gates — `fmt --check`, clippy and tests with default **and** all features, `cargo doc` with `-D warnings`, `gen-dict --check`, 90% production-line coverage, `cargo package --list` plus the SPDX-license check (`README.md` ships, every crate declares `MIT`) — plus the MSRV (1.100.1) check; only then are `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` published to crates.io, in that dependency order, and a GitHub release is created with generated notes. Versions already on crates.io are skipped, so a failed tag run can be re-run from the same tag. A manual (`workflow_dispatch`) run with a tag input regenerates the release notes only and never publishes. |
 
 ### 6.2 Versioning and publishing
 
@@ -318,10 +319,10 @@ untracked `.cargo/` directory.
   internal dependencies are declared once under `[workspace.dependencies]` with that same version. Cargo refuses
   to build when a pin disagrees with the member version, so a half-finished bump fails on the next build instead
   of failing halfway through a publish.
-- Bumping a release edits two blocks in the root manifest — `[workspace.package] version` and the five internal
-  pins under `[workspace.dependencies]` (`radicom`, `radicom-dict`, `radicom-json`, `radicom-network`,
-  `radicom-image`) — followed by the normal checks, a commit, and a `vX.Y.Z` tag. Keep the tag equal to the
-  version: `release.yml` rejects any other tag.
+- Bumping a release edits two blocks in the root manifest — `[workspace.package] version` and the four internal
+  pins under `[workspace.dependencies]` (`radicom`, `radicom-dict`, `radicom-json`, `radicom-network`; no crate
+  depends on `radicom-image`, so it has no pin) — followed by the normal checks, a commit, and a `vX.Y.Z` tag.
+  Keep the tag equal to the version: `release.yml` rejects any other tag.
 - A bump also renames the peer-visible Implementation Version Name (`RADICOM <workspace version>`, currently
   `RADICOM 0.5.2`): file meta (`radicom`) and association user information (`radicom-network`) both derive it
   from `CARGO_PKG_VERSION`, and a compile-time check rejects any name longer than the 16-byte SH limit, so a

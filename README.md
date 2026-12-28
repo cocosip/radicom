@@ -127,7 +127,7 @@ Other workspace features:
 
 ## Building from Source
 
-Requires Rust **1.89+** (workspace MSRV):
+Requires Rust **1.100.1+** (workspace MSRV):
 
 ```bash
 git clone https://github.com/cocosip/radicom
@@ -891,7 +891,7 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 
 | Trigger | What runs |
 |---|---|
-| push / PR to `master` or `main` | `ci.yml`: clippy and tests with default **and** all features, docs and the dictionary check on Linux + Windows; the package-metadata, production-coverage (90% floor) and MSRV (1.89) jobs run on Ubuntu. **No publishing.** |
+| push / PR to `master` or `main` | `ci.yml`: clippy and tests with default **and** all features, docs and the dictionary check on Linux + Windows; the package-metadata, production-coverage (90% floor) and MSRV (1.100.1) jobs run on Ubuntu. **No publishing.** |
 | push of a `v*` tag | `release.yml`: the tag must equal every publishable crate's version; the release gates run on Ubuntu (`fmt --check`, clippy, tests, docs, gen-dict, 90% production coverage, package metadata, MSRV); then `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` are published to crates.io in that order, and finally a GitHub release is created whose notes list the commits since the previous tag |
 
 `dev` is intentionally not wired to CI. Publishing requires a `CARGO_REGISTRY_TOKEN` repository secret (a
