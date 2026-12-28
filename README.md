@@ -891,8 +891,8 @@ Third-party data: the DICOM dictionary XML files reused from fo-dicom (and the t
 
 | Trigger | What runs |
 |---|---|
-| push / PR to `master` or `main` | `ci.yml`: clippy and tests with default **and** all features, docs and the dictionary check on Linux + Windows; the package-metadata, production-coverage (90% floor) and MSRV (1.100.1) jobs run on Ubuntu. **No publishing.** |
-| push of a `v*` tag | `release.yml`: the tag must equal every publishable crate's version; the release gates run on Ubuntu (`fmt --check`, clippy, tests, docs, gen-dict, 90% production coverage, package metadata, MSRV); then `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` are published to crates.io in that order, and finally a GitHub release is created whose notes list the commits since the previous tag |
+| push / PR to `master` or `main` | `ci.yml`: clippy, tests (default **and** all features), docs and the dictionary check on Linux x64 and Windows; tests (default **and** all features) also on Linux arm64; the package-metadata, production-coverage (90% floor) and MSRV (1.100.1) jobs run on Ubuntu x64. **No publishing.** |
+| push of a `v*` tag | `release.yml`: the tag must equal every publishable crate's version; the release gates run on Ubuntu x64 (`fmt --check`, clippy, tests, docs, gen-dict, 90% production coverage, package metadata, MSRV) and Ubuntu arm64 (tests); then `radicom-dict` → `radicom` → `radicom-json` → `radicom-network` → `radicom-image` are published to crates.io in that order, and finally a GitHub release is created whose notes list the commits since the previous tag |
 
 `dev` is intentionally not wired to CI. Publishing requires a `CARGO_REGISTRY_TOKEN` repository secret (a
 crates.io API token with `publish-new` and `publish-update` scopes); releasing is done by pushing a tag:

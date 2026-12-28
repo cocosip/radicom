@@ -135,6 +135,24 @@ jobs:
           PY
           done
 
+  test-linux-arm64:
+    name: checks before release (linux arm64)
+    if: github.event_name == 'push'
+    needs: verify-tag
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test (default features)
+        run: cargo test --workspace
+
+      - name: Test (all features)
+        run: cargo test --workspace --all-features
+
   msrv:
     name: msrv (1.100.1)
     if: github.event_name == 'push'
@@ -152,12 +170,12 @@ jobs:
 
   publish:
     name: publish to crates.io and write release notes
-    needs: [test, msrv]
+    needs: [test, test-linux-arm64, msrv]
     # A skipped need would skip this job too, which is why workflow_dispatch
     # needs an explicit override; and the checks stay authoritative because
-    # publishing requires both of them to have succeeded. `!cancelled()`
+    # publishing requires all of them to have succeeded. `!cancelled()`
     # replaces `always()` so a cancelled run can never start publishing.
-    if: "!cancelled() && (github.event_name == 'workflow_dispatch' || (needs.test.result == 'success' && needs.msrv.result == 'success'))"
+    if: "!cancelled() && (github.event_name == 'workflow_dispatch' || (needs.test.result == 'success' && needs.test-linux-arm64.result == 'success' && needs.msrv.result == 'success'))"
     runs-on: ubuntu-latest
     # The default token is read-only; writing the GitHub release needs write.
     permissions:
