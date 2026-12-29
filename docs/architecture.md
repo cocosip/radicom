@@ -155,19 +155,21 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   reported.
 - **Zero-unit numerics are type errors.** Reading a `SQ` (or an internal marker) through the numeric
   `FromElement` impls returns an error instead of widening a zero-length unit slice into a silent `0`.
-- **Implicit VR ambiguities are resolved from the dataset.** PS3.6 gives several attributes two VRs:
+- **Implicit VR reads and typed inserts resolve ambiguous VRs from the dataset.**
   `US or SS` (`PixelPaddingValue`, `Smallest/Largest*PixelValue`, …) is `SS` when
   `Pixel Representation (0028,0103)` is 1, and `Pixel Data` is `OW` in every implicit-VR dataset
   (PS3.5 §8.2: `OB` requires an explicit VR). In an explicit-VR dataset Pixel Data is `OB` when
-  encapsulated or when Bits Allocated ≤ 8, otherwise `OW`. Without this a signed padding value reads as
-  `65535` and re-writing it corrupts the dataset.
+  encapsulated or when Bits Allocated ≤ 8, otherwise `OW`. Set Bits Allocated and Pixel Representation
+  before inserting pixel values. `OW` preserves every word of a 32- or 64-bit sample. An explicit
+  `insert_value_with_vr` still uses the caller's VR.
 - **Integers must fit their binary VR.** `insert_value` panics for an out-of-range value (for example
   `70000u32` into `ROWS`, VR `US`); `try_insert_value`/`try_insert_value_with_vr` return a typed
   `Error::Data` instead. Values are never wrapped into the target width.
-- **A private creator reservation is scoped to one Item** (PS3.5 §7.8.1). The reader journals each
-  overwritten `(gggg,00bb)` slot and restores it when the item ends, so an item's creator never leaks
-  into its parent or a sibling, and a sibling never inherits the previous item's creator. An inner item
-  still sees the creators declared by its enclosing item, which is what fo-dicom's reader exposes.
+- **A private creator reservation is scoped to one Item** (PS3.5 §7.8.1). The reader starts
+  each Item with an empty creator table and restores the enclosing table on exit. An unreserved
+  element keeps its raw wire tag on read. Explicit validation rejects a missing or mismatched local
+  creator. `validate_values()` checks VR content and multiplicity recursively without checking
+  reservations or assigning creators, for legacy data imports.
 
 ---
 
@@ -177,13 +179,17 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   multi-byte encodings.
 - Decoded values are always UTF-8.
 - A `SpecificCharacterSet` list with an **empty leading term declares the default repertoire**
-  (PS3.5 §6.1.2.5.4 / CP-965): `\ISO 2022 IR 58` starts in ISO-IR 6 and reaches GBK only through an
+  (PS3.5 §6.1.2.5.4 / CP-965): `\ISO 2022 IR 58` starts in ISO-IR 6 and reaches GB 2312 through an
   `ESC $ ) A` designation; the remaining terms are the alternates an escape may switch into. Writing a
   value with no declared charset (and no parse-time fallback) is an error when the text is non-ASCII,
   because the default repertoire cannot carry it (§7).
-- The encoder never masks a character into `?` while an alternate could encode it: a strict-ASCII first
-  term (ISO-IR 6) only short-circuits when the text is pure 7-bit ASCII, and the designation is emitted
-  after the PN/text delimiter that starts the segment (PS3.5 §6.1.2.5.3).
+- The encoder tries one repertoire per segment, then switches within the segment as needed.
+  It restores the initial G1 repertoire before delimiters and at the end of the value
+  (PS3.5 §6.1.2.5.3). IR 148 uses `ESC - M`. IR 58 writes only the 7,445 assigned GB 2312 cells
+  and accepts GBK extensions on read. A character outside all declared ISO 2022 repertoires becomes `?`.
+  `DicomWriter::validate_text_encoding` checks whether stored strings round-trip, including nested
+  items, without writing a file. Local charset declarations take priority over inherited declarations,
+  which in turn take priority over parse-time fallbacks.
 - **Single-byte `ISO_IR nnn` terms must map to the corresponding ISO-8859-x**, never to a Windows code
   page: `ISO_IR 109/110/126/127/138/144/148` map to `iso-8859-3/4/7/6/8/5/9`. The exception is
   `ISO_IR 166`, which maps to `windows-874` — the WHATWG alias of TIS-620, and a superset of it.
@@ -235,11 +241,12 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
 - A binary numeric/AT value must be a whole number of VR units; a length that is not a multiple of the
   unit is rejected instead of being padded or truncated on write. Reading with
   `ReadOptions::convert_wrong_length_to_un` opts into preserving such a value as `UN` instead (see §7).
-- Every value of Specific Character Set (0008,0005) must be one of the PS3.3 C.12.2 Defined Terms,
+- Every value of Specific Character Set (0008,0005) must be one of the PS3.3 C.12.1.1.2 Defined Terms,
   matched exactly after trimming spaces (`iso_ir 100` is not a term, and `ISO_IR 149` is lenient decode
   only); a zero-length first value means the default repertoire. A set may appear only once in the list
   (`ISO_IR 100` and `ISO 2022 IR 100` are the same set). `ISO_IR 192`, `GB18030` and `GBK` prohibit code
-  extensions and must be the sole value. A multi-valued list uses the ISO 2022 code-extension terms
+  extensions and must be the sole value. Validation and writing reject a lone ISO 2022 term.
+  A multi-valued list uses the ISO 2022 code-extension terms
   (Table C.12-3/C.12-4), its first value must be single-byte (an empty first value means
   `ISO 2022 IR 6`) and multi-byte alternates are allowed only from value 2.
 
@@ -436,9 +443,10 @@ Changing it breaks `radicom-codecs`.
   is `ceil(rows * columns * samples / 8)` bytes — not `rows * ceil(columns / 8)`. Multi-frame 1-bit data
   is continuous across *frames* too (PS3.5 §8.1.1 Note 2): frame `n` starts at bit
   `n * rows * columns * samples` and may begin mid-byte, so `native_frame` re-aligns it and `add_frame`
-  ORs it into the shared byte. Multi-frame Single Bit Secondary Capture uses MSB-first bit order on both
-  read and write (fo-dicom parity); other 1-bit data is LSB-first. A zero-sized frame is an error, not an
-  empty success.
+  clears unused bits before appending to the shared byte. All native 1-bit data, including
+  Multi-frame Single Bit Secondary Capture, uses LSB-first packing. Zero-sized frames are rejected.
+  `DicomFile::normalize_msb_first_pixel_data` explicitly reverses bytes for known legacy input
+  through a lazy buffer view before frame slicing. The SOP Class never triggers this conversion.
 - 4:2:2 frame size follows the standard formula `Rows * Columns * 2 * bytes` (no column rounding); the
   4:2:0 padded-plane model (`2 * ceil(Columns/2) * Rows`) exists only because 4:2:0 is encapsulated-only
   and the renderer uses padded planes.
@@ -529,8 +537,8 @@ Changing it breaks `radicom-codecs`.
   scales the displayed height before rotation; translation/pan still work in output pixels.
 - 1-bit samples are stored values 0/1 and go through the same window/VOI LUT mapping as other monochrome
   data: an explicit window or VOI LUT is honoured (a VOI LUT can map bit 0/1 to arbitrary grey levels),
-  while the automatic 0..1 window still produces black and white. `isMultiFrameSingleBitSecondaryCapture`
-  chooses MSB-first bit order; other 1-bit data is LSB-first.
+  while the automatic 0..1 window still produces black and white.
+  Both rendering paths read native samples LSB-first regardless of SOP Class.
 - `GrayscaleRenderOptions::use_voi_lut` gates *applying* the parsed table (fo-dicom `UseVOILUT`):
   clearing it renders through the window function without discarding `voi_lut`.
 - Stored values must be normalised to the low `bits_stored` bits (drop high-bit padding) **before**
@@ -710,15 +718,18 @@ identical, so command goldens and existing callers are unaffected.
   calling/called AE (peer-asserted, not authenticated). `FileStoreProvider` is the built-in Storage SCP
   that writes each instance as `<sop-instance-uid>.dcm` into a directory. When the instance arrived
   through a bare-dataset spool it is copied verbatim behind a rebuilt preamble/meta group
-  (`DicomFile::save_received`), skipping the parse→encode round trip; this is pass-through only, so a
-  provider that edits or transcodes must use `save_with`. The receive path still writes and re-reads
+  (`DicomFile::save_received`). After file anonymization with nonempty options or explicit bit-order
+  conversion, the received spool stays alive for lazy values and `save_received` uses `save_with`.
+  Providers making direct dataset edits must call `save_with`. The receive path still writes and re-reads
   the spool (three passes); a direct-to-file sink is a separate design.
 - The service-class SCP initiates N-EVENT-REPORT. Without role selection the acceptor is SCP by default;
   the sender is gated by the same SCU-role predicate the receiver validates with, and a report with no
   registered handler is answered `Unrecognized Operation` rather than left unacknowledged.
   A single high-level `send_n_service` N-EVENT-REPORT request negotiates the SCP role for its SOP class
   (the requestor is the SCP for this service); other N-service single requests keep the default
-  requestor role.
+  requestor role. Reuse requires an accepted presentation context and the applicable role for
+  every request. An SCP-only association must be renegotiated for a subsequent SCU operation.
+  Single and mixed N-service requests offer Implicit VR Little Endian as a fallback.
 - **The client reads the socket only while an operation is in flight.** A report the SCP pushes after the
   last response therefore stays unread until the next request or `release()`. Both answer it: an
   operation's read loop dispatches pushed requests, and `release()` first drains whatever already arrived,
@@ -818,8 +829,10 @@ identical, so command goldens and existing callers are unaffected.
 - Native XML (PS3.19) carries `xml:space="preserve"` on the root and never encodes Group Length.
   The root also declares the default namespace `http://dicom.nema.org/PS3.19/models/NativeDICOM`. A
   value carrying a bulk-data URI is written as `<BulkData uri="..."/>` for the PS3.18 F.2.2 VR allow-list
-  (never materialised, never inlined); any other VR holding a URI is a typed error. A PN value may carry
-  at most three `=`-separated groups; a fourth is a typed error.
+  without materialising the bytes. The WADO-RS URI form requires an absolute HTTP(S) URI with
+  a host (PS3.19 A.1.5). The writer checks ports and percent escapes, rejects fragments and preserves
+  the original URI spelling when escaping XML. This validation applies only to Native XML.
+  PN permits at most three `=`-separated groups with up to five `^`-separated components each.
 - A private data element is written as `gggg00ee` with its `privateCreator` attribute; one without a
   creator is an error. A `<Fragment>` has no Native XML representation and is a typed error.
 - PN uses the three groups (Alphabetic / Ideographic / Phonetic).
@@ -845,8 +858,11 @@ identical, so command goldens and existing callers are unaffected.
   any record is created. Type 2 keys
   (PatientName; StudyDescription/AccessionNumber; ContentDescription) are copied when present and written
   zero-length when absent. For SR DOCUMENT, ConceptNameCodeSequence must contain exactly one item,
-  VerificationDateTime is required when VerificationFlag is VERIFIED, and ContentSequence copies all and
-  only the root's HAS CONCEPT MOD items. Key Object Selection Documents use the KEY OBJECT DOC record
+  and ContentSequence copies only the root's HAS CONCEPT MOD items. For VERIFIED reports, the
+  record takes the latest VerificationDateTime from VerifyingObserverSequence (C.17.2, F.5.25).
+  Comparison accounts for explicit UTC offsets and the source TimezoneOffsetFromUTC.
+  Mixing known offsets with unknown local times returns an error before creating records.
+  Key Object Selection Documents use the KEY OBJECT DOC record
   type (F.5.26): InstanceNumber, ContentDate, ContentTime and a single-item ConceptNameCodeSequence are
   required, CompletionFlag/VerificationFlag are not, and ContentSequence again carries only the root's
   HAS CONCEPT MOD items. PRESENTATION copies ContentLabel, ContentDescription and the conditional
@@ -950,7 +966,8 @@ identical, so command goldens and existing callers are unaffected.
 
 ### 12.5 Anonymization (ANON-01)
 
-- The PS3.15 profile is driven by a CSV table whose contents match fo-dicom's DefaultProfile.
+- The PS3.15 profile is driven by a CSV table based on fo-dicom's DefaultProfile.
+  The table also covers Display URI and Dose Calculation Model Name from PS3.15 2026e Table E.1-1.
 - Options are a bitmask (`AnonOptions`): the Basic Profile is the baseline, a single `AnonOption`
   implies it, and for each CSV row the highest enabled column with a non-empty cell wins while the
   first matching row wins (fo-dicom `LoadProfile` + `FirstOrDefault`). `AnonOptions::bit(..)` requests
@@ -959,12 +976,16 @@ identical, so command goldens and existing callers are unaffected.
   `C` clean. `C` is implemented conservatively as removal/blanking (fo-dicom `BlankItem` parity), not
   semantic cleaning: scalars become VR-appropriate dummies, sequences are emptied and UIDs replaced, so
   no original descriptive content survives. Under `RetainLongModifDates` (PS3.15 E.3.6) a `C`/`U` date
-  or time is shifted by a constant offset instead of blanked, so intervals between studies survive; a
-  dummy is always syntactically legal for its VR (`000Y` for AS, a reserved `example.invalid` URL for UR,
+  or time shifts by −3653 days and +3661 seconds. DT and paired DA/TM values carry midnight
+  overflow into the date. Standalone TM values wrap at midnight. A dummy is always
+  syntactically legal for its VR (`000Y` for AS, a reserved `example.invalid` URL for UR,
   `0` for DS/IS). Enabling both RetainLongFullDates and RetainLongModifDates is a typed `Error::Data`
   (PS3.15 E.3.6 mutual exclusion) returned before any modification. When RetainLongFullDates is in
   effect `(0028,0303)` is written as `UNMODIFIED`; when RetainLongModifDates is in effect it is written as
-  `MODIFIED`, including on an options-only run.
+  `MODIFIED`, including on an options-only run. The Basic Profile without either retention option
+  writes `REMOVED` even when the input had a different declaration.
+- Verified SR documents retain anonymous observer items, required content dates and times,
+  and required Type 2 reference sequences.
 - UID replacement must stay consistent **within one anonymizer instance**, otherwise references break.
   `replaced_uids_arc()` returns a shared snapshot (one refcount bump); while a snapshot is held, the next
   anonymize pass detaches it and copies the map once, so hold snapshots briefly and use
@@ -978,10 +999,9 @@ identical, so command goldens and existing callers are unaffected.
   `anonymize_in_place` sets PatientIdentityRemoved `(0012,0062)` = `YES` and DeidentificationMethod
   `(0012,0063)`. An options-only run (`AnonOptions::bit(..)` without the baseline) removes only what its
   columns select, so it writes no declaration — the PHI may still be there.
-  `anonymize_file_in_place` syncs MediaStorageSOPInstanceUID with the anonymized dataset; when the Basic
-  Profile column is in effect it also drops the identifying file-meta entries (source/sending/receiving AE
-  titles, private information), which the writer replaces with radicom's own implementation description on
-  save. An options-only run leaves the file meta untouched.
+  With the Basic Profile, `anonymize_file_in_place` clears the preamble, rebuilds the file meta
+  with the anonymized instance UID and disables verbatim copying of the original received spool.
+  Deferred values remain readable for normal serialization. Options-only runs leave the header alone.
 
 ---
 
@@ -1037,7 +1057,7 @@ Known limitations (recorded so they are not mistaken for conformance):
   rendered.
 - `(7FE0,0001)`/`(7FE0,0002)` extended offset tables are read as plain values and never generated; a
   transcoded dataset drops them rather than carrying stale offsets.
-- ISO 2022 IR 159 (JIS X 0213) is not decoded: a designation for it keeps the text as replacement
+- ISO 2022 IR 159 (JIS X 0212) is not decoded: a designation for it keeps the text as replacement
   characters rather than pretending the bytes are JIS X 0208.
 - The scanner follows file symlinks but skips symlinked directories; a file reachable only through a
   symlinked directory is not indexed.

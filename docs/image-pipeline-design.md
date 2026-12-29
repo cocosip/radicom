@@ -1311,7 +1311,7 @@ need.
    **Status (post-review):** tile stitching is compared against the full render
    (`region_tiles_stitch_into_the_full_render`) in addition to the decoded PNG
    tiles.
-5. **1-bit / planar / 4:2:0:** widths that are not multiples of 8, MSB-first
+5. **1-bit / planar / 4:2:0:** widths that are not multiples of 8, LSB-first
    multi-frame single bit, segmented bands, odd dimensions.
    **Status (post-review):** covered.
 6. **Lifetimes:** render after the source file is dropped and deleted (file

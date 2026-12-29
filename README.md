@@ -213,6 +213,10 @@ as `UN` with its bytes unchanged, so it exports as `InlineBinary` in DICOM JSON/
 the malformed-length check. This covers `AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`,
 `OF`, `OL` and `OV`; it is off by default.
 
+For legacy datasets with missing private creator slots, `dataset.validate_values()?` checks
+values and multiplicities recursively. Use `dataset.validate()?` to check the reservations too.
+A sequence item never borrows a private creator from its parent.
+
 ### Accessing Pixel Data
 
 ```rust
@@ -232,6 +236,11 @@ fn main() -> Result<(), radicom::Error> {
     Ok(())
 }
 ```
+
+Native 1-bit pixels use DICOM LSB-first packing. For a **known MSB-first** legacy source,
+call `file.normalize_msb_first_pixel_data()?` once before reading frames, rendering or saving.
+This converts bytes lazily across frame boundaries. The SOP Class alone cannot identify
+the original bit order. Applying the conversion twice reverses it.
 
 ### Transcoding and Pixel Data VR
 
@@ -440,6 +449,14 @@ let name = file.dataset.get_str(Tag::PATIENT_NAME)?;
 println!("Patient Name: {name}");
 ```
 
+To catch character loss before saving, call
+`radicom::io::writer::DicomWriter::validate_text_encoding(&file.dataset)?`.
+This checks in-memory strings in nested items using the same encoding rules as the writer.
+For example, ISO 2022 IR 58 can read legacy GBK extensions but only writes GB 2312.
+The default writer substitutes `?` for unrepresentable IR 58 characters. If the check fails,
+choose a charset supported by the recipient, such as `ISO_IR 192` for UTF-8, and recheck
+any nested items with their own declarations. Raw byte buffers pass through unchanged.
+
 ### Anonymization
 
 Applies the PS3.15 basic profile by default; no feature flag is required.
@@ -457,6 +474,10 @@ fn main() -> Result<(), radicom::Error> {
     Ok(())
 }
 ```
+
+For received files, `anonymize_file` and `anonymize_file_in_place` disable verbatim spool
+copying whenever options are enabled. `save_received` then serializes the current dataset.
+After direct edits to `file.dataset`, use `save` or `save_with`.
 
 Customize the per-tag outcome (replace patient name/ID) with the builder methods:
 
