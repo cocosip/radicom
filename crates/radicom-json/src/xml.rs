@@ -1,9 +1,9 @@
 //! DICOM XML export (XML-01).
 //!
-//! One-way export to fo-dicom's `NativeDicomModel` shape:
+//! One-way export to fo-dicom's `NativeDicomModel` shape (PS3.19 A.1):
 //!
 //! ```xml
-//! <NativeDicomModel>
+//! <NativeDicomModel xmlns="http://dicom.nema.org/PS3.19/models/NativeDICOM" xml:space="preserve">
 //!   <DicomAttribute tag="00100020" vr="LO" keyword="PatientID">
 //!     <Value number="1">12345</Value>
 //!   </DicomAttribute>
@@ -14,11 +14,14 @@
 //! There is no reader: XML is a debugging/interchange export only. PN expands
 //! to `Alphabetic`/`Ideographic`/`Phonetic` child elements, binary VRs use
 //! `<InlineBinary>` (base64), and sequences nest their items inside the same
-//! `<DicomAttribute>` element. Encapsulated pixel data (a fragment sequence) is
-//! not representable: PS3.19 has no `Fragment` element and allows at most one
-//! `<InlineBinary>` per attribute, so it is a typed error.
+//! `<DicomAttribute>` element. A buffer carrying a bulk-data URI is written as
+//! `<BulkData uri="..."/>` (PS3.19 A.1.5 Table A.1.5-1), gated by the same
+//! PS3.18 F.2.2 VR allow-list as JSON, and its bytes are never materialized.
+//! Encapsulated pixel data (a fragment sequence) is not representable: PS3.19
+//! has no `Fragment` element and allows at most one `<InlineBinary>` per
+//! attribute, so it is a typed error.
 
-use crate::is_binary;
+use crate::{allows_bulk_data_uri, is_binary};
 use base64::Engine as _;
 use radicom::model::dataset::Dataset;
 use radicom::model::element::DicomElement;
@@ -32,8 +35,11 @@ use std::fmt::Write as _;
 pub fn dataset_to_xml(dataset: &Dataset) -> Result<String, Error> {
     let mut out = String::with_capacity(1024 + dataset.len().saturating_mul(128));
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    // PS3.19 A.1.1: white space in text values is significant.
-    out.push_str("<NativeDicomModel xml:space=\"preserve\">\n");
+    // PS3.19 A.1.1: white space in text values is significant; A.1.6: the
+    // Native DICOM Model's default namespace.
+    out.push_str(
+        "<NativeDicomModel xmlns=\"http://dicom.nema.org/PS3.19/models/NativeDICOM\" xml:space=\"preserve\">\n",
+    );
     write_dataset(&mut out, dataset, 1)?;
     out.push_str("</NativeDicomModel>\n");
     Ok(out)
@@ -76,7 +82,10 @@ fn write_element(out: &mut String, element: &DicomElement, depth: usize) -> Resu
     out.push('\n');
 
     let vr = element.vr();
-    if is_binary(vr) {
+    if write_bulk_data(out, element, depth + 1)? {
+        // `<BulkData>` is the attribute's only child, like `<InlineBinary>`
+        // (PS3.19 A.1.5 Table A.1.5-1); the buffer is never materialized.
+    } else if is_binary(vr) {
         write_inline_binary(out, element, depth + 1)?;
     } else if vr == Vr::Sq {
         // an empty sequence element: no items
@@ -126,7 +135,6 @@ fn write_attribute_open(out: &mut String, tag: &Tag, vr: Vr) -> Result<(), Error
 }
 
 fn write_values(out: &mut String, element: &DicomElement, depth: usize) -> Result<(), Error> {
-    reject_bulk_data_uri(element)?;
     let vr = element.vr();
     if vr == Vr::Pn {
         write_person_name(out, element, depth)?;
@@ -157,7 +165,7 @@ fn write_values(out: &mut String, element: &DicomElement, depth: usize) -> Resul
 /// The text of every value component, `\`-joined.
 fn text_form(element: &DicomElement, vr: Vr) -> Result<String, Error> {
     match element.value().as_buffer() {
-        // A byte-backed string VR (e.g. an unloaded BulkDataURI) is text, not a
+        // A byte-backed string VR (parsed from the wire) is text, not a
         // sequence of one-byte units: decode it as a string.
         Some(raw) if vr.is_string() => {
             let bytes = raw.data()?;
@@ -254,6 +262,18 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
     ];
     let mut number = 1;
     for value in text.split('\\') {
+        // PS3.5 6.2.1 allows at most three '='-separated groups; a fourth has
+        // no Native DICOM Model element and would otherwise be dropped
+        // silently (the JSON writer rejects it the same way).
+        let group_count = value.split('=').count();
+        if group_count > 3 {
+            return Err(Error::Data(DataError::Other {
+                message: format!(
+                    "{}: a PN value has at most three '='-separated groups (PS3.5 6.2.1); found {group_count}",
+                    element.tag()
+                ),
+            }));
+        }
         indent(out, depth);
         let _ = writeln!(out, "<PersonName number=\"{number}\">");
         let mut group_iter = value.split('=');
@@ -283,31 +303,35 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
     Ok(())
 }
 
-/// Rejects a value that is only an unloaded `BulkDataURI` reference.
+/// Writes `<BulkData uri="..."/>` when the element's buffer carries a bulk-data
+/// URI (PS3.19 A.1.5 Table A.1.5-1). Returns `false` when the element has no
+/// URI-bearing buffer, letting the normal value path handle it.
 ///
-/// PS3.19 A.1.1 has no URI-reference element, and an unloaded URI buffer reports
-/// a size of 0, so writing it would emit an empty `<DicomAttribute>` and drop
-/// the value without a word. The fragment-sequence branch above takes the same
-/// position: what XML cannot represent is an error, not an empty value. A
-/// carrier that has already been resolved holds its bytes, and those are
-/// written like any other value (the DICOM writer serialises them too), so it
-/// is not an error.
-fn reject_bulk_data_uri(element: &DicomElement) -> Result<(), Error> {
+/// The URI is written whether or not the buffer also holds resolved bytes: a
+/// bulk-uri buffer is never materialized or inlined. Only VRs PS3.18 F.2.2
+/// allows to carry a `BulkDataURI` may appear as `<BulkData>`; any other VR is
+/// a typed error, matching the JSON writer instead of silently dropping the
+/// reference.
+fn write_bulk_data(out: &mut String, element: &DicomElement, depth: usize) -> Result<bool, Error> {
     let Some(buffer) = element.value().as_buffer() else {
-        return Ok(());
+        return Ok(false);
     };
-    if buffer.size() > 0 {
-        return Ok(());
-    }
     let Some(uri) = buffer.bulk_uri() else {
-        return Ok(());
+        return Ok(false);
     };
-    Err(Error::Data(DataError::Other {
-        message: format!(
-            "{} holds a BulkDataURI ({uri}); the Native DICOM Model cannot represent a URI reference — fetch or inline the value first",
-            element.tag()
-        ),
-    }))
+    let vr = element.vr();
+    if !allows_bulk_data_uri(vr) {
+        return Err(Error::Data(DataError::Other {
+            message: format!(
+                "{}: BulkData URI is not permitted for VR {} (PS3.18 F.2.2)",
+                element.tag(),
+                vr.code()
+            ),
+        }));
+    }
+    indent(out, depth);
+    let _ = writeln!(out, "<BulkData uri=\"{}\"/>", escape(uri));
+    Ok(true)
 }
 
 fn write_inline_binary(
@@ -315,7 +339,6 @@ fn write_inline_binary(
     element: &DicomElement,
     depth: usize,
 ) -> Result<(), Error> {
-    reject_bulk_data_uri(element)?;
     let Some(buffer) = element.value().as_buffer() else {
         return Ok(());
     };
@@ -426,7 +449,12 @@ mod tests {
     fn the_document_has_the_native_model_root() {
         let xml = dataset_to_xml(&dataset()).unwrap();
         assert!(xml.starts_with("<?xml"));
-        assert!(xml.contains("<NativeDicomModel xml:space=\"preserve\">"));
+        assert!(
+            xml.contains(
+                "<NativeDicomModel xmlns=\"http://dicom.nema.org/PS3.19/models/NativeDICOM\" xml:space=\"preserve\">"
+            ),
+            "PS3.19 A.1.6 default namespace and A.1.1 xml:space: {xml}"
+        );
         assert!(xml.trim_end().ends_with("</NativeDicomModel>"));
     }
 
@@ -922,59 +950,223 @@ mod tests {
         assert!(!xml.contains("<GivenName>Jan </GivenName>"), "{xml}");
     }
 
+    /// A buffer carrying a URI that must be written without ever reading its
+    /// bytes: `data()` panics so any materializing path fails loudly.
+    #[derive(Debug)]
+    struct NeverMaterializeBulkBuffer;
+
+    impl radicom::model::buffer::ByteBuffer for NeverMaterializeBulkBuffer {
+        fn size(&self) -> u64 {
+            4
+        }
+        fn is_memory(&self) -> bool {
+            false
+        }
+        fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+            panic!("a bulk-uri buffer must not be materialized");
+        }
+        fn bulk_uri(&self) -> Option<&str> {
+            Some("http://example/bulk")
+        }
+    }
+
+    fn bulk_uri_dataset(vr: Vr, buffer: Arc<dyn radicom::model::buffer::ByteBuffer>) -> Dataset {
+        let mut ds = Dataset::new();
+        // insert-time validation may read the bytes; the writer must not.
+        ds.set_validation(false);
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::new(0x7776, 0x0010),
+            vr,
+            buffer,
+        )));
+        ds
+    }
+
     #[test]
-    fn a_bulk_data_uri_is_an_error_rather_than_an_empty_attribute() {
-        // An unloaded BulkDataURI buffer reports size 0, so writing it used to
-        // emit an empty <DicomAttribute> and silently drop the value.
+    fn a_bulk_data_uri_is_a_bulk_data_element_with_an_escaped_uri() {
+        // PS3.19 A.1.5 Table A.1.5-1: BulkData is a child of DicomAttribute
+        // carrying a URI, not a <Value> or <InlineBinary>.
         let mut ds = Dataset::new();
         ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
             Tag::PIXEL_DATA,
             Vr::Ob,
             Arc::new(radicom::model::buffer::BulkDataUri::new(
-                "http://example/ob",
+                "http://example/ob?a=1&b=\"x\"<y>",
             )),
         )));
-        let error = dataset_to_xml(&ds).expect_err("a URI reference has no XML form");
+        let xml = dataset_to_xml(&ds).unwrap();
         assert!(
-            error.to_string().contains("BulkDataURI"),
-            "the error names the carrier: {error}"
+            xml.contains("<BulkData uri=\"http://example/ob?a=1&amp;b=&quot;x&quot;&lt;y&gt;\"/>"),
+            "the URI is XML-escaped: {xml}"
         );
+        assert!(!xml.contains("<InlineBinary>"), "{xml}");
+        assert!(!xml.contains("<Value"), "{xml}");
+        // the escaped attribute must still parse as well-formed XML
+        use quick_xml::events::Event;
+        use quick_xml::Reader;
+        let mut reader = Reader::from_str(&xml);
+        loop {
+            if matches!(reader.read_event().expect("well-formed XML"), Event::Eof) {
+                break;
+            }
+        }
     }
 
     #[test]
-    fn a_resolved_bulk_data_uri_is_inlined_like_any_other_value() {
-        // A carrier that already holds its bytes is a value XML can represent;
-        // the DICOM writer serialises it too, so only the unloaded carrier is
-        // an error.
-        let mut ds = Dataset::new();
-        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
-            Tag::PIXEL_DATA,
-            Vr::Ob,
-            Arc::new(radicom::model::buffer::BulkDataUri::with_data(
-                "http://example/ob",
-                vec![0x01u8, 0x02, 0x03],
-            )),
-        )));
-        let xml = dataset_to_xml(&ds).unwrap();
-        assert!(xml.contains("<InlineBinary>AQID</InlineBinary>"), "{xml}");
+    fn bulk_uri_buffers_are_never_materialized_for_binary_or_text_vrs() {
+        for vr in [Vr::Ob, Vr::Ds] {
+            let ds = bulk_uri_dataset(vr, Arc::new(NeverMaterializeBulkBuffer));
+            let xml = dataset_to_xml(&ds).unwrap();
+            assert!(
+                xml.contains("<BulkData uri=\"http://example/bulk\"/>"),
+                "{vr:?}: {xml}"
+            );
+            assert!(!xml.contains("<InlineBinary>"), "{vr:?}: {xml}");
+            assert!(!xml.contains("<Value"), "{vr:?}: {xml}");
+        }
     }
 
     #[test]
-    fn a_resolved_bulk_data_uri_is_text_for_a_string_vr() {
-        // A BulkDataURI is legal for DS (PS3.18 F.2.2) and renders through the
-        // text path, not <InlineBinary>; a resolved carrier must export there
-        // too, or only the binary path would be covered.
-        let mut ds = Dataset::new();
-        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
-            Tag::new(0x0018, 0x0050),
+    fn every_vr_allowed_a_bulk_data_uri_writes_bulk_data() {
+        // PS3.18 F.2.2 allow-list, identical to the JSON writer's.
+        let allowed = [
             Vr::Ds,
-            Arc::new(radicom::model::buffer::BulkDataUri::with_data(
-                "http://example/ds",
-                b"12.5".to_vec(),
+            Vr::Fl,
+            Vr::Fd,
+            Vr::Is,
+            Vr::Lt,
+            Vr::Ob,
+            Vr::Od,
+            Vr::Of,
+            Vr::Ol,
+            Vr::Ov,
+            Vr::Ow,
+            Vr::Sl,
+            Vr::Ss,
+            Vr::St,
+            Vr::Sv,
+            Vr::Uc,
+            Vr::Ul,
+            Vr::Un,
+            Vr::Us,
+            Vr::Ut,
+            Vr::Uv,
+        ];
+        for vr in allowed {
+            let ds = bulk_uri_dataset(
+                vr,
+                Arc::new(radicom::model::buffer::BulkDataUri::new("http://example/x")),
+            );
+            let xml = dataset_to_xml(&ds).unwrap();
+            assert!(
+                xml.contains("<BulkData uri=\"http://example/x\"/>"),
+                "{vr:?}: {xml}"
+            );
+            assert!(!xml.contains("<InlineBinary>"), "{vr:?}: {xml}");
+            assert!(!xml.contains("<Value"), "{vr:?}: {xml}");
+        }
+    }
+
+    #[test]
+    fn a_bulk_data_uri_on_any_other_vr_is_a_typed_error() {
+        // The 13 standard VRs outside PS3.18 F.2.2's BulkDataURI allow-list.
+        let disallowed = [
+            Vr::Ae,
+            Vr::As,
+            Vr::At,
+            Vr::Cs,
+            Vr::Da,
+            Vr::Dt,
+            Vr::Lo,
+            Vr::Pn,
+            Vr::Sh,
+            Vr::Sq,
+            Vr::Tm,
+            Vr::Ui,
+            Vr::Ur,
+        ];
+        for vr in disallowed {
+            let ds = bulk_uri_dataset(vr, Arc::new(NeverMaterializeBulkBuffer));
+            let error = dataset_to_xml(&ds)
+                .expect_err("BulkData is not permitted for this VR by PS3.18 F.2.2");
+            assert!(
+                matches!(error, Error::Data(DataError::Other { .. })),
+                "{vr:?}: not a typed DataError: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("BulkData") && message.contains("F.2.2"),
+                "{vr:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_bulk_data_uri_is_still_a_bulk_data_reference() {
+        // A carrier that also holds a fallback still stands for its URI: write
+        // <BulkData> and never inline the fallback bytes (for text VRs either).
+        for (tag, vr, bytes) in [
+            (Tag::PIXEL_DATA, Vr::Ob, vec![0x01u8, 0x02, 0x03]),
+            (Tag::new(0x0018, 0x0050), Vr::Ds, b"12.5".to_vec()),
+        ] {
+            let mut ds = Dataset::new();
+            ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+                tag,
+                vr,
+                Arc::new(radicom::model::buffer::BulkDataUri::with_data(
+                    "http://example/x",
+                    bytes,
+                )),
+            )));
+            let xml = dataset_to_xml(&ds).unwrap();
+            assert!(
+                xml.contains("<BulkData uri=\"http://example/x\"/>"),
+                "{vr:?}: {xml}"
+            );
+            assert!(!xml.contains("<InlineBinary>"), "{vr:?}: {xml}");
+            assert!(!xml.contains("<Value"), "{vr:?}: {xml}");
+        }
+    }
+
+    #[test]
+    fn a_person_name_with_more_than_three_groups_is_an_error_not_a_truncation() {
+        // PS3.5 6.2.1 allows three '='-separated groups; a fourth used to be
+        // dropped silently. The JSON writer rejects it; XML must too.
+        for text in ["A^B=C^D=E^F=G^H", "A=B=C=", "Doe^John\\Roe^Jane=A=B=C"] {
+            let mut ds = Dataset::new();
+            ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, text);
+            let error = dataset_to_xml(&ds).expect_err("a fourth PN group is not representable");
+            assert!(
+                matches!(error, Error::Data(DataError::Other { .. })),
+                "{text}: not a typed DataError: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("0010,0010") && message.contains("three"),
+                "{text}: {message}"
+            );
+        }
+        // byte-backed PN goes through the same group check
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PATIENT_NAME,
+            Vr::Pn,
+            Arc::new(radicom::model::buffer::MemoryBuffer::from(
+                b"Doe^John\\Roe^Jane=A=B=C".to_vec(),
             )),
         )));
+        let error = dataset_to_xml(&ds).expect_err("byte-backed PN overflow is rejected too");
+        assert!(error.to_string().contains("three"), "{error}");
+    }
+
+    #[test]
+    fn three_person_name_groups_are_still_accepted() {
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^John=Do^J=Phon");
         let xml = dataset_to_xml(&ds).unwrap();
-        assert!(xml.contains("<Value number=\"1\">12.5</Value>"), "{xml}");
+        assert!(xml.contains("<Alphabetic>"), "{xml}");
+        assert!(xml.contains("<Ideographic>"), "{xml}");
+        assert!(xml.contains("<Phonetic>"), "{xml}");
     }
 
     #[test]

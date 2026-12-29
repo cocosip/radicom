@@ -560,7 +560,8 @@ pub(crate) fn is_binary(vr: Vr) -> bool {
 
 /// VRs for which PS3.18 F.2.2 permits a `BulkDataURI` carrier: DS, FL, FD,
 /// IS, LT, OB, OD, OF, OL, OV, OW, SL, SS, ST, SV, UC, UL, UN, US, UT, UV.
-fn allows_bulk_data_uri(vr: Vr) -> bool {
+/// Shared by the JSON and Native XML writers so both gate `<BulkData>` the same.
+pub(crate) fn allows_bulk_data_uri(vr: Vr) -> bool {
     matches!(
         vr,
         Vr::Ds
