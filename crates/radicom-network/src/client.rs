@@ -324,8 +324,9 @@ impl DicomClient {
         NetworkError::Reject {.. }
         | NetworkError::SopClassNotSupported {.. }
         | NetworkError::ScuRoleNotNegotiated {.. }
-                // a callback error is the caller's business error: the batch
-                // may continue on the same association
+                // a callback error is the caller's business error; the batch
+                // drained its remaining responses, so the association is still
+                // synchronized and usable
                 | NetworkError::Callback(_) => {}
                 // PS3.7 Table 9.3-4 / Annex C: a response without Status cannot
                 // be interpreted, but its command set (and any dataset it
@@ -936,8 +937,23 @@ impl DicomClient {
             None => crate::association::transfer_syntax::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
         };
         let context = PresentationContext::new(1, sop_class.clone(), vec![proposed]);
+        // N-EVENT-REPORT is initiated by the service-class SCP (PS3.7 §10.1), so
+        // this side acts as SCP and must propose that role; other N-services
+        // keep the default requestor role. Without an explicit SCP grant the
+        // peer rejects the request and aborts the association.
+        let roles = if request.field == crate::dimse::CommandField::NEventReportRq {
+            vec![crate::pdu::RoleSelection {
+                sop_class: sop_class.clone(),
+                scu_role: false,
+                scp_role: true,
+            }]
+        } else {
+            Vec::new()
+        };
         let (context_id, response) = {
-            let association = self.ensure_association(vec![context]).await?;
+            let association = self
+                .ensure_association_with_roles(vec![context], roles)
+                .await?;
             let context_id = association
                 .contexts()
                 .pick(&sop_class, "")
@@ -1222,14 +1238,22 @@ fn covers(association: &Association, wanted: &[PresentationContext]) -> bool {
 
 /// True when the open association granted every role in `wanted`.
 ///
-/// An association that negotiated no roles at all covers nothing here: the
-/// C-GET storage SCP role must be granted explicitly (PS3.7 §7.4).
+/// A wanted role is covered when the granted roles for the same SOP class grant
+/// each requested bit (an SCU+SCP grant covers an SCP-only request, but not the
+/// reverse). An association that negotiated no roles at all covers nothing
+/// here: the C-GET storage SCP role must be granted explicitly (PS3.7 §7.4).
 fn covers_roles(association: &Association, wanted: &[crate::pdu::RoleSelection]) -> bool {
     wanted.iter().all(|role| {
         association
             .contexts()
             .find_abstract(&role.sop_class)
-            .is_some_and(|context| context.roles.iter().any(|granted| granted == role))
+            .is_some_and(|context| {
+                context.roles.iter().any(|granted| {
+                    granted.sop_class == role.sop_class
+                        && (granted.scu_role || !role.scu_role)
+                        && (granted.scp_role || !role.scp_role)
+                })
+            })
     })
 }
 
@@ -1840,6 +1864,412 @@ mod tests {
         invalid.sop_class_uid = Some(sop_class::VERIFICATION.to_string());
         let error = mixed_contexts(&[crate::batch::DicomRequest::from(invalid)]).unwrap_err();
         assert!(error.to_string().contains("non-N command field"));
+    }
+
+    struct RoleProvider;
+
+    #[async_trait::async_trait]
+    impl ServiceProvider for RoleProvider {
+        fn supported_sop_classes(&self) -> Vec<String> {
+            vec![sop_class::STORAGE_COMMITMENT_PUSH.to_string()]
+        }
+
+        async fn on_n_get(
+            &self,
+            request: &crate::nservice::NServiceRequest,
+        ) -> Result<crate::nservice::NServiceResponse> {
+            Ok(crate::nservice::NServiceResponse::success(request, None))
+        }
+    }
+
+    fn commitment_context() -> PresentationContext {
+        PresentationContext::new(
+            1,
+            sop_class::STORAGE_COMMITMENT_PUSH,
+            vec![crate::association::transfer_syntax::EXPLICIT_VR_LITTLE_ENDIAN.to_string()],
+        )
+    }
+
+    async fn role_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<Result<()>>) {
+        let server = DicomServer::bind(
+            "127.0.0.1:0",
+            Arc::new(RoleProvider),
+            ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let handle = tokio::spawn(async move { server.accept_one().await });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn a_granted_role_superset_covers_a_smaller_wanted_role_without_reopening() {
+        let (addr, handle) = role_server().await;
+        let class = sop_class::STORAGE_COMMITMENT_PUSH;
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        // the peer grants both roles because both were proposed
+        client.options.connection.role_selections = vec![crate::pdu::RoleSelection {
+            sop_class: class.to_string(),
+            scu_role: true,
+            scp_role: true,
+        }];
+        let contexts = vec![commitment_context()];
+        client
+            .ensure_association_with_roles(contexts.clone(), Vec::new())
+            .await
+            .unwrap();
+        assert!(assoc_granted(&client, class, true, true));
+        let first = client.association().unwrap() as *const Association;
+
+        let wanted = vec![crate::pdu::RoleSelection {
+            sop_class: class.to_string(),
+            scu_role: false,
+            scp_role: true,
+        }];
+        client
+            .ensure_association_with_roles(contexts, wanted)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.association().unwrap() as *const Association,
+            first,
+            "a granted SCU+SCP role covers an SCP-only request; no reopen"
+        );
+        assert!(covers_roles(
+            client.association().unwrap(),
+            &[crate::pdu::RoleSelection {
+                sop_class: class.to_string(),
+                scu_role: false,
+                scp_role: true,
+            }]
+        ));
+        client.release().await;
+        handle.await.unwrap().unwrap();
+    }
+
+    fn assoc_granted(client: &DicomClient, class: &str, scu: bool, scp: bool) -> bool {
+        client
+            .association()
+            .unwrap()
+            .contexts()
+            .all()
+            .iter()
+            .filter(|context| context.abstract_syntax == class)
+            .any(|context| {
+                context
+                    .roles
+                    .iter()
+                    .any(|role| role.scu_role == scu && role.scp_role == scp)
+            })
+    }
+
+    #[tokio::test]
+    async fn a_granted_scp_only_role_does_not_cover_a_wanted_scu_role() {
+        let (addr, handle) = role_server().await;
+        let class = sop_class::STORAGE_COMMITMENT_PUSH;
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        client.options.connection.role_selections = vec![crate::pdu::RoleSelection {
+            sop_class: class.to_string(),
+            scu_role: false,
+            scp_role: true,
+        }];
+        client
+            .ensure_association_with_roles(vec![commitment_context()], Vec::new())
+            .await
+            .unwrap();
+        let association = client.association().unwrap();
+        assert!(assoc_granted(&client, class, false, true));
+        assert!(covers_roles(
+            association,
+            &[crate::pdu::RoleSelection {
+                sop_class: class.to_string(),
+                scu_role: false,
+                scp_role: true,
+            }]
+        ));
+        assert!(
+            !covers_roles(
+                association,
+                &[crate::pdu::RoleSelection {
+                    sop_class: class.to_string(),
+                    scu_role: true,
+                    scp_role: false,
+                }]
+            ),
+            "an SCP-only grant does not cover an SCU-only request"
+        );
+        assert!(!covers_roles(
+            association,
+            &[crate::pdu::RoleSelection {
+                sop_class: class.to_string(),
+                scu_role: true,
+                scp_role: true,
+            }]
+        ));
+        client.release().await;
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn requested_roles_are_merged_with_configured_roles_as_a_union() {
+        let (addr, handle) = role_server().await;
+        let class = sop_class::STORAGE_COMMITMENT_PUSH;
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        client.options.connection.role_selections = vec![crate::pdu::RoleSelection {
+            sop_class: class.to_string(),
+            scu_role: true,
+            scp_role: false,
+        }];
+        client
+            .ensure_association_with_roles(
+                vec![commitment_context()],
+                vec![crate::pdu::RoleSelection {
+                    sop_class: class.to_string(),
+                    scu_role: false,
+                    scp_role: true,
+                }],
+            )
+            .await
+            .unwrap();
+        let roles: Vec<_> = client
+            .association()
+            .unwrap()
+            .contexts()
+            .all()
+            .iter()
+            .filter(|context| context.abstract_syntax == class)
+            .flat_map(|context| context.roles.iter().cloned())
+            .collect();
+        assert_eq!(
+            roles,
+            vec![crate::pdu::RoleSelection {
+                sop_class: class.to_string(),
+                scu_role: true,
+                scp_role: true,
+            }],
+            "configured and requested roles merge into one union proposal"
+        );
+        client.release().await;
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn high_level_client_sends_n_event_report_with_the_scp_role() {
+        struct EventProvider {
+            events: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl ServiceProvider for EventProvider {
+            fn supported_sop_classes(&self) -> Vec<String> {
+                vec![PRINTER_SOP_CLASS.to_string()]
+            }
+
+            async fn on_n_event_report(
+                &self,
+                request: &crate::nservice::NServiceRequest,
+            ) -> Result<crate::nservice::NServiceResponse> {
+                self.events
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(request.event_type_id, Some(1));
+                Ok(crate::nservice::NServiceResponse::success(request, None))
+            }
+        }
+
+        let events = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = DicomServer::bind(
+            "127.0.0.1:0",
+            Arc::new(EventProvider {
+                events: events.clone(),
+            }),
+            ServerOptions::default(),
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let handle = tokio::spawn(async move { server.accept_one().await });
+
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        let mut event =
+            crate::nservice::NServiceRequest::new(crate::dimse::CommandField::NEventReportRq, 0);
+        event.sop_class_uid = Some(PRINTER_SOP_CLASS.to_string());
+        event.sop_instance_uid = Some("1.2.3.4".to_string());
+        event.event_type_id = Some(1);
+        let response = client
+            .send_n_service(&event)
+            .await
+            .expect("an N-EVENT-REPORT needs the SCP role and must not be aborted");
+        assert_eq!(response.field, crate::dimse::CommandField::NEventReportRsp);
+        assert_eq!(response.status, crate::dimse::status::SUCCESS);
+        assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            assoc_granted(&client, PRINTER_SOP_CLASS, false, true),
+            "the accept granted this side the SCP role"
+        );
+        let first = client.association().unwrap() as *const Association;
+
+        // the association is still alive and serves the next request
+        let second = client
+            .send_n_service(&event)
+            .await
+            .expect("the association was not aborted");
+        assert_eq!(second.status, crate::dimse::status::SUCCESS);
+        assert_eq!(events.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            client.association().unwrap() as *const Association,
+            first,
+            "the second request reuses the same association"
+        );
+
+        client.release().await;
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_mixed_batch_callback_error_drains_responses_and_keeps_the_association() {
+        let server = DicomServer::bind(
+            "127.0.0.1:0",
+            Arc::new(VerificationProvider),
+            ServerOptions {
+                async_operations: crate::pdu::AsyncOperations {
+                    invoked: 2,
+                    performed: 2,
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.local_addr();
+        let handle = tokio::spawn(async move { server.accept_one().await });
+        let mut client =
+            DicomClient::new("SCU", "SCP", addr.to_string()).with_options(DicomClientOptions {
+                connection: ClientOptions {
+                    async_operations: crate::pdu::AsyncOperations {
+                        invoked: 2,
+                        performed: 2,
+                    },
+                    request_timeout: Some(Duration::from_secs(2)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let echo = || {
+            crate::batch::DicomRequest::Echo(CEchoRequest {
+                message_id: 0,
+                affected_sop_class_uid: sop_class::VERIFICATION.to_string(),
+            })
+        };
+        let mut calls = 0usize;
+        let error = client
+            .send_requests(vec![echo(), echo()], |_| {
+                calls += 1;
+                Err(std::io::Error::other("callback rejected the first event"))
+            })
+            .await
+            .expect_err("the first callback error is returned after the batch drains");
+        assert!(matches!(error, NetworkError::Callback(_)), "{error:?}");
+        assert_eq!(
+            calls, 1,
+            "the callback is not invoked after its first error"
+        );
+        let after_error = client
+            .association()
+            .expect("a callback error is not a transport failure")
+            as *const Association;
+
+        // If the remaining responses had been left in the stream, this batch
+        // would read one as an unexpected message ID and fail the protocol.
+        let mut seen = 0usize;
+        client
+            .send_requests(vec![echo()], |event| {
+                assert!(event.is_final);
+                seen += 1;
+                Ok(())
+            })
+            .await
+            .expect("the association is synchronized and usable after draining");
+        assert_eq!(seen, 1);
+        assert_eq!(
+            client.association().unwrap() as *const Association,
+            after_error,
+            "the subsequent request reuses the same association"
+        );
+
+        client.release().await;
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_streaming_callback_error_drains_responses_and_keeps_the_association() {
+        struct Multi;
+        #[async_trait::async_trait]
+        impl ServiceProvider for Multi {
+            fn supported_sop_classes(&self) -> Vec<String> {
+                vec![sop_class::STUDY_ROOT_QR_FIND.into()]
+            }
+
+            fn on_c_find<'a>(
+                &'a self,
+                request: &'a CFindRequest,
+            ) -> futures::stream::BoxStream<'a, Result<CFindResponse>> {
+                let mut item = radicom::Dataset::new();
+                item.insert_str(
+                    radicom::model::tag::Tag::STUDY_INSTANCE_UID,
+                    radicom::model::vr::Vr::Ui,
+                    "1.2.3",
+                );
+                Box::pin(futures::stream::iter([
+                    Ok(CFindResponse::pending(request, item.clone())),
+                    Ok(CFindResponse::pending(request, item)),
+                    Ok(CFindResponse::success(request, 2)),
+                ]))
+            }
+        }
+        let server = DicomServer::bind("127.0.0.1:0", Arc::new(Multi), ServerOptions::default())
+            .await
+            .unwrap();
+        let addr = server.local_addr();
+        let handle = tokio::spawn(async move { server.accept_one().await });
+
+        let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
+        let context = crate::pdu::PresentationContext::new(
+            1,
+            sop_class::STUDY_ROOT_QR_FIND,
+            vec![crate::association::transfer_syntax::IMPLICIT_VR_LITTLE_ENDIAN.to_string()],
+        );
+        let request = CFindRequest::study_query(0);
+        let mut calls = 0usize;
+        let error = client
+            .ensure_association(vec![context.clone()])
+            .await
+            .unwrap()
+            .send_c_find_stream(&request, |_| {
+                calls += 1;
+                Err(std::io::Error::other("callback rejected the first event"))
+            })
+            .await
+            .expect_err("the first callback error is returned after draining");
+        assert!(matches!(error, NetworkError::Callback(_)), "{error:?}");
+        assert_eq!(
+            calls, 1,
+            "the callback is not invoked after its first error"
+        );
+        let first = client.association().unwrap() as *const Association;
+
+        // All pending and terminal responses were consumed; a second request
+        // on the same association works without protocol desynchronization.
+        let association = client.ensure_association(vec![context]).await.unwrap();
+        let responses = association
+            .send_c_find(&request)
+            .await
+            .expect("the association is synchronized and usable after draining");
+        assert_eq!(responses.len(), 3);
+        assert_eq!(client.association().unwrap() as *const Association, first);
+
+        client.release().await;
+        handle.await.unwrap().unwrap();
     }
 
     #[tokio::test]

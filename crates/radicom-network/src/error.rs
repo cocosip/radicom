@@ -184,11 +184,13 @@ pub enum NetworkError {
         /// `(0000,0120) Message ID Being Responded To`.
         message_id: u16,
     },
-    /// A user callback (the batch response handler) returned an error.
+    /// A user callback returned an error.
     ///
-    /// This is the caller's business error, not a transport failure: the
-    /// association stays usable, so a handler can reject one response and keep
-    /// consuming the batch.
+    /// This is the caller's business error, not a transport failure: the batch
+    /// and single-request streaming APIs stop invoking the callback for the
+    /// rest of that request, drain the remaining responses so the association
+    /// stays synchronized and usable, and return the first callback error once
+    /// the request completes.
     #[error("response callback failed: {0}")]
     Callback(String),
     /// The peer broke DIMSE by sending a response where a request belongs.
@@ -270,7 +272,8 @@ impl NetworkError {
     /// Wraps an application response-callback error.
     ///
     /// The callback is the caller's own code: its failure is not a protocol
-    /// fault, so the association stays usable (see [`Self::Callback`]).
+    /// fault, so the association stays usable; the batch still drains the
+    /// remaining responses before returning this (see [`Self::Callback`]).
     pub fn callback(error: std::io::Error) -> Self {
         NetworkError::Callback(error.to_string())
     }

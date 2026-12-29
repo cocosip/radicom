@@ -899,6 +899,9 @@ impl Association {
         let mut cancellation_receiver = cancellation.as_ref().map(|handle| handle.subscribe());
         let mut active = std::collections::HashMap::new();
         let mut cancel_sent = std::collections::HashSet::new();
+        // The first user-callback failure is reported after the batch has
+        // drained; later events no longer call back (H11).
+        let mut callback_error: Option<NetworkError> = None;
 
         let result = async {
             while next < requests.len() || !inflight.is_empty() {
@@ -1001,6 +1004,7 @@ impl Association {
                                             None,
                                             &mut inflight,
                                             &mut on_response,
+                                            &mut callback_error,
                                         )?;
                                     } else {
                                         datasets.entry(unit.context_id).or_default().push_back(
@@ -1046,6 +1050,7 @@ impl Association {
                                                 Some(dataset),
                                                 &mut inflight,
                                                 &mut on_response,
+                                                &mut callback_error,
                                             )?;
                                         }
                                         MixedDataset::ReverseStore { command } => {
@@ -1085,7 +1090,15 @@ impl Association {
         for id in inflight.keys().copied().chain(reserved_ids.iter().copied()) {
             self.pending.remove(id);
         }
-        result
+        // A transport or protocol failure during the drain supersedes the
+        // callback error: it decides whether the association is still usable.
+        match result {
+            Ok(()) => match callback_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     async fn send_mixed_request(
@@ -1410,6 +1423,7 @@ impl Association {
         dataset: Option<radicom::model::dataset::Dataset>,
         inflight: &mut std::collections::HashMap<u16, MixedPending>,
         on_response: &mut F,
+        callback_error: &mut Option<NetworkError>,
     ) -> Result<()>
     where
         F: FnMut(crate::batch::DicomResponseEvent) -> std::io::Result<()>,
@@ -1493,13 +1507,16 @@ impl Association {
                 "mixed C-STORE response did not echo the requested SOP Instance UID",
             ));
         }
-        on_response(crate::batch::DicomResponseEvent {
-            request_index: pending.request_index,
-            message_id: pending.message_id,
-            response,
-            is_final,
-        })
-        .map_err(NetworkError::callback)?;
+        if callback_error.is_none() {
+            if let Err(error) = on_response(crate::batch::DicomResponseEvent {
+                request_index: pending.request_index,
+                message_id: pending.message_id,
+                response,
+                is_final,
+            }) {
+                *callback_error = Some(NetworkError::callback(error));
+            }
+        }
         if is_final {
             inflight.remove(&pending.message_id);
             pending_table.remove(pending.message_id);
@@ -2231,6 +2248,10 @@ impl Association {
     }
 
     /// Runs a C-FIND, handing each response to `on_response` as it arrives.
+    ///
+    /// If `on_response` returns an error, later responses of this request are
+    /// drained without invoking it; the first callback error is returned after
+    /// the terminal response and the association stays usable.
     pub async fn send_c_find_stream<F>(
         &mut self,
         request: &crate::cfind::CFindRequest,
@@ -2258,6 +2279,7 @@ impl Association {
         self.pending.insert(message_id);
 
         // the Identifier of a Pending response follows its command
+        let mut callback_error: Option<NetworkError> = None;
         let result = async {
             let mut awaiting_command: Option<(u8, Command)> = None;
             loop {
@@ -2302,7 +2324,12 @@ impl Association {
                                             &command, None,
                                         )?;
                                         let terminal = !response.is_pending();
-                                        on_response(response).map_err(NetworkError::callback)?;
+                                        if callback_error.is_none() {
+                                            if let Err(error) = on_response(response) {
+                                                callback_error =
+                                                    Some(NetworkError::callback(error));
+                                            }
+                                        }
                                         if terminal {
                                             return Ok(());
                                         }
@@ -2334,7 +2361,11 @@ impl Association {
                                         Some(identifier),
                                     )?;
                                     let terminal = !response.is_pending();
-                                    on_response(response).map_err(NetworkError::callback)?;
+                                    if callback_error.is_none() {
+                                        if let Err(error) = on_response(response) {
+                                            callback_error = Some(NetworkError::callback(error));
+                                        }
+                                    }
                                     if terminal {
                                         return Ok(());
                                     }
@@ -2365,7 +2396,13 @@ impl Association {
         }
         .await;
         self.pending.remove(message_id);
-        result
+        match result {
+            Ok(()) => match callback_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     /// Runs a C-MOVE and collects every progress plus the terminal response.
@@ -2383,6 +2420,10 @@ impl Association {
     }
 
     /// Runs a C-MOVE, handing each response to `on_response` as it arrives.
+    ///
+    /// If `on_response` returns an error, later responses of this request are
+    /// drained without invoking it; the first callback error is returned after
+    /// the terminal response and the association stays usable.
     ///
     /// Instances travel on the SCP's outbound association; a terminal response
     /// may carry the Failed SOP Instance UID List Identifier.
@@ -2412,6 +2453,7 @@ impl Association {
         write_pdata_batch(&mut self.stream, pdus).await?;
         self.pending.insert(message_id);
 
+        let mut callback_error: Option<NetworkError> = None;
         let result = async {
             let mut awaiting_identifier: Option<crate::cmove::CMoveResponse> = None;
             loop {
@@ -2441,7 +2483,11 @@ impl Association {
                                 response.set_identifier(
                                     &self.decode_response_body(&unit, &syntax).await?,
                                 );
-                                on_response(response).map_err(NetworkError::callback)?;
+                                if callback_error.is_none() {
+                                    if let Err(error) = on_response(response) {
+                                        callback_error = Some(NetworkError::callback(error));
+                                    }
+                                }
                                 return Ok(());
                             }
                             let command = command_from_bytes(&unit.bytes)?;
@@ -2465,7 +2511,11 @@ impl Association {
                                 awaiting_identifier = Some(response);
                                 continue;
                             }
-                            on_response(response).map_err(NetworkError::callback)?;
+                            if callback_error.is_none() {
+                                if let Err(error) = on_response(response) {
+                                    callback_error = Some(NetworkError::callback(error));
+                                }
+                            }
                             if terminal {
                                 return Ok(());
                             }
@@ -2494,7 +2544,13 @@ impl Association {
         }
         .await;
         self.pending.remove(message_id);
-        result
+        match result {
+            Ok(()) => match callback_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     /// Runs a C-GET, collecting every response.
@@ -2515,6 +2571,10 @@ impl Association {
     }
 
     /// Runs a C-GET, handing each response to `on_response` as it arrives.
+    ///
+    /// If `on_response` returns an error, later responses of this request are
+    /// drained without invoking it; the first callback error is returned after
+    /// the terminal response and the association stays usable.
     pub async fn send_c_get_stream<F>(
         &mut self,
         request: &crate::cget::CGetRequest,
@@ -2545,6 +2605,7 @@ impl Association {
         self.pending.insert(message_id);
 
         // a reverse C-STORE request awaiting its dataset
+        let mut callback_error: Option<NetworkError> = None;
         let result = async {
             let mut awaiting_store: Option<(u8, Command)> = None;
             let mut awaiting_identifier: Option<crate::cget::CGetResponse> = None;
@@ -2632,8 +2693,12 @@ impl Association {
                                                 awaiting_identifier = Some(response);
                                                 continue;
                                             }
-                                            on_response(response)
-                                                .map_err(NetworkError::callback)?;
+                                            if callback_error.is_none() {
+                                                if let Err(error) = on_response(response) {
+                                                    callback_error =
+                                                        Some(NetworkError::callback(error));
+                                                }
+                                            }
                                             if terminal {
                                                 return Ok(());
                                             }
@@ -2652,7 +2717,12 @@ impl Association {
                                         response.set_identifier(
                                             &self.decode_response_body(&unit, &syntax).await?,
                                         );
-                                        on_response(response).map_err(NetworkError::callback)?;
+                                        if callback_error.is_none() {
+                                            if let Err(error) = on_response(response) {
+                                                callback_error =
+                                                    Some(NetworkError::callback(error));
+                                            }
+                                        }
                                         return Ok(());
                                     }
                                     let (store_context_id, store) =
@@ -2782,7 +2852,13 @@ impl Association {
         }
         .await;
         self.pending.remove(message_id);
-        result
+        match result {
+            Ok(()) => match callback_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     /// Reads PDUs until the response for `message_id` arrives.
@@ -3402,6 +3478,7 @@ mod mixed_response_tests {
     ) -> NetworkError {
         let mut table = crate::engine::PendingTable::new();
         let mut inflight = std::collections::HashMap::from([(7, pending.clone())]);
+        let mut callback_error = None;
         Association::emit_mixed_response(
             &mut table,
             pending,
@@ -3409,6 +3486,7 @@ mod mixed_response_tests {
             dataset,
             &mut inflight,
             &mut |_| Ok(()),
+            &mut callback_error,
         )
         .expect_err("malformed response must be rejected")
     }
@@ -3417,6 +3495,7 @@ mod mixed_response_tests {
         let message_id = pending.message_id;
         let mut table = crate::engine::PendingTable::new();
         let mut inflight = std::collections::HashMap::from([(message_id, pending.clone())]);
+        let mut callback_error = None;
         Association::emit_mixed_response(
             &mut table,
             pending,
@@ -3424,6 +3503,7 @@ mod mixed_response_tests {
             dataset,
             &mut inflight,
             &mut |_| Ok(()),
+            &mut callback_error,
         )
         .expect("valid response");
     }
