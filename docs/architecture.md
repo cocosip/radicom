@@ -157,9 +157,13 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   `FromElement` impls returns an error instead of widening a zero-length unit slice into a silent `0`.
 - **Implicit VR ambiguities are resolved from the dataset.** PS3.6 gives several attributes two VRs:
   `US or SS` (`PixelPaddingValue`, `Smallest/Largest*PixelValue`, …) is `SS` when
-  `Pixel Representation (0028,0103)` is 1, and `Pixel Data`'s `OB or OW` follows PS3.5 §8.2 (encapsulated
-  or ≤ 8 bits → `OB`, otherwise `OW`). Without this a signed padding value reads as `65535` and
-  re-writing it corrupts the dataset.
+  `Pixel Representation (0028,0103)` is 1, and `Pixel Data` is `OW` in every implicit-VR dataset
+  (PS3.5 §8.2: `OB` requires an explicit VR). In an explicit-VR dataset Pixel Data is `OB` when
+  encapsulated or when Bits Allocated ≤ 8, otherwise `OW`. Without this a signed padding value reads as
+  `65535` and re-writing it corrupts the dataset.
+- **Integers must fit their binary VR.** `insert_value` panics for an out-of-range value (for example
+  `70000u32` into `ROWS`, VR `US`); `try_insert_value`/`try_insert_value_with_vr` return a typed
+  `Error::Data` instead. Values are never wrapped into the target width.
 - **A private creator reservation is scoped to one Item** (PS3.5 §7.8.1). The reader journals each
   overwritten `(gggg,00bb)` slot and restores it when the item ends, so an item's creator never leaks
   into its parent or a sibling, and a sibling never inherits the previous item's creator. An inner item
@@ -183,6 +187,17 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
 - **Single-byte `ISO_IR nnn` terms must map to the corresponding ISO-8859-x**, never to a Windows code
   page: `ISO_IR 109/110/126/127/138/144/148` map to `iso-8859-3/4/7/6/8/5/9`. The exception is
   `ISO_IR 166`, which maps to `windows-874` — the WHATWG alias of TIS-620, and a superset of it.
+- `ISO_IR 203` / `ISO 2022 IR 203` map to ISO-8859-15 (`ESC - b` for the ISO 2022 form).
+  `encoding_rs` aliases `iso-8859-1` and `iso-8859-9` to the Windows-1252/1254 supersets, so the
+  **writer pins** declared `ISO_IR 100`/`ISO 2022 IR 100` to code points U+0000..U+00FF and
+  `ISO_IR 148`/`ISO 2022 IR 148` to the ISO-8859-9 repertoire; out-of-repertoire characters become
+  `?`, never Windows bytes (`€` is not written as `0x80` under `ISO_IR 100`). `ISO_IR 13` /
+  `ISO 2022 IR 13` are written in JIS X 0201 only (ASCII, `¥`, `‾`, half-width katakana), while decoding
+  stays lenient Shift_JIS. `ISO_IR 149` is not a Defined Term (only `ISO 2022 IR 149` is); it remains a
+  lenient decode alias for EUC-KR.
+- `charset_encoding()` returns the WHATWG encoding, so `ISO_IR 100`/`148` resolve to windows-1252/1254.
+  Calling `.encode()` directly on that value can emit bytes outside the DICOM repertoire; the writer and
+  `encode_multi_charset_with` apply the strict repertoire instead.
 - An unrecognized term falls back to `windows-1252` (never fails to decode); `is_known_charset`
   exposes the detection so a caller can report the fallback.
 
@@ -199,10 +214,14 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   `HH[MM[SS[.F{1,6}]]]` (no ACR-NEMA `HH:MM:SS`/`HH.MM.SS`) and DT only
   `YYYY[MM[DD[HH[MM[SS[.F{1,6}]]]]]]` with a **bare** `+HHMM`/`-HHMM` offset. `&ZZXX` in PS3.5
   Table 6.2-1 is notation — `&` stands for the sign and is not a wire byte — so the legacy `&±HHMM`
-  spelling is only tolerated on input. A bare offset is recognised after a complete 14-digit datetime,
-  which keeps `2024-2025` a year range; the same offset is peeled off the *right* component of a range
+  spelling is only tolerated on input. A bare offset is four digits (never two) and may follow any valid
+  DT precision (`20240101-0500`, `202401011200-0500`); `2024-2025` remains a year range because `-2025`
+  is not a legal offset. The same offset is peeled off the *right* component of a range
   (`…-20240101130000-0500`) so its sign is not counted as a second separator. TM second `60` is the
   leap second and is accepted.
+  UI accepts digits and dots only, never spaces, and at most one trailing NUL which is legal only after an
+  odd-length UID; in a multi-valued field it may appear only at the end of the last value. UC allows ESC
+  (ISO 2022 escapes) and rejects every other C0 control, including TAB, and DEL.
   Control characters below 0x20 (except the allowed escapes) and DEL (0x7F) are rejected in text VRs.
 - DA, TM and DT **ranges must be ordered**: `20240307-20240305` and `120000-090000` are validation
   errors. DA (always full precision), complete (`HHMMSS`) TM and complete DT components are ordered;
@@ -217,8 +236,12 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   unit is rejected instead of being padded or truncated on write. Reading with
   `ReadOptions::convert_wrong_length_to_un` opts into preserving such a value as `UN` instead (see §7).
 - Every value of Specific Character Set (0008,0005) must be one of the PS3.3 C.12.2 Defined Terms,
-  matched exactly after trimming spaces (`iso_ir 100` is not a term); a zero-length first value means the
-  default repertoire.
+  matched exactly after trimming spaces (`iso_ir 100` is not a term, and `ISO_IR 149` is lenient decode
+  only); a zero-length first value means the default repertoire. A set may appear only once in the list
+  (`ISO_IR 100` and `ISO 2022 IR 100` are the same set). `ISO_IR 192`, `GB18030` and `GBK` prohibit code
+  extensions and must be the sole value. A multi-valued list uses the ISO 2022 code-extension terms
+  (Table C.12-3/C.12-4), its first value must be single-byte (an empty first value means
+  `ISO 2022 IR 6`) and multi-byte alternates are allowed only from value 2.
 
 ---
 
@@ -270,6 +293,14 @@ Lenient reading is a core acceptance criterion, not a nicety:
 | T8 | Trailing garbage after the dataset | ignore |
 | T9 | Group length element with VR UN | treat as UL |
 | T10 | Deflated syntax | transparently decompress |
+
+Truncation is distinguished by position: EOF inside a sequence or item (a missing item/sequence delimiter
+or a cut value) marks the parse partial (`ReadOutcome::Suspended` with `partial_on_eof`) or returns a
+typed `ReaderError::Eof`. A top-level trailing partial header keeps the complete elements before it (T8)
+but is marked partial when `partial_on_eof` is enabled; with `partial_on_eof` off it ends the level
+cleanly for whole-dataset parsing. `open_dataset_body` enables partial parsing and converts any
+non-`Success` outcome to a typed error, so a truncated body never becomes a silently shortened dataset.
+`partial_on_eof` also controls whether an incomplete nested parse becomes `Suspended` or an error.
 
 **CP-246 condition**: a `UN` with *defined* length that is **not private** is read as a sequence whose
 inner content is little endian even when the outer syntax is big endian. Inverting this condition makes
@@ -357,6 +388,12 @@ in memory where it is and adopt a spooled one (deleting it with the instance).
   group length — so the second header is what tells a big-endian file from a little-endian one instead of
   committing to a wrong byte order from a single field. (An ACR-NEMA recognition code is assigned only
   after that parse, so it does not choose the probe order.)
+- An undefined-length first or second element (usually a sequence) must be followed by an item/sequence
+  delimiter in the candidate byte order; `0xFFFFFFFF` is identical in both orders, so without this check a
+  big-endian sequence header was accepted as little-endian.
+- `WriteOptions::explicit_length_sequence_items` controls whether a 32-bit item length is written; the
+  4 GiB payload check applies only when that length is actually emitted. Undefined-length items have no
+  32-bit length field and are not rejected by that check.
 
 ---
 
@@ -369,7 +406,8 @@ Changing it breaks `radicom-codecs`.
 - `PixelData` is the **single** read/write gate for pixel data. Codecs, the transcoder and the renderer
   must all go through it; nothing may touch `(7FE0,0010)` directly.
 - Pixel Data VR is the core's decision, never the codec's: encapsulated output is `OB` regardless of
-  Bits Allocated (PS3.5 §8.2), native output is `OW` above 8 bits. `PixelDataVrMode::Compatible`
+  Bits Allocated (PS3.5 §8.2); native output is `OW` for implicit VR at any bit depth and for explicit VR
+  above 8 bits (`OB` for explicit VR ≤ 8 bits). `PixelDataVrMode::Compatible`
   preserves fo-dicom 5.x's legacy `OW` fragments for byte-identical output. Codecs only append frames;
   a codec that rebuilds the fragment sequence to change its VR is wrong.
 - Read and write VR policy are separate. The transcoder reads tolerantly by default (`Compatible`):
@@ -398,7 +436,9 @@ Changing it breaks `radicom-codecs`.
   is `ceil(rows * columns * samples / 8)` bytes — not `rows * ceil(columns / 8)`. Multi-frame 1-bit data
   is continuous across *frames* too (PS3.5 §8.1.1 Note 2): frame `n` starts at bit
   `n * rows * columns * samples` and may begin mid-byte, so `native_frame` re-aligns it and `add_frame`
-  ORs it into the shared byte. A zero-sized frame is an error, not an empty success.
+  ORs it into the shared byte. Multi-frame Single Bit Secondary Capture uses MSB-first bit order on both
+  read and write (fo-dicom parity); other 1-bit data is LSB-first. A zero-sized frame is an error, not an
+  empty success.
 - 4:2:2 frame size follows the standard formula `Rows * Columns * 2 * bytes` (no column rounding); the
   4:2:0 padded-plane model (`2 * ceil(Columns/2) * Rows`) exists only because 4:2:0 is encapsulated-only
   and the renderer uses padded planes.
@@ -416,8 +456,9 @@ Changing it breaks `radicom-codecs`.
   and accepts the legacy `MONOCHROME` value as `MONOCHROME2`, matching fo-dicom. Every PI check must
   go through `PhotometricInterpretation::parse`; raw string comparisons miss NUL-padded values,
   including the MONOCHROME1 inversion.
-- Fixed stage order: Modality LUT → VOI LUT (window or LUT sequence) → Presentation LUT → color
-  conversion.
+- Fixed render stage order: Modality LUT → VOI LUT (window or LUT sequence) → color conversion. The
+  renderer does not apply a Presentation LUT; GSPS annotations are a separate post-render pass and print
+  rendering applies its own Presentation LUT.
 - A 16-bit VOI LUT output range is `0..2^n-1` and must be rescaled to that range — **not** shifted right
   by 8.
 - LUT descriptors (entry count, first mapped value, VR, signedness) must be validated. Entry count `0`
@@ -450,7 +491,8 @@ Changing it breaks `radicom-codecs`.
   a measured need; `benches/core.rs` carries the 4096² render and PNG cases for that measurement.
 - Metadata and pull results are `ImageInfo` (source frame description, including window provenance
   `WindowSource`) and `RenderedImage { info, image }`. `DicomImage::info` never reads pixels;
-  `render_with_info` reports the window/rescale/invert that was actually applied.
+  `render_with_info` reports the window/rescale/invert that was actually applied and the decoded frame's
+  `ImageInfo` (the same value a sink receives), including the codec-decoded photometric interpretation.
 - `DicomImage` also exposes `decode_frame`, `render_region_into` and `save`. Regions are in final
   output coordinates; `ImageLayout.origin` carries the tile position and `row(y)` is region-local.
   The `ImageInfo` a sink receives always describes the source frame; for a region render the
@@ -478,8 +520,17 @@ Changing it breaks `radicom-codecs`.
   explicit `from_window_level` choice wins; otherwise a VOI LUT Sequence `(0028,3010)`, when usable,
   takes precedence (its own window is then unused); else top-level Window Center/Width, then the
   per-frame functional-group window `(0028,9132)`, then Smallest/Largest Image Pixel Value, then a
-  decoded-frame min/max. `from_histogram` and `from_bit_range` are explicit factories, not part of the
-  dataset chain.
+  decoded-frame min/max. Rescale slope/intercept are resolved per frame: top-level values win, otherwise
+  the frame's Pixel Value Transformation Sequence `(0028,9145)` in the shared/per-frame functional
+  groups is used, including for automatic min/max/histogram windows and Smallest/Largest bounds.
+  `from_histogram` and `from_bit_range` are explicit factories, not part of the dataset chain.
+- `DicomImage::is_grayscale()` is true only for `MONOCHROME1`/`MONOCHROME2`; PALETTE COLOR has one sample
+  per pixel but is colour data and returns false. Pixel Aspect Ratio `(0028,0034)` (vertical/horizontal)
+  scales the displayed height before rotation; translation/pan still work in output pixels.
+- 1-bit samples are stored values 0/1 and go through the same window/VOI LUT mapping as other monochrome
+  data: an explicit window or VOI LUT is honoured (a VOI LUT can map bit 0/1 to arbitrary grey levels),
+  while the automatic 0..1 window still produces black and white. `isMultiFrameSingleBitSecondaryCapture`
+  chooses MSB-first bit order; other 1-bit data is LSB-first.
 - `GrayscaleRenderOptions::use_voi_lut` gates *applying* the parsed table (fo-dicom `UseVOILUT`):
   clearing it renders through the window function without discarding `voi_lut`.
 - Stored values must be normalised to the low `bits_stored` bits (drop high-bit padding) **before**
@@ -597,7 +648,9 @@ identical, so command goldens and existing callers are unaffected.
 - User-information sub-items:
   - Role selection (`0x54`): `uid_len (u16) + uid + scu (1) + scp (1)`.
     Roles describe the association requestor; without a selection for a SOP class, the requestor
-    acts as SCU and the acceptor as SCP.
+    acts as SCU and the acceptor as SCP. A wanted role is covered when the peer's grant for that SOP
+    class includes both requested bits (an SCU+SCP grant covers an SCP-only want, not the reverse);
+    otherwise the association is renegotiated with the union of configured and requested roles.
   - Extended negotiation (`0x56`): the application information is a **flat byte array** where the index is
     the field number — not `(field, length, value)` triples.
   - Common extended negotiation (`0x57`): SOP Class UID, Service Class UID, then a u16 total length
@@ -663,6 +716,9 @@ identical, so command goldens and existing callers are unaffected.
 - The service-class SCP initiates N-EVENT-REPORT. Without role selection the acceptor is SCP by default;
   the sender is gated by the same SCU-role predicate the receiver validates with, and a report with no
   registered handler is answered `Unrecognized Operation` rather than left unacknowledged.
+  A single high-level `send_n_service` N-EVENT-REPORT request negotiates the SCP role for its SOP class
+  (the requestor is the SCP for this service); other N-service single requests keep the default
+  requestor role.
 - **The client reads the socket only while an operation is in flight.** A report the SCP pushes after the
   last response therefore stays unread until the next request or `release()`. Both answer it: an
   operation's read loop dispatches pushed requests, and `release()` first drains whatever already arrived,
@@ -686,6 +742,13 @@ identical, so command goldens and existing callers are unaffected.
   traffic without competing streamed writes. Each distinct source storage syntax has its own context;
   mixed requests support cancellation by active Message ID. A C-CANCEL that arrives before the request's
   dataset (so no cancel slot exists yet) is remembered and applied when the slot is registered.
+- In a mixed batch, the first error returned by the response callback stops further callback
+  invocations but the batch still parses and drains the remaining responses before returning that first
+  callback error; the association stays synchronized and usable (a transport/protocol error during the
+  drain takes precedence). The single-request streaming APIs (`send_c_find_stream`,
+  `send_c_move_stream`, `send_c_get_stream`) follow the same rule: after the first callback error they
+  stop invoking it, drain the rest of that request through its terminal response, and then return the
+  first callback error, leaving the association usable.
 - Reverse C-STORE on a C-GET association requires role selection; register a handler with
   `with_reverse_store_handler` or `collect_reverse_stores` and declare its storage SOP classes.
   C-MOVE delivers C-STORE on a separate association to the configured destination AE.
@@ -753,6 +816,10 @@ identical, so command goldens and existing callers are unaffected.
   two values for one `(group,element)` wire tag, including a creator-less and a creator-bound key; the
   JSON writer re-checks key collisions so its output never emits a duplicate key.
 - Native XML (PS3.19) carries `xml:space="preserve"` on the root and never encodes Group Length.
+  The root also declares the default namespace `http://dicom.nema.org/PS3.19/models/NativeDICOM`. A
+  value carrying a bulk-data URI is written as `<BulkData uri="..."/>` for the PS3.18 F.2.2 VR allow-list
+  (never materialised, never inlined); any other VR holding a URI is a typed error. A PN value may carry
+  at most three `=`-separated groups; a fourth is a typed error.
 - A private data element is written as `gggg00ee` with its `privateCreator` attribute; one without a
   creator is an error. A `<Fragment>` has no Native XML representation and is a typed error.
 - PN uses the three groups (Alphabetic / Ideographic / Phonetic).
@@ -771,10 +838,23 @@ identical, so command goldens and existing callers are unaffected.
   sequences by their own header), and patches the four offset attributes in place; the old scheme's
   pre-measure pass charset-encoded every string value twice.
 - `add_file` deduplicates through Patient → Study → Series → Instance, reusing nodes by UID.
-- Type 1 record keys are required, never fabricated (PS3.3 F.5-1..F.5-4): a source dataset without
-  PatientID, StudyDate/StudyTime/StudyID, Modality/SeriesNumber or InstanceNumber fails `add_file` instead
-  of indexing a record with an invented value. A second record claiming the same ReferencedFileID is the
-  same file twice and is rejected.
+- Directory record keys follow the PS3.3 tables: PATIENT F.5.1, STUDY F.5.2, SERIES F.5.3, IMAGE F.5.4,
+  PRESENTATION F.5.23, SR DOCUMENT F.5.25 and KEY OBJECT DOC F.5.26. Type 1 keys are required from the
+  source and never fabricated: a source lacking PatientID, StudyDate/StudyTime/StudyID,
+  Modality/SeriesNumber, InstanceNumber, or the SR/KEY OBJECT/PRESENTATION keys fails `add_file` before
+  any record is created. Type 2 keys
+  (PatientName; StudyDescription/AccessionNumber; ContentDescription) are copied when present and written
+  zero-length when absent. For SR DOCUMENT, ConceptNameCodeSequence must contain exactly one item,
+  VerificationDateTime is required when VerificationFlag is VERIFIED, and ContentSequence copies all and
+  only the root's HAS CONCEPT MOD items. Key Object Selection Documents use the KEY OBJECT DOC record
+  type (F.5.26): InstanceNumber, ContentDate, ContentTime and a single-item ConceptNameCodeSequence are
+  required, CompletionFlag/VerificationFlag are not, and ContentSequence again carries only the root's
+  HAS CONCEPT MOD items. PRESENTATION copies ContentLabel, ContentDescription and the conditional
+  sequences when present. A second record claiming the same ReferencedFileID is the same file twice and
+  is rejected.
+- `DicomDirectory::save` is atomic: the encoded directory is written to a unique sibling temporary file,
+  flushed, and renamed over the destination; failures clean up the temporary file. The layout scan
+  recognises SV/UV as long-header VRs alongside OV/UN.
 - The Basic Directory IOD has **no SOP Common module**: its identity is the file meta
   `(0002,0003) MediaStorageSOPInstanceUID`, kept stable across saves; there is no dataset `(0008,0018)`.
   A directory loaded without `(0002,0003)` gets one generated once on the next save.
@@ -806,7 +886,7 @@ identical, so command goldens and existing callers are unaffected.
 
 ### 12.3 Structured Reports (SR-01/02)
 
-- There are 15 SR value types (including `SCOORD3D`) and 7 relationship types.
+- There are 16 SR value types (including `SCOORD3D` and `TABLE`) and 7 relationship types.
 - A code item has **no short/long tag family pair**. The value slot is chosen by length or by URN:
   `CodeValue (0008,0100, SH)`, `LongCodeValue (0008,0119, UC)`, `URNCodeValue (0008,0120, UR)`. Scheme,
   meaning and version are `(0008,0102)`, `(0008,0104)` and `(0008,0103)`.
@@ -817,10 +897,15 @@ identical, so command goldens and existing callers are unaffected.
   top-level ContentSequence is a child with a RelationshipType. `StructuredReport::set_root` hoists a
   root container into the dataset; `content_items`/`set_content_items` read and replace its children.
   A by-reference relationship target carries only (0040,DB73) and no ValueType.
-- All 15 value types are buildable and readable: `ContentItem::value()` returns a `ContentValue`, and
+- All 16 value types are buildable and readable: `ContentItem::value()` returns a `ContentValue`, and
   SCOORD/SCOORD3D/TCOORD/WAVEFORM carry their macro attributes (`GraphicData` FL pairs/triplets,
   `ReferencedFrameOfReferenceUID` for SCOORD3D, one of the three temporal reference lists, the
   waveform channels). Point counts and the closed POLYGON are checked at construction (C.18.6–C.18.9).
+  SCOORD carries optional Pixel Origin Interpretation `(0048,0301)` (`FRAME`/`VOLUME`, C.18.6 only);
+  IMAGE/COMPOSITE references carry Referenced Frame Number `(0008,1160, IS, 1-n)` and Referenced Segment
+  Number `(0062,000B, US, 1-n)`. TABLE wraps the single Tabulated Values Sequence item (C.18.10) with
+  NumberOfTableRows/Columns (UL, ≥ 1) and a non-empty Cell Values Sequence; cell-level selector
+  attributes are preserved but not deeply validated.
 - `StructuredReport::validate` checks common SR document attributes (identity, instance/content date/time,
   study/series identity, Type 2 patient/study/equipment fields), completion/verification and the conditional
   verifying observers. It rechecks imported value macros, coded-entry cardinality, finite spatial/temporal
@@ -841,7 +926,11 @@ identical, so command goldens and existing callers are unaffected.
   fitted image, EmptyImageDensity only for an image box area that holds no image, Trim box, per-cell
   aspect-fit, Polarity REVERSE, the MinDensity/MaxDensity window and the SmoothingType filter). All of these
   are Film Box attributes (Table C.13-3) read from the dataset; an Image Box SmoothingType overrides the
-  film value (Table C.13-5). The Presentation LUT, polarity and density window are pointwise stages
+  film value (Table C.13-5). Smoothing is applied only when the effective MagnificationType (image box
+  override, else film box) is `CUBIC`. `SLIDE`, `SUPERSLIDE` and `CUSTOM` have no built-in layout grid
+  (slide placement is configuration dependent, PS3.3 C.13.3.2): they yield no cells and
+  `render_to_image` returns a typed "no renderable cells" error instead of inventing a single cell.
+  The Presentation LUT, polarity and density window are pointwise stages
   composed into one 256-entry table and applied in one pass; smoothing and downscaling keep their order.
 - `Trim` surrounds **each image** on the film (Table C.13-3), so the border is drawn per image-box cell,
   not once around the film's outer edge.
@@ -855,6 +944,9 @@ identical, so command goldens and existing callers are unaffected.
 - The Presentation LUT Descriptor is strict (PS3.3 C.11.4.1): bit depth 10-16 (never 8), first mapped value
   always 0, one sequence item, and entries right-justified in 16-bit words (`word & ((1 << bits) - 1)`; High
   Bit = Bits Stored - 1, PS3.5 §8.1.1).
+- Print Presentation LUT Shape `(2050,0020)` accepts only the hardcopy values `IDENTITY` and `LIN OD`
+  (C.11.4); `INVERSE` is a softcopy shape (C.11.6) and is rejected with a typed error (the old
+  `PresentationLutShape::Inverse` variant was removed).
 
 ### 12.5 Anonymization (ANON-01)
 
@@ -864,9 +956,15 @@ identical, so command goldens and existing callers are unaffected.
   first matching row wins (fo-dicom `LoadProfile` + `FirstOrDefault`). `AnonOptions::bit(..)` requests
   one column without the baseline, which is what fo-dicom's options-only calls do.
 - Actions: `X` remove, `Z` zero-length, `D` replace with dummy, `U` replace with a new UID, `K` keep,
-  `C` clean. Under `RetainLongModifDates` (PS3.15 E.3.6) a `C`/`U` date or time is shifted by a constant
-  offset instead of blanked, so intervals between studies survive; a dummy is always syntactically legal
-  for its VR (`000Y` for AS, a reserved `example.invalid` URL for UR, `0` for DS/IS).
+  `C` clean. `C` is implemented conservatively as removal/blanking (fo-dicom `BlankItem` parity), not
+  semantic cleaning: scalars become VR-appropriate dummies, sequences are emptied and UIDs replaced, so
+  no original descriptive content survives. Under `RetainLongModifDates` (PS3.15 E.3.6) a `C`/`U` date
+  or time is shifted by a constant offset instead of blanked, so intervals between studies survive; a
+  dummy is always syntactically legal for its VR (`000Y` for AS, a reserved `example.invalid` URL for UR,
+  `0` for DS/IS). Enabling both RetainLongFullDates and RetainLongModifDates is a typed `Error::Data`
+  (PS3.15 E.3.6 mutual exclusion) returned before any modification. When RetainLongFullDates is in
+  effect `(0028,0303)` is written as `UNMODIFIED`; when RetainLongModifDates is in effect it is written as
+  `MODIFIED`, including on an options-only run.
 - UID replacement must stay consistent **within one anonymizer instance**, otherwise references break.
   `replaced_uids_arc()` returns a shared snapshot (one refcount bump); while a snapshot is held, the next
   anonymize pass detaches it and copies the map once, so hold snapshots briefly and use
@@ -939,8 +1037,21 @@ Known limitations (recorded so they are not mistaken for conformance):
   rendered.
 - `(7FE0,0001)`/`(7FE0,0002)` extended offset tables are read as plain values and never generated; a
   transcoded dataset drops them rather than carrying stale offsets.
-- `CUBIC` magnification falls back to bilinear.
 - ISO 2022 IR 159 (JIS X 0213) is not decoded: a designation for it keeps the text as replacement
   characters rather than pretending the bytes are JIS X 0208.
 - The scanner follows file symlinks but skips symlinked directories; a file reachable only through a
   symlinked directory is not indexed.
+- Print `SLIDE`, `SUPERSLIDE` and `CUSTOM` image display formats have no built-in layout and are
+  rejected at render time; `CUBIC` magnification falls back to bilinear and print smoothing is only
+  applied when the effective magnification is `CUBIC`.
+- `charset_encoding()` returns `encoding_rs`'s WHATWG encodings, so ISO-8859-1/9 terms resolve to the
+  Windows-1252/1254 supersets if a caller encodes with the returned value directly; the strict
+  repertoire is applied by the writer and `encode_multi_charset_with`. The strict pin is keyed on those
+  encoding pointers, so a custom `register_charset` mapping to `windows-1252`/`windows-1254` is also
+  pinned. `ISO_IR 13` and `ISO_IR 149` decoding stays lenient (Shift_JIS/EUC-KR) for real-world files.
+- A top-level partial header after a complete dataset is still parsed for the complete elements before it
+  (T8) but is reported as partial by `DicomFile::from_bytes`/`open`; `open_dataset_body` treats it as a
+  typed error. Undefined-length items are not subject to the 4 GiB item-length check, which only applies
+  when an explicit 32-bit length is written.
+- The PRESENTATION 1C keys ReferencedSeriesSequence/BlendingSequence are copied when present but their
+  conditional presence is not enforced (it depends on the source IOD's modules).
