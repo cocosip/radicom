@@ -15,6 +15,7 @@ radicom.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 base64.workspace = true
+http.workspace = true
 
 [dev-dependencies]
 # parser used only by tests to prove the XML export is well-formed

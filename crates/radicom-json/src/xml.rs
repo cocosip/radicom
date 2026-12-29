@@ -31,7 +31,8 @@ use radicom::model::vr::Vr;
 use radicom::{DataError, Error};
 use std::fmt::Write as _;
 /// Renders a dataset as an XML string (XML-01). A deferred value that cannot be
-/// read is an error, not an empty value.
+/// read is an error. HTTP(S) bulk references produce WADO-RS Retrieve
+/// Metadata output (PS3.19 A.1.5). Other URI schemes are rejected.
 pub fn dataset_to_xml(dataset: &Dataset) -> Result<String, Error> {
     let mut out = String::with_capacity(1024 + dataset.len().saturating_mul(128));
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -282,6 +283,14 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
                 break;
             };
             let parts: Vec<&str> = group_text.split('^').collect();
+            if parts.len() > COMPONENTS.len() {
+                return Err(Error::Data(DataError::Other {
+                    message: format!(
+                        "{}: a PN group has at most five components (PS3.5 §6.2)",
+                        element.tag()
+                    ),
+                }));
+            }
             if !parts.iter().any(|p| !p.is_empty()) {
                 continue; // an absent group is omitted
             }
@@ -301,6 +310,33 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
         number += 1;
     }
     Ok(())
+}
+
+// http::Uri accepts opaque port strings, drops fragments and leaves
+// percent escapes unchecked. Validate those on the original signed URI.
+fn is_bulk_data_uri(uri: &str) -> bool {
+    let Ok(parsed) = uri.parse::<http::Uri>() else {
+        return false;
+    };
+    let Some(authority) = parsed.authority() else {
+        return false;
+    };
+    if !matches!(parsed.scheme_str(), Some("http" | "https"))
+        || authority.host().is_empty()
+        || uri.contains('#')
+    {
+        return false;
+    }
+    // A colon inside an IPv6 literal or user information is not a port.
+    let endpoint = authority.as_str().rsplit('@').next().unwrap_or_default();
+    if endpoint.len() > authority.host().len() && authority.port_u16().is_none() {
+        return false;
+    }
+    uri.split('%').skip(1).all(|rest| {
+        rest.as_bytes()
+            .get(..2)
+            .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+    })
 }
 
 /// Writes `<BulkData uri="..."/>` when the element's buffer carries a bulk-data
@@ -326,6 +362,16 @@ fn write_bulk_data(out: &mut String, element: &DicomElement, depth: usize) -> Re
                 "{}: BulkData URI is not permitted for VR {} (PS3.18 F.2.2)",
                 element.tag(),
                 vr.code()
+            ),
+        }));
+    }
+    // PS3.19 A.1.5: the uri form of BulkData requires an HTTP(S) URI.
+    // Preserve the original escaping and never put a signed URL in an error.
+    if !is_bulk_data_uri(uri) {
+        return Err(Error::Data(DataError::Other {
+            message: format!(
+                "{}: BulkData requires an absolute HTTP(S) URI",
+                element.tag()
             ),
         }));
     }
@@ -991,12 +1037,12 @@ mod tests {
             Tag::PIXEL_DATA,
             Vr::Ob,
             Arc::new(radicom::model::buffer::BulkDataUri::new(
-                "http://example/ob?a=1&b=\"x\"<y>",
+                "http://example/ob?a=1&b='x'%3Cy%3E",
             )),
         )));
         let xml = dataset_to_xml(&ds).unwrap();
         assert!(
-            xml.contains("<BulkData uri=\"http://example/ob?a=1&amp;b=&quot;x&quot;&lt;y&gt;\"/>"),
+            xml.contains("<BulkData uri=\"http://example/ob?a=1&amp;b=&apos;x&apos;%3Cy%3E\"/>"),
             "the URI is XML-escaped: {xml}"
         );
         assert!(!xml.contains("<InlineBinary>"), "{xml}");
@@ -1126,6 +1172,49 @@ mod tests {
             assert!(!xml.contains("<InlineBinary>"), "{vr:?}: {xml}");
             assert!(!xml.contains("<Value"), "{vr:?}: {xml}");
         }
+    }
+
+    #[test]
+    fn xml_rejects_invalid_bulk_uris_and_excess_pn_components() {
+        for uri in [
+            "file:///example.dcm",
+            "urn:uuid:abc",
+            "https://",
+            "http:///bulk",
+            "http://a b/x",
+            "https://:443/path",
+            "https://example.org:invalid/bulk",
+            "https://example.org:65536/bulk",
+            "https://example.org/bulk?sig=%XY",
+            "https://example.org/bulk#fragment",
+        ] {
+            let ds = bulk_uri_dataset(
+                Vr::Ob,
+                Arc::new(radicom::model::buffer::BulkDataUri::new(uri)),
+            );
+            assert!(dataset_to_xml(&ds).is_err(), "{uri}");
+        }
+        for uri in [
+            "https://[::1]/bulk",
+            "HTTP://[2001:db8::1]:8042/bulk?sig=%2F%3D",
+            "https://example.org:443/pixel%20data",
+        ] {
+            let ds = bulk_uri_dataset(
+                Vr::Ob,
+                Arc::new(radicom::model::buffer::BulkDataUri::new(uri)),
+            );
+            assert!(dataset_to_xml(&ds).unwrap().contains(uri));
+        }
+        for pn in ["A^B^C^D^E^EXTRA", "A=B^C^D^E^F^", "A\\B=C=D^E^F^G^H^I"] {
+            let mut ds = Dataset::new();
+            ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, pn);
+            assert!(dataset_to_xml(&ds).is_err(), "{pn}");
+        }
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "A^B^C^D^E");
+        assert!(dataset_to_xml(&ds)
+            .unwrap()
+            .contains("<NameSuffix>E</NameSuffix>"));
     }
 
     #[test]
