@@ -3155,6 +3155,7 @@ impl Association {
             .ok_or_else(|| NetworkError::protocol("N-service request has no response field"))?;
 
         let command = request.to_command();
+        self.contexts.validate_request(context_id, &command, true)?;
         let command_bytes = bytes::Bytes::from(crate::message::encode_command_set(&command)?);
         let payload = match &request.dataset {
             Some(dataset) => Some(bytes::Bytes::from(crate::message::encode_dataset(

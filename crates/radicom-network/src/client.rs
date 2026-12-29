@@ -388,22 +388,34 @@ impl DicomClient {
             .await
     }
 
-    /// [`Self::ensure_association`] plus the role selections to propose.
+    /// [`Self::ensure_association`] plus the roles needed for reverse services.
     async fn ensure_association_with_roles(
         &mut self,
         contexts: Vec<PresentationContext>,
-        roles: Vec<crate::pdu::RoleSelection>,
+        mut roles: Vec<crate::pdu::RoleSelection>,
     ) -> Result<&mut Association> {
+        // PS3.7 §D.3.3.4: omitting a selection means SCU, not "any role".
+        // Include that requirement even when reusing an earlier SCP grant.
+        for context in &contexts {
+            if !roles.iter().any(|r| r.sop_class == context.abstract_syntax) {
+                roles.push(crate::pdu::RoleSelection {
+                    sop_class: context.abstract_syntax.clone(),
+                    scu_role: true,
+                    scp_role: false,
+                });
+            }
+        }
         self.retire_if_spent().await;
         if self
             .association
             .as_ref()
-            .is_some_and(|open| !covers(open, &contexts) || !covers_roles(open, &roles))
+            .is_some_and(|open| !covers(open, &contexts) || check_roles(open, &roles).is_err())
         {
             self.close_association().await;
         }
         if self.association.is_none() {
-            self.open_association(contexts, roles).await?;
+            self.open_association(contexts, &roles).await?;
+            check_roles(self.association.as_ref().expect("just opened"), &roles)?;
         }
         Ok(self.association.as_mut().expect("open_association sets it"))
     }
@@ -412,13 +424,21 @@ impl DicomClient {
     async fn open_association(
         &mut self,
         contexts: Vec<PresentationContext>,
-        roles: Vec<crate::pdu::RoleSelection>,
+        roles: &[crate::pdu::RoleSelection],
     ) -> Result<()> {
         let mut options = self.options.connection.clone();
-        // the caller's configured roles plus the ones this request needs
+        // Keep ordinary SCU requests implicit. A configured selection replaces
+        // the default, so include the SCU bit in that class's merged proposal.
         for role in roles {
-            if !options.role_selections.contains(&role) {
-                options.role_selections.push(role);
+            if let Some(configured) = options
+                .role_selections
+                .iter_mut()
+                .find(|r| r.sop_class == role.sop_class)
+            {
+                configured.scu_role |= role.scu_role;
+                configured.scp_role |= role.scp_role;
+            } else if role.scp_role {
+                options.role_selections.push(role.clone());
             }
         }
         let mut attempt = 0u32;
@@ -915,9 +935,9 @@ impl DicomClient {
     /// Sends one N-service request and returns its response (H2).
     ///
     /// One call site covers all six services: the presentation context comes
-    /// from the request's SOP class, and the dataset (if any) travels in its own
-    /// transfer syntax. A `message_id` of 0 is allocated by the association, so
-    /// a caller does not have to track IDs; the response carries the one used in
+    /// from the request's SOP class, preferring the dataset's transfer syntax
+    /// with Implicit VR Little Endian as fallback. For a `message_id` of 0 the
+    /// association allocates the ID and the response carries it in
     /// `message_id_being_responded_to`.
     pub async fn send_n_service(
         &mut self,
@@ -932,11 +952,7 @@ impl DicomClient {
             .sop_class_uid
             .clone()
             .ok_or_else(|| NetworkError::protocol("an N-service request has no SOP class UID"))?;
-        let proposed = match &request.dataset {
-            Some(dataset) => dataset.transfer_syntax().uid().to_string(),
-            None => crate::association::transfer_syntax::EXPLICIT_VR_LITTLE_ENDIAN.to_string(),
-        };
-        let context = PresentationContext::new(1, sop_class.clone(), vec![proposed]);
+        let context = PresentationContext::new(1, sop_class.clone(), n_service_syntaxes(request));
         // N-EVENT-REPORT is initiated by the service-class SCP (PS3.7 §10.1), so
         // this side acts as SCP and must propose that role; other N-services
         // keep the default requestor role. Without an explicit SCP grant the
@@ -1050,6 +1066,23 @@ impl DicomClient {
     }
 }
 
+/// PS3.5 §10.1 requires offering the default syntax for each abstract syntax.
+fn n_service_syntaxes(request: &crate::nservice::NServiceRequest) -> Vec<String> {
+    use crate::association::transfer_syntax::{
+        EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN,
+    };
+    let preferred = request
+        .dataset
+        .as_ref()
+        .map(|dataset| dataset.transfer_syntax().uid().to_owned())
+        .unwrap_or_else(|| EXPLICIT_VR_LITTLE_ENDIAN.into());
+    let mut syntaxes = vec![preferred];
+    if syntaxes[0] != IMPLICIT_VR_LITTLE_ENDIAN {
+        syntaxes.push(IMPLICIT_VR_LITTLE_ENDIAN.into());
+    }
+    syntaxes
+}
+
 fn mixed_contexts(
     requests: &[crate::batch::DicomRequest],
 ) -> Result<(Vec<PresentationContext>, Vec<crate::pdu::RoleSelection>)> {
@@ -1161,13 +1194,6 @@ fn mixed_contexts(
                 let sop_class = request.sop_class_uid.as_deref().ok_or_else(|| {
                     NetworkError::protocol("N-service request has no SOP class UID")
                 })?;
-                let syntax = request
-                    .dataset
-                    .as_ref()
-                    .map(|dataset| dataset.transfer_syntax().uid().to_owned())
-                    .unwrap_or_else(|| {
-                        crate::association::transfer_syntax::EXPLICIT_VR_LITTLE_ENDIAN.to_owned()
-                    });
                 let (scu_role, scp_role) =
                     if request.field == crate::dimse::CommandField::NEventReportRq {
                         (false, true)
@@ -1175,7 +1201,7 @@ fn mixed_contexts(
                         (true, false)
                     };
                 add_role(sop_class, scu_role, scp_role);
-                add_syntaxes(sop_class, vec![syntax]);
+                add_syntaxes(sop_class, n_service_syntaxes(request));
             }
         }
     }
@@ -1186,13 +1212,13 @@ fn mixed_contexts(
     }
     let roles = roles
         .into_iter()
-        .filter_map(|(sop_class, (scu_role, scp_role))| {
-            scp_role.then_some(crate::pdu::RoleSelection {
+        .map(
+            |(sop_class, (scu_role, scp_role))| crate::pdu::RoleSelection {
                 sop_class,
                 scu_role,
                 scp_role,
-            })
-        })
+            },
+        )
         .collect();
     Ok((builder.to_wire(), roles))
 }
@@ -1236,25 +1262,26 @@ fn covers(association: &Association, wanted: &[PresentationContext]) -> bool {
     })
 }
 
-/// True when the open association granted every role in `wanted`.
-///
-/// A wanted role is covered when the granted roles for the same SOP class grant
-/// each requested bit (an SCU+SCP grant covers an SCP-only request, but not the
-/// reverse). An association that negotiated no roles at all covers nothing
-/// here: the C-GET storage SCP role must be granted explicitly (PS3.7 §7.4).
-fn covers_roles(association: &Association, wanted: &[crate::pdu::RoleSelection]) -> bool {
-    wanted.iter().all(|role| {
-        association
-            .contexts()
-            .find_abstract(&role.sop_class)
-            .is_some_and(|context| {
-                context.roles.iter().any(|granted| {
-                    granted.sop_class == role.sop_class
-                        && (granted.scu_role || !role.scu_role)
-                        && (granted.scp_role || !role.scp_role)
-                })
-            })
-    })
+/// An accepted class must grant every requested role. Rejected contexts are
+/// handled by context selection (a C-GET peer may support only some classes).
+fn check_roles(association: &Association, wanted: &[crate::pdu::RoleSelection]) -> Result<()> {
+    let contexts = association.contexts();
+    for role in wanted {
+        if contexts.find_abstract(&role.sop_class).is_none() {
+            continue;
+        }
+        if role.scu_role && !contexts.can_scu(&role.sop_class) {
+            return Err(NetworkError::ScuRoleNotNegotiated {
+                sop_class: role.sop_class.clone(),
+            });
+        }
+        if role.scp_role && !contexts.peer_holds_scp_role(&role.sop_class) {
+            return Err(NetworkError::protocol(
+                "the peer did not grant the requested SCP role",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// True for the transport-level failures a retry can plausibly fix.
@@ -1880,6 +1907,146 @@ mod tests {
         ) -> Result<crate::nservice::NServiceResponse> {
             Ok(crate::nservice::NServiceResponse::success(request, None))
         }
+
+        async fn on_n_event_report(
+            &self,
+            request: &crate::nservice::NServiceRequest,
+        ) -> Result<crate::nservice::NServiceResponse> {
+            Ok(crate::nservice::NServiceResponse::success(request, None))
+        }
+
+        async fn on_n_action(
+            &self,
+            request: &crate::nservice::NServiceRequest,
+        ) -> Result<crate::nservice::NServiceResponse> {
+            let data = request.dataset.as_ref().unwrap();
+            assert_eq!(
+                data.get_str(radicom::Tag::TRANSACTION_UID).unwrap(),
+                "1.2.3"
+            );
+            Ok(crate::nservice::NServiceResponse::success(request, None))
+        }
+    }
+
+    fn commitment_request(field: crate::dimse::CommandField) -> crate::nservice::NServiceRequest {
+        let mut request = crate::nservice::NServiceRequest::new(field, 0);
+        request.sop_class_uid = Some(sop_class::STORAGE_COMMITMENT_PUSH.into());
+        request.sop_instance_uid =
+            Some(radicom::uids::STORAGE_COMMITMENT_PUSH_MODEL_INSTANCE.into());
+        let mut data = radicom::Dataset::new();
+        data.set_transfer_syntax(radicom::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone());
+        data.insert_str(radicom::Tag::TRANSACTION_UID, radicom::Vr::Ui, "1.2.3");
+        request.dataset = Some(data);
+        if field == crate::dimse::CommandField::NEventReportRq {
+            request.event_type_id = Some(1);
+        } else {
+            request.action_type_id = Some(1);
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn n_service_renegotiates_scu_after_an_scp_only_report() {
+        use crate::dimse::CommandField;
+        for mixed in [false, true] {
+            let server = DicomServer::bind(
+                "127.0.0.1:0",
+                Arc::new(RoleProvider),
+                ServerOptions::default(),
+            )
+            .await
+            .unwrap();
+            let mut client = DicomClient::new("SCU", "SCP", server.local_addr().to_string());
+            let peer = tokio::spawn(async move {
+                server.accept_one().await.unwrap();
+                server.accept_one().await.unwrap();
+            });
+            let class = sop_class::STORAGE_COMMITMENT_PUSH;
+            let event = commitment_request(CommandField::NEventReportRq);
+            client.send_n_service(&event).await.unwrap();
+            assert!(assoc_granted(&client, class, false, true));
+            let action = commitment_request(CommandField::NActionRq);
+            if mixed {
+                client.send_requests([action], |_| Ok(())).await.unwrap();
+            } else {
+                client
+                    .send_n_action(class, action.sop_instance_uid.unwrap(), 1, action.dataset)
+                    .await
+                    .unwrap();
+            }
+            let context = client
+                .association()
+                .unwrap()
+                .contexts()
+                .find_abstract(class)
+                .unwrap();
+            assert!(context.roles.is_empty(), "SCU is the default role");
+            client.release().await;
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn n_service_falls_back_to_implicit_vr_for_single_and_mixed_requests() {
+        for mixed in [false, true] {
+            let implicit = radicom::uids::IMPLICIT_VR_LITTLE_ENDIAN;
+            let server = DicomServer::bind(
+                "127.0.0.1:0",
+                Arc::new(RoleProvider),
+                ServerOptions {
+                    supported_transfer_syntaxes: vec![implicit.into()],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut client = DicomClient::new("SCU", "SCP", server.local_addr().to_string());
+            let peer = tokio::spawn(async move { server.accept_one().await.unwrap() });
+            let action = commitment_request(crate::dimse::CommandField::NActionRq);
+            if mixed {
+                client.send_requests([action], |_| Ok(())).await.unwrap();
+            } else {
+                client.send_n_service(&action).await.unwrap();
+            }
+            assert_eq!(
+                client.association().unwrap().contexts().all()[0].transfer_syntax,
+                implicit
+            );
+            client.release().await;
+            peer.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn n_service_does_not_send_a_report_when_the_peer_omits_the_scp_grant() {
+        use crate::pdu::Pdu;
+        use crate::transport::{read_pdu, write_pdu};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = DicomClient::new("SCU", "SCP", listener.local_addr().unwrap().to_string());
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Some(Pdu::AssociateRq(mut request)) = read_pdu(&mut stream).await.unwrap() else {
+                panic!("expected an association request");
+            };
+            assert!(request.user_information.role_selections[0].scp_role);
+            request.user_information.role_selections.clear();
+            request.presentation_contexts[0]
+                .transfer_syntaxes
+                .truncate(1);
+            write_pdu(&mut stream, &Pdu::AssociateAc(request))
+                .await
+                .unwrap();
+            assert!(matches!(
+                read_pdu(&mut stream).await.unwrap(),
+                Some(Pdu::ReleaseRq)
+            ));
+            write_pdu(&mut stream, &Pdu::ReleaseRp).await.unwrap();
+        });
+        let event = commitment_request(crate::dimse::CommandField::NEventReportRq);
+        let error = client.send_n_service(&event).await.unwrap_err();
+        assert!(error.to_string().contains("role"), "{error}");
+        client.release().await;
+        peer.await.unwrap();
     }
 
     fn commitment_context() -> PresentationContext {
@@ -1936,14 +2103,15 @@ mod tests {
             first,
             "a granted SCU+SCP role covers an SCP-only request; no reopen"
         );
-        assert!(covers_roles(
+        check_roles(
             client.association().unwrap(),
             &[crate::pdu::RoleSelection {
                 sop_class: class.to_string(),
                 scu_role: false,
                 scp_role: true,
-            }]
-        ));
+            }],
+        )
+        .unwrap();
         client.release().await;
         handle.await.unwrap().unwrap();
     }
@@ -1969,44 +2137,47 @@ mod tests {
         let (addr, handle) = role_server().await;
         let class = sop_class::STORAGE_COMMITMENT_PUSH;
         let mut client = DicomClient::new("SCU", "SCP", addr.to_string());
-        client.options.connection.role_selections = vec![crate::pdu::RoleSelection {
+        let wanted = vec![crate::pdu::RoleSelection {
             sop_class: class.to_string(),
             scu_role: false,
             scp_role: true,
         }];
         client
-            .ensure_association_with_roles(vec![commitment_context()], Vec::new())
+            .ensure_association_with_roles(vec![commitment_context()], wanted)
             .await
             .unwrap();
         let association = client.association().unwrap();
         assert!(assoc_granted(&client, class, false, true));
-        assert!(covers_roles(
+        check_roles(
             association,
             &[crate::pdu::RoleSelection {
                 sop_class: class.to_string(),
                 scu_role: false,
                 scp_role: true,
-            }]
-        ));
+            }],
+        )
+        .unwrap();
         assert!(
-            !covers_roles(
+            check_roles(
                 association,
                 &[crate::pdu::RoleSelection {
                     sop_class: class.to_string(),
                     scu_role: true,
                     scp_role: false,
                 }]
-            ),
+            )
+            .is_err(),
             "an SCP-only grant does not cover an SCU-only request"
         );
-        assert!(!covers_roles(
+        assert!(check_roles(
             association,
             &[crate::pdu::RoleSelection {
                 sop_class: class.to_string(),
                 scu_role: true,
                 scp_role: true,
             }]
-        ));
+        )
+        .is_err());
         client.release().await;
         handle.await.unwrap().unwrap();
     }
@@ -2623,6 +2794,10 @@ mod tests {
         struct GetProvider;
         #[async_trait::async_trait]
         impl ServiceProvider for GetProvider {
+            async fn on_c_store(&self, request: &CStoreRequest) -> Result<CStoreResponse> {
+                Ok(CStoreResponse::success(request))
+            }
+
             fn supported_sop_classes(&self) -> Vec<String> {
                 vec![
                     crate::association::sop_class::STUDY_ROOT_QR_GET.to_string(),
@@ -2664,7 +2839,10 @@ mod tests {
         .await
         .unwrap();
         let addr = server.local_addr();
-        let handle = tokio::spawn(async move { server.accept_one().await });
+        let handle = tokio::spawn(async move {
+            server.accept_one().await?;
+            server.accept_one().await
+        });
 
         let received: Arc<std::sync::Mutex<Vec<DicomFile>>> =
             Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2689,6 +2867,17 @@ mod tests {
             crate::dimse::status::SUCCESS,
             "one instance completed"
         );
+        // The reverse storage context only granted SCP. Sending the instance
+        // back as SCU requires a new association even for the same syntax.
+        assert!(assoc_granted(&client, &storage[0], false, true));
+        let file = received.lock().unwrap()[0].clone();
+        let response = client.send_c_store(&file).await.unwrap();
+        assert_eq!(response.status, crate::dimse::status::SUCCESS);
+        assert!(client
+            .association()
+            .unwrap()
+            .contexts()
+            .can_scu(&storage[0]));
         client.release().await;
         handle.await.unwrap().unwrap();
     }
