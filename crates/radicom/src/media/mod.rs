@@ -695,6 +695,52 @@ impl DicomDirectory {
         // distinct patient records (duplicated hierarchy)
         let patient_id = required(dataset, tags::PATIENT_ID, "PatientID")?;
 
+        // ReferencedFileID must identify one file: two records claiming the same
+        // relative path would describe the same file twice. Check before creating
+        // any PATIENT/STUDY/SERIES record so a rejected duplicate leaves the
+        // directory unchanged. A repeat of the same instance — under the same
+        // chain, or under another hierarchy when that instance already owns the
+        // file ID — stays idempotent (FEAT-14); the HashSet lookup keeps the
+        // normal non-duplicate path free of record scans.
+        if self.record_index.file_ids.contains(&file_id) {
+            let existing = self.find_patient(&patient_id).and_then(|patient| {
+                let study = self
+                    .record_index
+                    .find_child(patient, RecordType::Study, &study_uid)?;
+                let series =
+                    self.record_index
+                        .find_child(study, RecordType::Series, &series_uid)?;
+                let instance =
+                    self.record_index
+                        .find_child(series, record_kind.clone(), &sop_instance)?;
+                // The existing leaf makes this repeat idempotent when it indexes
+                // the same file ID, or when the record already owning the
+                // requested file ID carries the same SOP Instance UID (the same
+                // instance indexed under another hierarchy, FEAT-14). Matching
+                // the chain alone would hide a collision with another instance's
+                // file ID.
+                let leaf = self.records.get(instance)?;
+                let leaf_file_id = leaf.dataset.try_get_str(tags::REFERENCED_FILE_ID);
+                if leaf_file_id.as_deref() != Some(file_id.as_str())
+                    && !self.file_id_owned_by_instance(&file_id, &sop_instance)
+                {
+                    return None;
+                }
+                Some(DicomDirectoryEntry {
+                    patient,
+                    study,
+                    series,
+                    instance,
+                })
+            });
+            if let Some(entry) = existing {
+                return Ok(entry);
+            }
+            return Err(record_error(format!(
+                "duplicate Referenced File ID {file_id}: another record already indexes that file"
+            )));
+        }
+
         let patient = match self.find_patient(&patient_id) {
             Some(index) => index,
             None => {
@@ -722,14 +768,6 @@ impl DicomDirectory {
                 series,
                 instance,
             });
-        }
-
-        // ReferencedFileID must identify one file: two records claiming the same
-        // relative path would describe the same file twice.
-        if self.record_index.file_ids.contains(&file_id) {
-            return Err(record_error(format!(
-                "duplicate Referenced File ID {file_id}: another record already indexes that file"
-            )));
         }
 
         let mut record = Dataset::new();
@@ -780,6 +818,18 @@ impl DicomDirectory {
             study,
             series,
             instance,
+        })
+    }
+
+    /// Whether `file_id` is already indexed by a record carrying `sop_instance`.
+    ///
+    /// Consulted only when the requested hierarchy's leaf has a different
+    /// ReferencedFileID, so the normal repeat path never scans the records.
+    fn file_id_owned_by_instance(&self, file_id: &str, sop_instance: &str) -> bool {
+        self.records.iter().any(|record| {
+            let record_file_id = record.dataset.try_get_str(tags::REFERENCED_FILE_ID);
+            record_file_id.as_deref() == Some(file_id)
+                && record.sop_instance_uid().as_deref() == Some(sop_instance)
         })
     }
 
@@ -1295,7 +1345,7 @@ fn type_one_attributes(kind: &RecordType) -> &'static [RecordKey] {
         },
         RecordKey {
             tag: Tag::CONTENT_LABEL,
-            vr: Vr::Sh,
+            vr: Vr::Cs,
             name: "ContentLabel",
         },
     ];
@@ -1438,20 +1488,43 @@ fn latest_verification(source: &Dataset, kind: &RecordType) -> Result<Option<Str
     let zone = source
         .try_get_str(Tag::TIMEZONE_OFFSET_FROM_UTC)
         .unwrap_or_default();
+    let zone = zone.trim();
     let mut latest = None;
     for observer in observers.items() {
         let mut dt = observer
             .try_get_str(Tag::VERIFICATION_DATE_TIME)
             .filter(|s| !s.is_empty())
             .ok_or_else(missing)?;
-        if !dt.contains(['+', '-']) {
-            dt.push_str(zone.trim());
+        // VerificationDateTime is a stored DT, not a query value: validate the
+        // observer's own value first so a range, open end or legacy `&` offset
+        // is never repaired or masked by the source timezone below.
+        crate::validation::validate_stored_temporal(Vr::Dt, &dt).map_err(|reason| {
+            record_error(format!(
+                "VerificationDateTime is not a valid stored DT: {reason}"
+            ))
+        })?;
+        if !dt.contains(['+', '-']) && !zone.is_empty() {
+            // TimezoneOffsetFromUTC is used only when the observer carries no
+            // offset. It must itself be a bare +HHMM/-HHMM offset: a non-offset
+            // string (for example digits that extend a partial DT) would
+            // otherwise concatenate into a different valid DT.
+            if !(zone.len() == 5
+                && zone.starts_with(['+', '-'])
+                && zone.as_bytes()[1..].iter().all(u8::is_ascii_digit))
+            {
+                return Err(record_error(format!(
+                    "TimezoneOffsetFromUTC {zone:?} is not a valid UTC offset: expected +HHMM or -HHMM"
+                )));
+            }
+            dt.push_str(zone);
+            // The appended offset must still make a single, in-range stored DT.
+            crate::validation::validate_stored_temporal(Vr::Dt, &dt).map_err(|reason| {
+                record_error(format!(
+                    "TimezoneOffsetFromUTC {zone:?} is not a valid UTC offset: {reason}"
+                ))
+            })?;
         }
-        crate::validation::validate_single(Vr::Dt, &dt).map_err(record_error)?;
         let range = crate::model::dicom_datetime::parse_dt(&dt)?;
-        if range.min != range.max {
-            return Err(record_error("VerificationDateTime cannot be a range"));
-        }
         let point = range.min;
         let zoned = point.offset.is_some();
         let instant = point.to_fixed().map_or(point.naive, |dt| dt.naive_utc());
@@ -2198,7 +2271,7 @@ mod tests {
         ds.insert_str(Tag::INSTANCE_NUMBER, Vr::Is, "3");
         ds.insert_str(Tag::PRESENTATION_CREATION_DATE, Vr::Da, "20260101");
         ds.insert_str(Tag::PRESENTATION_CREATION_TIME, Vr::Tm, "120000");
-        ds.insert_str(Tag::CONTENT_LABEL, Vr::Sh, "PRES");
+        ds.insert_str(Tag::CONTENT_LABEL, Vr::Cs, "PRES");
         file
     }
 
@@ -2624,6 +2697,89 @@ mod tests {
         assert_eq!(dir.records().len(), before, "no second IMAGE record");
         assert_eq!(again.instance, entry.instance, "the same leaf is returned");
         assert_eq!(dir.children(entry.series).len(), 1);
+    }
+
+    #[test]
+    fn a_rejected_duplicate_file_id_from_a_new_patient_leaves_records_and_lookup_unchanged() {
+        let mut dir = DicomDirectory::new("MYFS");
+        let entry = dir
+            .add_file_entry(
+                &instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.5"),
+                "IMG0001",
+            )
+            .unwrap();
+        let before_bytes = dir.to_bytes().unwrap();
+
+        let duplicate = instance("P2", "1.2.9", "1.2.9.4", CT, "1.2.9.4.5");
+        let error = dir
+            .add_file_entry(&duplicate, "IMG0001")
+            .expect_err("duplicate ReferencedFileID is rejected");
+        assert!(error.to_string().contains("duplicate"), "{error}");
+
+        assert_eq!(
+            dir.records().len(),
+            4,
+            "no PATIENT/STUDY/SERIES record was created"
+        );
+        assert_eq!(dir.roots(), &[0], "no second patient root was created");
+        assert_eq!(dir.find_patient("P1"), Some(entry.patient));
+        assert_eq!(
+            dir.find_patient("P2"),
+            None,
+            "the new patient was not indexed"
+        );
+        assert_eq!(dir.find_study("1.2.3"), Some(entry.study));
+        assert_eq!(
+            dir.find_study("1.2.9"),
+            None,
+            "the new study was not indexed"
+        );
+        assert_eq!(dir.find_series("1.2.3.4"), Some(entry.series));
+        assert_eq!(
+            dir.find_series("1.2.9.4"),
+            None,
+            "the new series was not indexed"
+        );
+        assert_eq!(dir.children(entry.series).len(), 1);
+        assert_eq!(
+            dir.to_bytes().unwrap(),
+            before_bytes,
+            "the directory is unchanged"
+        );
+    }
+
+    #[test]
+    fn re_adding_an_instance_under_another_instances_file_id_is_rejected() {
+        let mut dir = DicomDirectory::new("MYFS");
+        let first = instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.5");
+        let entry = dir.add_file_entry(&first, "IMG0001").unwrap();
+        dir.add_file_entry(
+            &instance("P1", "1.2.3", "1.2.3.4", CT, "1.2.3.4.6"),
+            "IMG0002",
+        )
+        .unwrap();
+        let before_bytes = dir.to_bytes().unwrap();
+        let before_records = dir.records().len();
+
+        let error = dir
+            .add_file_entry(&first, "IMG0002")
+            .expect_err("another record's File ID is not an idempotent repeat");
+        assert!(error.to_string().contains("duplicate"), "{error}");
+        assert_eq!(dir.records().len(), before_records);
+        assert_eq!(
+            dir.to_bytes().unwrap(),
+            before_bytes,
+            "the directory is unchanged"
+        );
+
+        // The same instance under its own file ID, or a new unused one, still
+        // returns the existing leaf without changing the directory.
+        for file_id in ["IMG0001", "IMG0003"] {
+            let again = dir.add_file_entry(&first, file_id).unwrap();
+            assert_eq!(again.instance, entry.instance);
+            assert_eq!(dir.records().len(), before_records);
+            assert_eq!(dir.to_bytes().unwrap(), before_bytes);
+        }
     }
 
     #[test]
@@ -4127,6 +4283,80 @@ mod tests {
     }
 
     #[test]
+    fn invalid_verification_datetimes_leave_the_directory_empty() {
+        for bad in [
+            // Equal-endpoint query range.
+            "20260101120000-20260101120000",
+            // Open-end and open-start query ranges.
+            "20260101120000-",
+            "-20260101120000",
+            // Legacy '&' offset.
+            "20260101120000&+0500",
+        ] {
+            let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+            file.dataset
+                .insert_str(Tag::VERIFICATION_FLAG, Vr::Cs, "VERIFIED");
+            let mut item = Dataset::new();
+            item.insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, bad);
+            file.dataset
+                .insert_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE)
+                .push(item);
+            let mut dir = DicomDirectory::new("MYFS");
+            let error = dir
+                .add_file(&file, "SR0001")
+                .expect_err("VerificationDateTime must be a single stored DT");
+            assert!(
+                error.to_string().contains("VerificationDateTime"),
+                "{bad}: {error}"
+            );
+            assert!(
+                dir.records().is_empty(),
+                "{bad} must not create directory records"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_source_timezone_is_rejected_for_local_verification_datetimes() {
+        for (dt, zone) in [
+            // These would concatenate into different valid DTs.
+            ("2026", "0101"),
+            ("20260101", "1200"),
+            // These are not valid UTC offsets.
+            ("20260101120000", "0500"),
+            // A truncated offset and fraction-like digits are not UTC offsets.
+            ("20260101120000", "+050"),
+            ("20260101120000", ".1234"),
+            ("20260101120000", "&+0500"),
+            ("20260101120000", "+1500"),
+            ("20260101120000", "-0000"),
+        ] {
+            let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+            file.dataset
+                .insert_str(Tag::VERIFICATION_FLAG, Vr::Cs, "VERIFIED");
+            file.dataset
+                .insert_str(Tag::TIMEZONE_OFFSET_FROM_UTC, Vr::Sh, zone);
+            let mut item = Dataset::new();
+            item.insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, dt);
+            file.dataset
+                .insert_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE)
+                .push(item);
+            let mut dir = DicomDirectory::new("MYFS");
+            let error = dir
+                .add_file(&file, "SR0001")
+                .expect_err("a malformed source timezone must be rejected");
+            assert!(
+                error.to_string().contains("TimezoneOffsetFromUTC"),
+                "{zone}: {error}"
+            );
+            assert!(
+                dir.records().is_empty(),
+                "{zone} must not create directory records"
+            );
+        }
+    }
+
+    #[test]
     fn a_verified_sr_requires_and_copies_verification_datetime() {
         // PS3.3 F.5.25: VerificationDateTime is Type 1C, required when
         // VerificationFlag is VERIFIED.
@@ -4339,6 +4569,26 @@ mod tests {
                 .is_empty(),
             "ContentDescription is Type 2 and must be present zero-length"
         );
+        // PS3.6: ContentLabel (0070,0080) is CS, not SH.
+        assert_eq!(
+            leaf.dataset.get_element(Tag::CONTENT_LABEL).unwrap().vr(),
+            Vr::Cs,
+            "ContentLabel must be encoded as CS"
+        );
+        let path = temp_path("presentation-content-label");
+        dir.save(&path).unwrap();
+        let reopened = DicomDirectory::open(&path).unwrap();
+        let record = &reopened.records()[3];
+        assert_eq!(
+            record.dataset.get_element(Tag::CONTENT_LABEL).unwrap().vr(),
+            Vr::Cs,
+            "ContentLabel must stay CS after a file write/reopen"
+        );
+        assert_eq!(
+            record.dataset.try_get_str(Tag::CONTENT_LABEL).as_deref(),
+            Some("PRES")
+        );
+        let _ = std::fs::remove_file(path);
 
         // A present Type 2 value is copied.
         let mut file = presentation_instance("P1", "1.2.3", "1.2.4", "1.2.5");

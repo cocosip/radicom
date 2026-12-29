@@ -607,7 +607,13 @@ impl TemporalCoordinates {
             }
             TemporalRange::DateTimes(values) => {
                 for value in values {
-                    crate::model::dicom_datetime::parse_dt(value)?;
+                    crate::validation::validate_stored_temporal(Vr::Dt, value).map_err(
+                        |message| {
+                            Error::Data(DataError::Other {
+                                message: format!("invalid TCOORD Referenced DateTime: {message}"),
+                            })
+                        },
+                    )?;
                 }
             }
             TemporalRange::SamplePositions(values) => {
@@ -2820,5 +2826,24 @@ mod tests {
             .scoord_value()
             .is_none());
         assert!(pixel_origin_interpretation_of(&bad_vr).is_err());
+    }
+
+    #[test]
+    fn tcoord_referenced_datetimes_are_stored_single_values() {
+        let point = |value: &str| {
+            TemporalCoordinates::new(
+                TemporalRangeType::Point,
+                TemporalRange::DateTimes(vec![value.into()]),
+            )
+        };
+        assert!(point("20260101120000-0500").is_ok());
+        for bad in [
+            "-20260101120000+0000",
+            "20260101120000-20260101130000",
+            "20260101120000&+0500",
+            "20260101120000-0000",
+        ] {
+            assert!(point(bad).is_err(), "{bad}");
+        }
     }
 }

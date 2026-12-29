@@ -171,11 +171,19 @@ impl DicomWriter {
     ///
     /// This opt-in check follows nested charset declarations and reader fallbacks.
     /// It reports the first affected tag without including the patient's text.
-    /// Raw byte values pass through unchanged and are never materialized here.
+    /// Raw byte values pass through unchanged and are not materialized here,
+    /// except Private Creator Data Elements, whose bytes are checked against
+    /// the Default Character Repertoire.
+    ///
+    /// Under a multi-valued Specific Character Set, a Person Name alphabetic
+    /// group that requires an ISO 2022 code extension or contains ESC is
+    /// rejected (PS3.5 §6.2.1). The default writer still round-trips such
+    /// legacy values through an alternate; this check reports them by tag.
     pub fn validate_text_encoding(ds: &Dataset) -> Result<(), Error> {
         fn check(ds: &Dataset, inherited: Option<&Charsets>) -> Result<(), Error> {
             let charset = Charsets::resolve(ds, inherited)?;
             for item in ds.items() {
+                check_private_creator_item(item)?;
                 match item {
                     DicomItem::Sequence(seq) => {
                         for child in seq.items() {
@@ -188,6 +196,13 @@ impl DicomWriter {
                         };
                         if text.is_ascii() && !text.contains('\x1b') {
                             continue;
+                        }
+                        if e.vr() == Vr::Pn {
+                            check_pn_first_groups(
+                                e,
+                                text,
+                                charset.as_ref().filter(|c| c.declared),
+                            )?;
                         }
                         let Some(encoded) = encode_value(e, charset.as_ref())? else {
                             continue;
@@ -277,6 +292,9 @@ impl DicomWriter {
                  (PS3.5 §7.5); remove the orphan item before writing",
                 item.tag()
             )));
+        }
+        if matches!(item, DicomItem::Sequence(_)) {
+            check_private_creator_item(item)?;
         }
         let DicomItem::Sequence(seq) = item else {
             return Ok(Measured {
@@ -398,6 +416,7 @@ impl DicomWriter {
         charset: Option<&Charsets>,
         out: &mut ByteTargetWriter<W>,
     ) -> Result<u64, Error> {
+        check_private_creator_item(item)?;
         match item {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
@@ -632,6 +651,7 @@ impl DicomWriter {
         syntax: &TransferSyntax,
         charset: Option<&Charsets>,
     ) -> Result<u64, Error> {
+        check_private_creator_item(item)?;
         // Same rule as `write_item`: a length that cannot be written must not be
         // measured either, or the caller fails at the wrong place.
         if item.tag().group() == 0xFFFE {
@@ -808,6 +828,9 @@ fn encode_value<'a>(
         // Unreachable from the writer: both call sites stream `Bytes` first.
         return Ok(None);
     };
+    if e.tag().is_private_creator_slot() {
+        return Ok(Some(std::borrow::Cow::Borrowed(text.as_bytes())));
+    }
     let bytes = match charset {
         // Every encoder preserves pure ASCII. UTF-8 without a
         // designation also preserves the entire input byte-for-byte.
@@ -859,6 +882,86 @@ fn encode_value<'a>(
         }
     };
     Ok(Some(bytes))
+}
+
+/// PS3.5 §6.2.1: under a multi-valued Specific Character Set, the alphabetic
+/// (first `=`-delimited) group of each Person Name value uses Value 1 only and
+/// may not carry ISO 2022 code extensions. The default writer still encodes a
+/// legacy group that needs an alternate so existing files round-trip; this
+/// opt-in check rejects such a group (and any embedded ESC) by tag only.
+fn check_pn_first_groups(
+    e: &DicomElement,
+    text: &str,
+    charset: Option<&Charsets>,
+) -> Result<(), Error> {
+    for value in text.split('\\') {
+        let first_group = value.split_once('=').map_or(value, |(group, _)| group);
+        if first_group.contains('\x1b') {
+            return Err(Error::other(format!(
+                "{}: Person Name alphabetic group contains ESC",
+                e.tag()
+            )));
+        }
+        let Some(charset) = charset else {
+            continue;
+        };
+        let encoded = encode_multi_charset_declared(
+            first_group,
+            charset.first,
+            &charset.alternates,
+            true,
+            charset.first_designator,
+            charset.strict_ascii,
+            charset.strict_jis0201,
+        );
+        if encoded.contains(&0x1B) {
+            return Err(Error::other(format!(
+                "{}: Person Name alphabetic group requires ISO 2022 code extensions",
+                e.tag()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// PS3.5 §7.8.1: a Private Creator Data Element uses VR LO, single-valued
+/// Default Character Repertoire text. Reject a wrong VR (UN, SQ, ...) before
+/// touching bytes, enforce the LO limit before materializing a lazy buffer, and
+/// check raw bytes without permissive decoding.
+fn check_private_creator_item(item: &DicomItem) -> Result<(), Error> {
+    let tag = item.tag();
+    if !tag.is_private_creator_slot() {
+        return Ok(());
+    }
+    let DicomItem::Element(element) = item else {
+        return Err(private_creator_error(
+            tag,
+            format!(
+                "Private Creator Data Elements must use VR LO (PS3.5 §7.8.1), not {}",
+                item.vr().code()
+            ),
+        ));
+    };
+    crate::validation::validate_private_creator_vr(element.vr())
+        .map_err(|reason| private_creator_error(tag, reason))?;
+    match element.value() {
+        ElementValue::Str(text) => {
+            crate::validation::validate_private_creator_bytes(text.as_bytes())
+                .map_err(|reason| private_creator_error(tag, reason))
+        }
+        ElementValue::Bytes(buffer) => {
+            if let Err(reason) = crate::validation::validate_private_creator_size(buffer.size()) {
+                return Err(private_creator_error(tag, reason));
+            }
+            let bytes = buffer.data()?;
+            crate::validation::validate_private_creator_bytes(&bytes)
+                .map_err(|reason| private_creator_error(tag, reason))
+        }
+    }
+}
+
+fn private_creator_error(tag: &Tag, reason: impl std::fmt::Display) -> Error {
+    Error::other(format!("{tag}: {reason}"))
 }
 
 /// A `BulkDataURI` carrier holds no bytes until the caller resolves it; writing
@@ -1138,6 +1241,89 @@ mod tests {
     }
 
     #[test]
+    fn pn_alphabetic_groups_use_value_one_without_designators() {
+        // PS3.5 §6.2.1: the alphabetic (first `=`-delimited) group of each VM
+        // uses Value 1 only and carries no ISO 2022 designator, even when
+        // Value 1 is spelled as an ISO 2022 term; the ideographic group keeps
+        // its alternate designation.
+        let mut ds = Dataset::new();
+        ds.insert_str(
+            Tag::SPECIFIC_CHARACTER_SET,
+            Vr::Cs,
+            "ISO 2022 IR 100\\ISO 2022 IR 144",
+        );
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Müller^Jürgen=Ж\\Émile^René=Ж");
+        DicomWriter::validate_text_encoding(&ds).unwrap();
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let expected: &[u8] =
+            b"M\xFCller^J\xFCrgen=\x1B-L\xB6\x1B-A\\\xC9mile^Ren\xE9=\x1B-L\xB6\x1B-A";
+        assert!(
+            bytes.windows(expected.len()).any(|w| w == expected),
+            "PN bytes: {bytes:02X?}"
+        );
+        assert_eq!(
+            DicomWriter::default().dataset_length(&ds, &le()).unwrap(),
+            bytes.len() as u64
+        );
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(
+            back.get_str(Tag::PATIENT_NAME).unwrap(),
+            "Müller^Jürgen=Ж\\Émile^René=Ж"
+        );
+
+        // UTF-8, GBK and GB18030 keep their single-repertoire policy.
+        for charset in ["ISO_IR 192", "GBK", "GB18030"] {
+            let mut ds = Dataset::new();
+            ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, charset);
+            ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "王^小明=王");
+            DicomWriter::validate_text_encoding(&ds).unwrap();
+        }
+    }
+
+    #[test]
+    fn validate_text_encoding_rejects_legacy_pn_first_groups_using_escapes() {
+        // Legacy values still round-trip through an alternate in the default
+        // writer; the opt-in check reports the tag without the stored text.
+        for (charset, name) in [
+            ("ISO 2022 IR 100\\ISO 2022 IR 144", "Ж^Ж=Ж"),
+            ("\\ISO 2022 IR 87", "やまだ^たろう"),
+            ("\\ISO 2022 IR 149", "김희중"),
+        ] {
+            let mut ds = Dataset::new();
+            ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, charset);
+            ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, name);
+            let bytes = encode(&ds, &le(), WriteOptions::default());
+            let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+            assert_eq!(
+                back.get_str(Tag::PATIENT_NAME).unwrap(),
+                name,
+                "legacy round-trip changed for {charset}"
+            );
+            let error = DicomWriter::validate_text_encoding(&ds)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("(0010,0010)"), "{charset}: {error}");
+            assert!(
+                !error.contains(name) && !error.contains(charset),
+                "the error must name the tag only: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_text_encoding_rejects_esc_in_a_pn_alphabetic_group() {
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO_IR 192");
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe\u{1B}^John=山田");
+        let error = DicomWriter::validate_text_encoding(&ds)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("(0010,0010)"), "{error}");
+        assert!(!error.contains("Doe") && !error.contains('山'), "{error}");
+    }
+
+    #[test]
     fn charset_latin5_alternate_designates_turkish() {
         let mut ds = Dataset::new();
         ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "\\ISO 2022 IR 148");
@@ -1191,6 +1377,233 @@ mod tests {
         assert!(
             error.to_string().contains("Default Character Repertoire"),
             "expected the AE repertoire error: {error}"
+        );
+    }
+
+    #[test]
+    fn private_creator_slots_stay_in_the_default_repertoire() {
+        // PS3.5 §7.8.1: even with UTF-8 declared, a Private Creator Data
+        // Element may only hold single-valued Default Character Repertoire
+        // text, so the reader's creator binding matches the decoded element.
+        let slot = Tag::new(0x0029, 0x0010);
+        for bad in ["ACMÉ", "ACME\u{1B}-A", "ACME\tX", "ACME\0X", "ACME\\BETA"] {
+            let mut ds = Dataset::new();
+            ds.set_validation(false);
+            ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO_IR 192");
+            ds.insert_str(slot.clone(), Vr::Lo, bad);
+            let writer = DicomWriter::default();
+            let mut out = Vec::new();
+            let error = writer
+                .write_dataset(&ds, &le(), &mut out)
+                .expect_err("non-conformant creator value must be refused");
+            assert!(
+                error.to_string().contains("Private Creator"),
+                "{bad:?}: the error names the slot: {error}"
+            );
+            assert!(out.is_empty(), "{bad:?} refused before writing bytes");
+            assert!(
+                writer.dataset_length(&ds, &le()).is_err(),
+                "{bad:?}: the length path reports it too"
+            );
+            assert!(
+                DicomWriter::validate_text_encoding(&ds).is_err(),
+                "{bad:?}: the text encoding check reports it too"
+            );
+        }
+
+        // An ASCII creator still writes and round-trips under a declared charset.
+        let mut ok = Dataset::new();
+        ok.set_validation(false);
+        ok.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO_IR 192");
+        ok.insert_str(slot.clone(), Vr::Lo, "ACME");
+        let bytes = encode(&ok, &le(), WriteOptions::default());
+        assert_eq!(
+            DicomWriter::default().dataset_length(&ok, &le()).unwrap(),
+            bytes.len() as u64
+        );
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(&slot).unwrap(), "ACME");
+
+        // Ordinary LO text still preserves non-ASCII with a declared charset.
+        let mut lo = Dataset::new();
+        lo.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO_IR 192");
+        lo.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "Müller 王");
+        let bytes = encode(&lo, &le(), WriteOptions::default());
+        assert!(bytes
+            .windows("Müller 王".len())
+            .any(|w| w == "Müller 王".as_bytes()));
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "Müller 王");
+        DicomWriter::validate_text_encoding(&lo).unwrap();
+    }
+
+    #[test]
+    fn byte_backed_private_creator_slots_are_checked_on_measure_and_write() {
+        let slot = Tag::new(0x0029, 0x0010);
+        let bad_bytes: [&[u8]; 7] = [
+            &b"ACM\xE9"[..],
+            &b"ACME\x1B-A"[..],
+            &b"ACME\\BETA"[..],
+            &b"ACME\x01"[..],
+            &b"ACME\0"[..],
+            &b"ACME\t"[..],
+            &b"ACME\x7F"[..],
+        ];
+        for bad in bad_bytes {
+            let mut ds = Dataset::new();
+            ds.set_validation(false);
+            ds.insert_or_update(DicomElement::new_bytes(
+                slot.clone(),
+                Vr::Lo,
+                Arc::new(MemoryBuffer::from(bad.to_vec())),
+            ));
+            let writer = DicomWriter::default();
+            let mut out = Vec::new();
+            assert!(
+                writer.write_dataset(&ds, &le(), &mut out).is_err(),
+                "{bad:?}"
+            );
+            assert!(out.is_empty(), "{bad:?} refused before writing bytes");
+            assert!(writer.dataset_length(&ds, &le()).is_err(), "{bad:?} length");
+            assert!(
+                DicomWriter::validate_text_encoding(&ds).is_err(),
+                "{bad:?} text check"
+            );
+        }
+
+        let mut ok = Dataset::new();
+        ok.set_validation(false);
+        ok.insert_or_update(DicomElement::new_bytes(
+            slot.clone(),
+            Vr::Lo,
+            Arc::new(MemoryBuffer::from(b"ACME".to_vec())),
+        ));
+        let bytes = encode(&ok, &le(), WriteOptions::default());
+        assert_eq!(
+            DicomWriter::default().dataset_length(&ok, &le()).unwrap(),
+            bytes.len() as u64
+        );
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(&slot).unwrap(), "ACME");
+
+        // A lazy non-creator private value is still streamed without `data()`.
+        let mut ordinary = Dataset::new();
+        ordinary.set_validation(false);
+        ordinary.insert_or_update(DicomElement::new_bytes(
+            Tag::new(0x0029, 0x1001),
+            Vr::Lo,
+            Arc::new(StreamOnlyBuffer(b"ACME1".to_vec())),
+        ));
+        let bytes = encode(&ordinary, &le(), WriteOptions::default());
+        assert_eq!(
+            DicomWriter::default()
+                .dataset_length(&ordinary, &le())
+                .unwrap(),
+            bytes.len() as u64
+        );
+    }
+
+    #[test]
+    fn nested_private_creator_slots_are_checked_on_measure_and_write() {
+        let slot = Tag::new(0x0029, 0x0010);
+        let mut item = Dataset::new();
+        item.set_validation(false);
+        item.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO_IR 192");
+        item.insert_str(slot, Vr::Lo, "ACMÉ");
+        let mut ds = Dataset::new();
+        ds.insert_sequence(Tag::REFERENCED_STUDY_SEQUENCE)
+            .push(item);
+        let mut out = Vec::new();
+        let writer = DicomWriter::default();
+        assert!(writer.write_dataset(&ds, &le(), &mut out).is_err());
+        assert!(out.is_empty());
+        assert!(writer.dataset_length(&ds, &le()).is_err());
+    }
+
+    #[test]
+    fn private_creator_slots_reject_wrong_vr_and_oversized_buffers() {
+        let slot = Tag::new(0x0029, 0x0010);
+        let writer = DicomWriter::default();
+        let mut invalid = Vec::new();
+
+        // UN is byte-backed; use the materialization guard so a wrong VR is
+        // rejected before `data()` is called.
+        let mut un = Dataset::new();
+        un.set_validation(false);
+        un.insert_or_update(DicomElement::new_bytes(
+            slot.clone(),
+            Vr::Un,
+            Arc::new(StreamOnlyBuffer(b"ACME".to_vec())),
+        ));
+        invalid.push(("UN", un));
+
+        let mut sh = Dataset::new();
+        sh.set_validation(false);
+        sh.insert_or_update(DicomElement::new_str(slot.clone(), Vr::Sh, "ACME"));
+        invalid.push(("SH", sh));
+
+        let mut sq = Dataset::new();
+        sq.set_validation(false);
+        sq.insert_sequence(slot.clone());
+        invalid.push(("SQ", sq));
+
+        let mut long_str = Dataset::new();
+        long_str.set_validation(false);
+        long_str.insert_str(slot.clone(), Vr::Lo, "A".repeat(65));
+        invalid.push(("oversized text", long_str));
+
+        for (label, ds) in invalid {
+            let mut out = Vec::new();
+            assert!(
+                writer.write_dataset(&ds, &le(), &mut out).is_err(),
+                "{label} must be refused"
+            );
+            assert!(out.is_empty(), "{label} refused before writing bytes");
+            assert!(
+                writer.dataset_length(&ds, &le()).is_err(),
+                "{label} length path"
+            );
+            assert!(
+                DicomWriter::validate_text_encoding(&ds).is_err(),
+                "{label} text encoding check"
+            );
+        }
+
+        // An oversized lazy buffer is rejected from `size()` without `data()`.
+        let mut oversized = Dataset::new();
+        oversized.set_validation(false);
+        oversized.insert_or_update(DicomElement::new_bytes(
+            slot,
+            Vr::Lo,
+            Arc::new(StreamOnlyBuffer(vec![b'A'; 65])),
+        ));
+        let mut out = Vec::new();
+        assert!(writer.write_dataset(&oversized, &le(), &mut out).is_err());
+        assert!(out.is_empty());
+        assert!(writer.dataset_length(&oversized, &le()).is_err());
+        assert!(DicomWriter::validate_text_encoding(&oversized).is_err());
+    }
+
+    #[test]
+    fn writer_keeps_legacy_repeated_private_creator_identifiers() {
+        // Full Dataset::validate rejects duplicate slot reservations, but the
+        // writer keeps round-tripping legacy datasets that repeat an identifier.
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_str(Tag::new(0x0029, 0x0010), Vr::Lo, "ACME");
+        ds.insert_str(Tag::new(0x0029, 0x0011), Vr::Lo, "ACME ");
+        let writer = DicomWriter::default();
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        assert_eq!(
+            writer.dataset_length(&ds, &le()).unwrap(),
+            bytes.len() as u64
+        );
+        DicomWriter::validate_text_encoding(&ds).unwrap();
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::new(0x0029, 0x0010)).unwrap(), "ACME");
+        assert_eq!(
+            back.get_str(Tag::new(0x0029, 0x0011)).unwrap().trim(),
+            "ACME"
         );
     }
 

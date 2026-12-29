@@ -91,6 +91,67 @@ async fn read_pdu_with_progress<S: tokio::io::AsyncRead + Unpin>(
     }
 }
 
+/// Keeps only the configured Role Selection items whose SOP Class is actually
+/// proposed by an A-ASSOCIATE-RQ presentation context.
+///
+/// PS3.7 §D.3.3.4 defines Role Selection for the SOP Classes the requestor
+/// proposes; sending an item for any other class would invent a negotiation
+/// the presentation contexts do not carry.
+fn roles_for_proposed_classes(
+    roles: &[crate::pdu::RoleSelection],
+    contexts: &[PresentationContext],
+) -> Vec<crate::pdu::RoleSelection> {
+    roles
+        .iter()
+        .filter(|role| {
+            contexts
+                .iter()
+                .any(|context| context.abstract_syntax == role.sop_class)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Derives the roles granted for one presentation context from an
+/// A-ASSOCIATE-AC, relative to the merged Role Selection items actually sent
+/// in the request.
+///
+/// PS3.7 §D.3.3.4: a response for a SOP Class (or a role bit) that was not
+/// proposed is ignored. With no proposed item for the class the response is
+/// entirely unsolicited and the default roles remain: requestor SCU, acceptor
+/// SCP (represented by an empty role list). For a proposed class, accepted
+/// bits are intersected with the offered bits, explicit denials stay recorded
+/// as a false/false entry, and an unanswered proposal keeps the default.
+fn roles_granted_for_context(
+    abstract_syntax: &str,
+    proposed_roles: &[crate::pdu::RoleSelection],
+    granted_roles: &[crate::pdu::RoleSelection],
+) -> Vec<crate::pdu::RoleSelection> {
+    if !proposed_roles
+        .iter()
+        .any(|role| role.sop_class == abstract_syntax)
+    {
+        return Vec::new();
+    }
+    // The outgoing list is already merged by `build_user_information`; fold
+    // defensively so a caller passing several items gets the union offered.
+    let (offered_scu, offered_scp) = proposed_roles
+        .iter()
+        .filter(|role| role.sop_class == abstract_syntax)
+        .fold((false, false), |(scu, scp), role| {
+            (scu || role.scu_role, scp || role.scp_role)
+        });
+    granted_roles
+        .iter()
+        .filter(|role| role.sop_class == abstract_syntax)
+        .map(|granted| crate::pdu::RoleSelection {
+            sop_class: abstract_syntax.to_string(),
+            scu_role: offered_scu && granted.scu_role,
+            scp_role: offered_scp && granted.scp_role,
+        })
+        .collect()
+}
+
 /// An open association from the SCU side (expert layer).
 pub struct Association {
     pub(crate) stream:
@@ -278,12 +339,19 @@ impl Association {
         let mut request = Associate::new(called_ae, calling_ae);
         request.application_context = APPLICATION_CONTEXT.to_string();
         request.presentation_contexts = presentation_contexts;
+        // PS3.7 §D.3.3.4: Role Selection items may only name SOP Classes the
+        // request's presentation contexts actually propose.
+        let offered_roles =
+            roles_for_proposed_classes(&options.role_selections, &request.presentation_contexts);
         let mut user = crate::association::build_user_information(
             options.max_pdu_length,
             IMPLEMENTATION_CLASS_UID,
             IMPLEMENTATION_VERSION_NAME,
-            options.role_selections.clone(),
+            offered_roles,
         );
+        // The exact merged Role Selection items placed in the RQ (one per SOP
+        // Class). The AC is interpreted only against these proposals.
+        let proposed_roles = user.role_selections.clone();
         user.async_operations = Some(options.async_operations);
         user.extended_negotiations = options.extended_negotiations.clone();
         // L4: the item is optional and encoded only when configured; without
@@ -320,8 +388,8 @@ impl Association {
                 }
                 async_operations = accept.user_information.async_operations.unwrap_or_default();
                 options.async_operations.validate_answer(async_operations)?;
-                // the AC echoes the roles it granted; they apply to whichever
-                // context carries that abstract syntax (review #16)
+                // Our role proposals are the exact merged items sent in the
+                // RQ, not the raw configured list (PS3.7 §D.3.3.4).
                 let granted_roles = accept.user_information.role_selections;
                 // A peer may answer only the contexts it accepted (PS3.8 §9.3.3
                 // says it answers each, but real PACS drop the rejected ones).
@@ -376,11 +444,11 @@ impl Association {
                         // from the request we just sent rather than failing the
                         // whole association over a redundant field.
                         let abstract_syntax = rq.abstract_syntax.clone();
-                        let roles = granted_roles
-                            .iter()
-                            .filter(|role| role.sop_class == abstract_syntax)
-                            .cloned()
-                            .collect();
+                        let roles = roles_granted_for_context(
+                            &abstract_syntax,
+                            &proposed_roles,
+                            &granted_roles,
+                        );
                         Ok(crate::association::NegotiatedContext {
                             id: pc.id,
                             abstract_syntax,
@@ -3432,6 +3500,249 @@ impl Association {
             self.pending.insert(*id);
         }
         Ok(reserved)
+    }
+}
+
+#[cfg(test)]
+mod role_selection_tests {
+    use super::*;
+    use crate::association::sop_class;
+    use crate::pdu::RoleSelection;
+
+    fn verification_context() -> PresentationContext {
+        PresentationContext::new(
+            1,
+            sop_class::VERIFICATION,
+            vec![
+                syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.uid().to_string(),
+                syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid().to_string(),
+            ],
+        )
+    }
+
+    /// Runs [`Association::open`] against a wire peer that accepts the RQ with
+    /// the role items returned by `accept_roles`, answers C-ECHO, and confirms
+    /// release. Returns the opened association, the RQ role items that reached
+    /// the wire, and the peer task.
+    async fn open_scripted(
+        contexts: Vec<PresentationContext>,
+        options: ClientOptions,
+        accept_roles: impl FnOnce(&Associate) -> Vec<RoleSelection> + Send + 'static,
+    ) -> (Association, Vec<RoleSelection>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Some(Pdu::AssociateRq(rq)) = read_pdu(&mut stream).await.unwrap() else {
+                panic!("expected an A-ASSOCIATE-RQ");
+            };
+            sent_tx
+                .send(rq.user_information.role_selections.clone())
+                .unwrap();
+            let mut accept = Associate::new(rq.called_ae.clone(), rq.calling_ae.clone());
+            accept.presentation_contexts = rq
+                .presentation_contexts
+                .iter()
+                .map(|pc| PresentationContext {
+                    id: pc.id,
+                    abstract_syntax: String::new(),
+                    transfer_syntaxes: pc.transfer_syntaxes.first().cloned().into_iter().collect(),
+                    result: 0,
+                })
+                .collect();
+            accept.user_information.role_selections = accept_roles(&rq);
+            write_pdu(&mut stream, &Pdu::AssociateAc(accept))
+                .await
+                .unwrap();
+
+            let mut assembler = PdvAssembler::new();
+            loop {
+                match read_pdu(&mut stream).await.unwrap() {
+                    Some(Pdu::PData(pdata)) => {
+                        for unit in assembler.push_pdata(&pdata).unwrap() {
+                            if unit.stream != Stream::Command {
+                                continue;
+                            }
+                            let request = command_from_bytes(&unit.bytes).unwrap();
+                            if request.field == CommandField::CEchoRq {
+                                let response =
+                                    Command::response(&request, crate::dimse::status::SUCCESS)
+                                        .unwrap();
+                                let pdu = Pdu::PData(crate::pdu::PData {
+                                    pdvs: vec![crate::pdu::Pdv {
+                                        context_id: unit.context_id,
+                                        is_command: true,
+                                        is_last: true,
+                                        data: command_bytes(&response).unwrap().into(),
+                                    }],
+                                });
+                                write_pdu(&mut stream, &pdu).await.unwrap();
+                            }
+                        }
+                    }
+                    Some(Pdu::ReleaseRq) => {
+                        write_pdu(&mut stream, &Pdu::ReleaseRp).await.unwrap();
+                        break;
+                    }
+                    Some(other) => panic!("unexpected PDU: {other:?}"),
+                    None => break,
+                }
+            }
+        });
+        let association = Association::open(addr, "SCU", "SCP", contexts, options)
+            .await
+            .unwrap();
+        let sent_roles = sent_rx.await.unwrap();
+        (association, sent_roles, peer)
+    }
+
+    fn role(sop_class: &str, scu_role: bool, scp_role: bool) -> RoleSelection {
+        RoleSelection {
+            sop_class: sop_class.to_string(),
+            scu_role,
+            scp_role,
+        }
+    }
+
+    #[tokio::test]
+    async fn open_sends_only_roles_for_proposed_classes_with_duplicates_merged() {
+        let options = ClientOptions {
+            role_selections: vec![
+                role(radicom::uids::CT_IMAGE_STORAGE, false, true),
+                role(sop_class::VERIFICATION, true, false),
+                role(sop_class::VERIFICATION, false, true),
+            ],
+            ..Default::default()
+        };
+        let (association, sent_roles, peer) =
+            open_scripted(vec![verification_context()], options, |_| {
+                vec![role(sop_class::VERIFICATION, true, true)]
+            })
+            .await;
+
+        assert_eq!(
+            sent_roles,
+            vec![role(sop_class::VERIFICATION, true, true)],
+            "only proposed SOP classes are sent, with their duplicate role items merged"
+        );
+        let context = association
+            .contexts()
+            .find_abstract(sop_class::VERIFICATION)
+            .expect("verification context accepted");
+        assert_eq!(
+            context.roles,
+            vec![role(sop_class::VERIFICATION, true, true)],
+            "the accept is matched against the actual merged RQ proposal",
+        );
+
+        association.release().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsolicited_accept_roles_leave_the_default_requestor_scu() {
+        let (mut association, sent_roles, peer) = open_scripted(
+            vec![verification_context()],
+            ClientOptions::default(),
+            |_| {
+                vec![
+                    role(sop_class::VERIFICATION, false, true),
+                    role(radicom::uids::CT_IMAGE_STORAGE, true, true),
+                ]
+            },
+        )
+        .await;
+
+        assert!(
+            sent_roles.is_empty(),
+            "the default requestor proposes no Role Selection item"
+        );
+        let contexts = association.contexts();
+        let context = contexts
+            .find_abstract(sop_class::VERIFICATION)
+            .expect("verification context accepted");
+        assert!(
+            context.roles.is_empty(),
+            "unsolicited AC role items must be ignored entirely"
+        );
+        assert!(
+            contexts.can_scu(sop_class::VERIFICATION),
+            "the requestor keeps its default SCU role"
+        );
+        assert!(!contexts.peer_holds_scp_role(sop_class::VERIFICATION));
+        assert!(!contexts.negotiated_roles());
+
+        let response = association
+            .send_c_echo(sop_class::VERIFICATION)
+            .await
+            .unwrap();
+        assert_eq!(response.status, crate::dimse::status::SUCCESS);
+
+        association.release().await.unwrap();
+        peer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn accept_roles_never_grant_unoffered_bits_and_preserve_denials_and_defaults() {
+        let cases = [
+            (
+                role(sop_class::VERIFICATION, true, false),
+                vec![role(sop_class::VERIFICATION, true, true)],
+                vec![role(sop_class::VERIFICATION, true, false)],
+                "an extra SCP grant is ignored when only SCU was offered",
+            ),
+            (
+                role(sop_class::VERIFICATION, false, true),
+                vec![role(sop_class::VERIFICATION, true, true)],
+                vec![role(sop_class::VERIFICATION, false, true)],
+                "an extra SCU grant is ignored when only SCP was offered",
+            ),
+            (
+                role(sop_class::VERIFICATION, false, true),
+                vec![role(sop_class::VERIFICATION, true, false)],
+                vec![role(sop_class::VERIFICATION, false, false)],
+                "an offered role denied while an unoffered bit is set stays denied",
+            ),
+            (
+                role(sop_class::VERIFICATION, true, false),
+                vec![
+                    role(sop_class::VERIFICATION, true, true),
+                    role(sop_class::VERIFICATION, false, true),
+                ],
+                vec![
+                    role(sop_class::VERIFICATION, true, false),
+                    role(sop_class::VERIFICATION, false, false),
+                ],
+                "duplicate AC role items are tolerated and masked independently",
+            ),
+            (
+                role(sop_class::VERIFICATION, false, true),
+                Vec::new(),
+                Vec::new(),
+                "an unanswered proposal keeps the default requestor SCU roles",
+            ),
+        ];
+        for (proposed, returned, expected, reason) in cases {
+            let options = ClientOptions {
+                role_selections: vec![proposed.clone()],
+                ..Default::default()
+            };
+            let (association, sent_roles, peer) =
+                open_scripted(vec![verification_context()], options, move |_| {
+                    returned.clone()
+                })
+                .await;
+            assert_eq!(sent_roles, vec![proposed], "{reason}");
+            let context = association
+                .contexts()
+                .find_abstract(sop_class::VERIFICATION)
+                .expect("verification context accepted");
+            assert_eq!(context.roles, expected, "{reason}");
+
+            association.release().await.unwrap();
+            peer.await.unwrap();
+        }
     }
 }
 

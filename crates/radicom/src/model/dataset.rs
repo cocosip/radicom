@@ -10,7 +10,7 @@ use crate::model::tag::Tag;
 use crate::model::transfer_syntax::{syntaxes, TransferSyntax};
 use crate::model::vr::Vr;
 use encoding_rs::Encoding;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 /// An ordered DICOM dataset: items sorted by tag (iteration equals file
@@ -796,8 +796,24 @@ impl Dataset {
     }
 
     fn validate_items(&self, check_creators: bool) -> Result<(), Error> {
+        let mut reserved: HashSet<(u16, String)> = HashSet::new();
         for item in self.items.values() {
             let tag = item.tag();
+            // PS3.5 §7.8.1: a Private Creator Data Element is a single LO
+            // value, never UN or a sequence (element slots are LO-checked by
+            // validate_element below).
+            if tag.is_private_creator_slot() && !matches!(item, DicomItem::Element(_)) {
+                let reason = match crate::validation::validate_private_creator_vr(item.vr()) {
+                    Ok(()) => String::new(),
+                    Err(reason) => reason,
+                };
+                return Err(Error::Validation(crate::error::ValidationFailure {
+                    tag: TagRef(tag.group(), tag.element()),
+                    vr: item.vr().code(),
+                    content: String::new(),
+                    reason,
+                }));
+            }
             if check_creators && tag.is_private() && tag.element() >= 0x1000 {
                 // PS3.5 §7.8.1: the block must be reserved in this dataset.
                 let slot = Tag::new(tag.group(), tag.element() >> 8);
@@ -823,6 +839,27 @@ impl Dataset {
                     }
                 }
                 DicomItem::Fragments(_) => {}
+            }
+            if check_creators && tag.is_private_creator_slot() {
+                let DicomItem::Element(element) = item else {
+                    continue;
+                };
+                let creator = element.get::<String>(None)?;
+                let creator = creator.trim();
+                if creator.is_empty() {
+                    continue;
+                }
+                if !reserved.insert((tag.group(), creator.to_string())) {
+                    return Err(Error::Validation(crate::error::ValidationFailure {
+                        tag: TagRef(tag.group(), tag.element()),
+                        vr: Vr::Lo.code(),
+                        content: creator.to_string(),
+                        reason: format!(
+                            "private creator {creator:?} reserves multiple slots in group {:04X}",
+                            tag.group()
+                        ),
+                    }));
+                }
             }
         }
         Ok(())
@@ -1232,6 +1269,127 @@ mod tests {
         let seq = outer.insert_sequence(Tag::REFERENCED_STUDY_SEQUENCE);
         seq.push(inner);
         assert!(outer.validate().is_err(), "invalid nested item is detected");
+    }
+
+    #[test]
+    fn private_creator_slots_are_validated_in_the_default_repertoire() {
+        // PS3.5 §7.8.1: a Private Creator Data Element is LO but only
+        // Default Character Repertoire, single-valued.
+        let slot = Tag::new(0x0029, 0x0010);
+        for bad in ["ACMÉ", "ACME\u{1B}-A", "ACME\tX", "ACME\0X", "ACME\\BETA"] {
+            let mut ds = Dataset::new();
+            ds.set_validation(false);
+            ds.insert_str(slot.clone(), Vr::Lo, bad);
+            let err = ds.validate().unwrap_err();
+            assert!(matches!(err, Error::Validation(_)), "{bad:?}: {err}");
+            assert!(ds.validate_values().is_err(), "{bad:?} values");
+        }
+
+        // Nested items are validated recursively.
+        let mut inner = Dataset::new();
+        inner.set_validation(false);
+        inner.insert_str(slot.clone(), Vr::Lo, "ACMÉ");
+        let mut outer = Dataset::new();
+        outer
+            .insert_sequence(Tag::REFERENCED_STUDY_SEQUENCE)
+            .push(inner);
+        assert!(outer.validate().is_err(), "nested creator slot is checked");
+
+        // Byte-backed creator slots are checked too.
+        let mut bytes = Dataset::new();
+        bytes.set_validation(false);
+        bytes.insert_or_update(DicomElement::new_bytes(
+            slot.clone(),
+            Vr::Lo,
+            std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(
+                b"ACM\xE9".to_vec(),
+            )),
+        ));
+        assert!(bytes.validate().is_err());
+
+        // ASCII creator slots remain valid.
+        let mut ok = Dataset::new();
+        ok.set_validation(false);
+        ok.insert_str(slot, Vr::Lo, "ACME");
+        ok.validate().expect("ASCII creator slot is valid");
+    }
+
+    #[test]
+    fn private_creator_slots_require_lo_and_unique_reservations_in_full_validation() {
+        let slot = Tag::new(0x0029, 0x0010);
+
+        // Wrong VR (byte-backed UN or SQ) is rejected by both explicit modes.
+        let mut un = Dataset::new();
+        un.set_validation(false);
+        un.insert_or_update(DicomElement::new_bytes(
+            slot.clone(),
+            Vr::Un,
+            std::sync::Arc::new(MemoryBuffer::from(b"ACME".to_vec())),
+        ));
+        assert!(un.validate().is_err());
+        assert!(un.validate_values().is_err());
+
+        let mut sq = Dataset::new();
+        sq.insert_sequence(slot.clone()).push(Dataset::new());
+        assert!(sq.validate().is_err());
+        assert!(sq.validate_values().is_err());
+
+        // Raw byte-backed LO content with a trailing NUL is rejected.
+        let mut nul = Dataset::new();
+        nul.set_validation(false);
+        nul.insert_or_update(DicomElement::new_bytes(
+            slot.clone(),
+            Vr::Lo,
+            std::sync::Arc::new(MemoryBuffer::from(b"ACME\0".to_vec())),
+        ));
+        assert!(nul.validate().is_err());
+        assert!(nul.validate_values().is_err());
+
+        // The same identifier (ignoring LO space padding, case-sensitive) may
+        // not reserve two slots in one group; validate_values stays lenient.
+        let mut duplicate = Dataset::new();
+        duplicate.set_validation(false);
+        duplicate.insert_str(Tag::new(0x0029, 0x0010), Vr::Lo, "ACME");
+        duplicate.insert_str(Tag::new(0x0029, 0x0011), Vr::Lo, "ACME ");
+        assert!(duplicate.validate().is_err());
+        duplicate
+            .validate_values()
+            .expect("validate_values does not check reservations");
+
+        // Different groups, different case and nested items are distinct scopes.
+        let mut legal = Dataset::new();
+        legal.set_validation(false);
+        legal.insert_str(Tag::new(0x0029, 0x0010), Vr::Lo, "ACME");
+        legal.insert_str(Tag::new(0x0031, 0x0010), Vr::Lo, "ACME");
+        legal.insert_str(Tag::new(0x0029, 0x0011), Vr::Lo, "acme");
+        let mut nested = Dataset::new();
+        nested.set_validation(false);
+        nested.insert_str(slot.clone(), Vr::Lo, "ACME");
+        legal
+            .insert_sequence(Tag::REFERENCED_STUDY_SEQUENCE)
+            .push(nested);
+        legal
+            .validate()
+            .expect("different groups, case and nested items are legal");
+
+        // A duplicate inside one nested item is rejected there.
+        let mut nested_duplicate = Dataset::new();
+        nested_duplicate.set_validation(false);
+        nested_duplicate.insert_str(Tag::new(0x0029, 0x0010), Vr::Lo, "ACME");
+        nested_duplicate.insert_str(Tag::new(0x0029, 0x0011), Vr::Lo, "ACME ");
+        let mut outer = Dataset::new();
+        outer
+            .insert_sequence(Tag::REFERENCED_STUDY_SEQUENCE)
+            .push(nested_duplicate);
+        assert!(outer.validate().is_err());
+        outer.validate_values().expect("lenient on reservations");
+
+        // Empty slots remain legal and do not reserve an identifier.
+        let mut empty = Dataset::new();
+        empty.set_validation(false);
+        empty.insert_str(Tag::new(0x0029, 0x0010), Vr::Lo, "");
+        empty.insert_str(Tag::new(0x0029, 0x0011), Vr::Lo, "");
+        empty.validate().expect("empty slots are not rejected");
     }
 
     #[test]

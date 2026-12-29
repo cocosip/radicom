@@ -167,9 +167,10 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   `Error::Data` instead. Values are never wrapped into the target width.
 - **A private creator reservation is scoped to one Item** (PS3.5 §7.8.1). The reader starts
   each Item with an empty creator table and restores the enclosing table on exit. An unreserved
-  element keeps its raw wire tag on read. Explicit validation rejects a missing or mismatched local
-  creator. `validate_values()` checks VR content and multiplicity recursively without checking
-  reservations or assigning creators, for legacy data imports.
+  element keeps its raw wire tag on read. Full `Dataset::validate()` rejects a missing or
+  mismatched local creator and duplicate private identifiers within a group and Item;
+  `validate_values()` checks VR content and multiplicity recursively without any reservation
+  checks or assigning creators, for legacy data imports.
 
 ---
 
@@ -188,8 +189,11 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   (PS3.5 §6.1.2.5.3). IR 148 uses `ESC - M`. IR 58 writes only the 7,445 assigned GB 2312 cells
   and accepts GBK extensions on read. A character outside all declared ISO 2022 repertoires becomes `?`.
   `DicomWriter::validate_text_encoding` checks whether stored strings round-trip, including nested
-  items, without writing a file. Local charset declarations take priority over inherited declarations,
-  which in turn take priority over parse-time fallbacks.
+  items, without writing a file. It also enforces PS3.5's PN rule: the first component group uses
+  Value 1 only, with no escapes for names representable there, so the opt-in check rejects a legacy
+  alphabetic group that requires a code extension; default output retains legacy write
+  compatibility. Local charset declarations take priority over inherited declarations, which in turn
+  take priority over parse-time fallbacks.
 - **Single-byte `ISO_IR nnn` terms must map to the corresponding ISO-8859-x**, never to a Windows code
   page: `ISO_IR 109/110/126/127/138/144/148` map to `iso-8859-3/4/7/6/8/5/9`. The exception is
   `ISO_IR 166`, which maps to `windows-874` — the WHATWG alias of TIS-620, and a superset of it.
@@ -222,16 +226,22 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   Table 6.2-1 is notation — `&` stands for the sign and is not a wire byte — so the legacy `&±HHMM`
   spelling is only tolerated on input. A bare offset is four digits (never two) and may follow any valid
   DT precision (`20240101-0500`, `202401011200-0500`); `2024-2025` remains a year range because `-2025`
-  is not a legal offset. The same offset is peeled off the *right* component of a range
-  (`…-20240101130000-0500`) so its sign is not counted as a second separator. TM second `60` is the
-  leap second and is accepted.
-  UI accepts digits and dots only, never spaces, and at most one trailing NUL which is legal only after an
-  odd-length UID; in a multi-valued field it may appear only at the end of the last value. UC allows ESC
+  is not a legal offset. Either endpoint of a DT range can carry an explicit offset
+  (`…-20240101130000-0500`, `20240101120000+0100-…`); an offset's `-` is a sign, not a range
+  separator. Second `60` is the leap-second syntax and is accepted in TM and DT.
+  UI accepts digits and dots only, never spaces, and at most one trailing NUL, which is legal only after an
+  odd length of the entire field including delimiters and only on the final UID. UC allows ESC
   (ISO 2022 escapes) and rejects every other C0 control, including TAB, and DEL.
   Control characters below 0x20 (except the allowed escapes) and DEL (0x7F) are rejected in text VRs.
 - DA, TM and DT **ranges must be ordered**: `20240307-20240305` and `120000-090000` are validation
   errors. DA (always full precision), complete (`HHMMSS`) TM and complete DT components are ordered;
   components of different precision are not comparable (`0900` may mean `09:00:xx`) and are accepted.
+  A DT range with explicit offsets on both endpoints compares absolute instants, not wall clocks;
+  mixed known/unknown offsets cannot be ordered without the dataset's TimezoneOffsetFromUTC, so they
+  are accepted. A negative offset on either endpoint is a sign, not a range separator. Fractional
+  seconds participate in ordering, and second `60` is valid leap-second syntax in TM and DT. Query
+  validation accepts an open start or end (`-20240305`, `20240305-`, and the TM/DT equivalents); the
+  bounds are compared only when both are present.
   fo-dicom's `ValidateDA`/`ValidateDT` never compare the two sides; a backwards range can never match a
   query, so rejecting it is deliberate hardening rather than parity.
 - UR (0008,0120) has no dedicated validator in fo-dicom either: it is checked only for length, the
@@ -249,6 +259,10 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   A multi-valued list uses the ISO 2022 code-extension terms
   (Table C.12-3/C.12-4), its first value must be single-byte (an empty first value means
   `ISO 2022 IR 6`) and multi-byte alternates are allowed only from value 2.
+  Private Creator Data Elements `(gggg,00xx)` are LO-only, at most 64 characters, single-valued,
+  and validated and written in the Default Character Repertoire regardless of `(0008,0005)`:
+  non-ASCII, ISO 2022 ESC, control characters including a raw NUL, and the multi-value backslash
+  are rejected (PS3.5 §7.8.1).
 
 ---
 
@@ -678,8 +692,10 @@ identical, so command goldens and existing callers are unaffected.
   A-ABORT, because no rejection reason describes it. Both are deliberate.
 - There is exactly one Role Selection item per SOP Class (PS3.7 §D.3.3.4): a caller that negotiates
   several contexts for one class has its roles merged into a single item (union of the requested roles)
-  before the user information is built. A peer's duplicates are tolerated, since some implementations
-  send them.
+  before the user information is built. Only classes with a proposed presentation context are sent,
+  and only proposed role bits are taken from the AC: unproposed classes or bits are ignored, and an
+  unanswered proposal keeps the default roles. A peer's duplicates are tolerated, since some
+  implementations send them.
 - The message control header of a PDV is read for bits 0/1 only: PS3.8 §E.2 makes bits 2-7 reserved and
   forbids the receiver from checking them.
 
@@ -833,6 +849,8 @@ identical, so command goldens and existing callers are unaffected.
   a host (PS3.19 A.1.5). The writer checks ports and percent escapes, rejects fragments and preserves
   the original URI spelling when escaping XML. This validation applies only to Native XML.
   PN permits at most three `=`-separated groups with up to five `^`-separated components each.
+  A literal CR in text is written as the numeric character reference `&#xD;` because XML 1.0 §2.11
+  normalizes literal line endings to LF; LF and TAB stay literal.
 - A private data element is written as `gggg00ee` with its `privateCreator` attribute; one without a
   creator is an error. A `<Fragment>` has no Native XML representation and is a typed error.
 - PN uses the three groups (Alphabetic / Ideographic / Phonetic).
@@ -860,14 +878,26 @@ identical, so command goldens and existing callers are unaffected.
   zero-length when absent. For SR DOCUMENT, ConceptNameCodeSequence must contain exactly one item,
   and ContentSequence copies only the root's HAS CONCEPT MOD items. For VERIFIED reports, the
   record takes the latest VerificationDateTime from VerifyingObserverSequence (C.17.2, F.5.25).
-  Comparison accounts for explicit UTC offsets and the source TimezoneOffsetFromUTC.
-  Mixing known offsets with unknown local times returns an error before creating records.
+  Each observer's VerificationDateTime is validated as a stored DT before any timezone is appended:
+  query ranges (including equal-endpoint and open-ended ranges), legacy `&` offsets and other
+  query-only syntax are rejected before any record is created. When the observer value has no
+  offset, the source TimezoneOffsetFromUTC is used only if it is itself a valid UTC offset, and the
+  final combined value is validated too, so a non-offset string cannot concatenate into a different
+  valid DT; valid negative offsets are preserved. Comparison accounts for explicit UTC offsets and
+  the source TimezoneOffsetFromUTC. Mixing known offsets with unknown local times returns an error
+  before creating records.
   Key Object Selection Documents use the KEY OBJECT DOC record
   type (F.5.26): InstanceNumber, ContentDate, ContentTime and a single-item ConceptNameCodeSequence are
   required, CompletionFlag/VerificationFlag are not, and ContentSequence again carries only the root's
   HAS CONCEPT MOD items. PRESENTATION copies ContentLabel, ContentDescription and the conditional
-  sequences when present. A second record claiming the same ReferencedFileID is the same file twice and
-  is rejected.
+  sequences when present; ContentLabel is CS (PS3.6). A duplicate ReferencedFileID is accepted as an
+  idempotent repeat only when the resolved Patient → Study → Series → leaf chain ends at a leaf and
+  either that leaf's own ReferencedFileID matches or the record already owning the requested file ID
+  has the same SOP Instance UID (same-instance idempotence across hierarchies, FEAT-14); otherwise it
+  is a leaf collision and is rejected before any PATIENT/STUDY/SERIES record is created, leaving the
+  directory unchanged. Re-adding an already indexed instance under the same hierarchy stays
+  idempotent; a same-UID instance under a new hierarchy creates nothing when the file ID is already
+  owned.
 - `DicomDirectory::save` is atomic: the encoded directory is written to a unique sibling temporary file,
   flushed, and renamed over the destination; failures clean up the temporary file. The layout scan
   recognises SV/UV as long-header VRs alongside OV/UN.
@@ -923,9 +953,11 @@ identical, so command goldens and existing callers are unaffected.
   NumberOfTableRows/Columns (UL, ≥ 1) and a non-empty Cell Values Sequence; cell-level selector
   attributes are preserved but not deeply validated.
 - `StructuredReport::validate` checks common SR document attributes (identity, instance/content date/time,
-  study/series identity, Type 2 patient/study/equipment fields), completion/verification and the conditional
-  verifying observers. It rechecks imported value macros, coded-entry cardinality, finite spatial/temporal
-  data, reference identity and by-reference paths.
+  study/series identity including a present, nonempty `SeriesNumber` (PS3.3 C.17-1), Type 2
+  patient/study/equipment fields), completion/verification and the conditional verifying observers.
+  Stored temporal values (DA/TM/DT) must be single values: query ranges are rejected. It rechecks
+  imported value macros, coded-entry cardinality, finite spatial/temporal data, reference identity and
+  by-reference paths.
 - PS3.3 C.18.1: a NUM item has a Type 2 Measured Value Sequence (zero or one item); an empty sequence is
   valid only with the Type 1C Numeric Value Qualifier Code Sequence, which explains the missing value.
 - PS3.3 C.18.3/C.18.4/C.18.5: a COMPOSITE, IMAGE or WAVEFORM item carries exactly one Referenced SOP
@@ -995,6 +1027,10 @@ identical, so command goldens and existing callers are unaffected.
   sequence of the same tag and VR, so no fragment payload (an icon, a private blob) survives.
 - The `D` action must respect VR: numeric-string VRs (DS/IS) get a valid number such as `"0"`, never the
   word `ANONYMOUS`.
+- PS3.15 E.3.10 allows retaining private attributes known to be safe. The built-in profile
+  classifies none as safe, so `RetainSafePrivate` removes every private attribute including its
+  private creator; a custom profile can retain known-safe private values only by also retaining
+  their corresponding private creators in its rows.
 - De-identification is declared, not implied (PS3.15 E.1.1): when the Basic Profile column is in effect,
   `anonymize_in_place` sets PatientIdentityRemoved `(0012,0062)` = `YES` and DeidentificationMethod
   `(0012,0063)`. An options-only run (`AnonOptions::bit(..)` without the baseline) removes only what its

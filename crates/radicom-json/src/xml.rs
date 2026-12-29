@@ -419,6 +419,10 @@ fn write_sequence(out: &mut String, sequence: &DicomSequence, depth: usize) -> R
 /// Escapes the five XML metacharacters and drops characters XML 1.0 does not
 /// allow (C0 controls other than tab/LF/CR, and the non-characters FFFE/FFFF),
 /// so a leniently parsed value cannot make the document ill-formed (FEAT-18).
+///
+/// XML 1.0 §2.11 turns a literal CR and CRLF into LF even under
+/// `xml:space="preserve"`, so CR (allowed in ST/LT/UT) is written as a
+/// character reference; LF and TAB stay literal.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -429,7 +433,8 @@ fn escape(text: &str) -> String {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
             // XML 1.0 Char production: #x9 | #xA | #xD | [#x20-#xD7FF] |...
-            '\u{9}' | '\u{A}' | '\u{D}' => out.push(ch),
+            '\u{9}' | '\u{A}' => out.push(ch),
+            '\u{D}' => out.push_str("&#xD;"),
             ch if (ch as u32) < 0x20 || ch == '\u{FFFE}' || ch == '\u{FFFF}' => {
                 out.push('\u{FFFD}')
             }
@@ -1270,5 +1275,58 @@ mod tests {
         assert!(xml.contains("&quot;hi&quot;"), "{xml}");
         assert!(xml.contains("&apos;bye&apos;"), "{xml}");
         assert!(xml.contains('\t'), "tab is valid XML text: {xml}");
+    }
+
+    #[test]
+    fn carriage_returns_survive_xml_line_end_normalization() {
+        use quick_xml::events::Event;
+        use quick_xml::Reader;
+        use quick_xml::XmlVersion;
+
+        let text = "A\r\nB\rC\nD\tE";
+        for vr in [Vr::St, Vr::Ut] {
+            let mut ds = Dataset::new();
+            ds.insert_str(Tag::new(0x7776, 0x1010), vr, text);
+            let xml = dataset_to_xml(&ds).unwrap();
+            assert!(
+                !xml.contains('\r'),
+                "{vr:?}: literal CR would be normalized to LF: {xml:?}"
+            );
+            assert!(
+                xml.contains("A&#xD;\nB&#xD;C\nD\tE"),
+                "{vr:?}: CR is a character reference while LF and TAB stay literal: {xml:?}"
+            );
+
+            // Parse the emitted Value with XML 1.0 line-end normalization:
+            // quick_xml's xml_content() applies §2.11 to literal text, while
+            // numeric character references resolve to the referenced character.
+            let value_start = "<Value number=\"1\">";
+            let start = xml.find(value_start).expect("value start") + value_start.len();
+            let end = xml[start..].find("</Value>").expect("value end") + start;
+            let mut reader = Reader::from_str(&xml[start..end]);
+            reader.config_mut().trim_text(false);
+            let mut parsed = String::new();
+            loop {
+                match reader.read_event().expect("well-formed XML") {
+                    Event::Text(t) => {
+                        parsed.push_str(&t.xml_content(XmlVersion::Implicit1_0));
+                    }
+                    Event::GeneralRef(r) => {
+                        if let Some(ch) = r.resolve_char_ref().expect("valid char ref") {
+                            parsed.push(ch);
+                        } else if let Some(entity) =
+                            quick_xml::escape::resolve_predefined_entity(r.as_ref())
+                        {
+                            parsed.push_str(entity);
+                        } else {
+                            panic!("unknown entity in XML text: {r:?}");
+                        }
+                    }
+                    Event::Eof => break,
+                    _ => {}
+                }
+            }
+            assert_eq!(parsed, text, "{vr:?}: {xml:?}");
+        }
     }
 }

@@ -28,7 +28,14 @@ use std::sync::Arc;
 pub enum AnonOption {
     /// Basic Profile: the PS3.15 baseline de-identification (CSV column 0).
     BasicProfile = 0,
-    /// Retain Safe Private Option: keep private attributes marked safe.
+    /// Retain Safe Private Option: keep private attributes known to be safe
+    /// (PS3.15 E.3.10).
+    ///
+    /// The built-in profile classifies no private attribute as safe, so enabling
+    /// this option with [`SecurityProfile::basic`] removes every private
+    /// attribute including its private creator. A custom profile marks safe
+    /// private values in its own rows and must retain their private creators as
+    /// well.
     RetainSafePrivate = 1,
     /// Retain UID Option: keep UIDs instead of replacing them.
     RetainUids = 2,
@@ -421,6 +428,13 @@ impl SecurityProfile {
     ///
     /// The 655-row table is parsed once per process and shared; earlier this
     /// re-parsed the CSV on every call (~316 µs each).
+    ///
+    /// PS3.15 E.3.10 allows retaining private attributes known to be safe. The
+    /// built-in table classifies none as safe, so enabling
+    /// [`AnonOption::RetainSafePrivate`] removes every private attribute
+    /// including its private creator; supply a custom profile through
+    /// [`Self::parse`] whose rows retain known-safe values and their
+    /// corresponding private creators.
     pub fn basic() -> Self {
         static BASIC: Lazy<SecurityProfile> = Lazy::new(|| {
             SecurityProfile::parse(include_str!("ps3.15.csv"))
@@ -727,9 +741,11 @@ mod tests {
     #[test]
     fn an_option_skips_rows_that_do_not_take_part_in_it() {
         // The leading row (`[0-9A-F]{3}[13579BDF],...` → X under BasicProfile,
-        // C under RetainSafePrivate) matches every odd private tag, but it has
-        // no CleanGraph cell; the graph rows below it must still be reachable
-        // (fo-dicom: one table per option, rows with an empty cell are absent).
+        // and also X under RetainSafePrivate because the built-in profile has
+        // no verified safe-private allowlist) matches every odd private tag,
+        // but it has no CleanGraph cell; the graph rows below it must still be
+        // reachable (fo-dicom: one table per option, rows with an empty cell
+        // are absent).
         let profile = SecurityProfile::basic();
         assert_eq!(
             profile.action_for("5011,1234", AnonOption::CleanGraph),
@@ -751,7 +767,7 @@ mod tests {
         );
         assert_eq!(
             profile.action_for("5011,1234", AnonOption::RetainSafePrivate),
-            Some(Action::Clean)
+            Some(Action::Remove)
         );
 
         // a tag no row covers under the option still has no action

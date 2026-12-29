@@ -599,7 +599,8 @@ pub fn encode_multi_charset_with(
     first_designator: Option<&'static [u8]>,
 ) -> Vec<u8> {
     // No declared term is known here, so Shift_JIS is treated as ISO_IR 13.
-    encode_multi_charset_declared(text, first, alternates, pn, first_designator, false, true)
+    let mode = if pn { PnMode::LowLevel } else { PnMode::Other };
+    encode_multi_charset_declared_impl(text, first, alternates, mode, first_designator, false, true)
 }
 
 /// Writer entry point carrying the declared term's strictness.
@@ -609,11 +610,59 @@ pub fn encode_multi_charset_with(
 /// encoding is replaced with `?`. `strict_jis_x_0201` is true for declared
 /// ISO_IR 13 / ISO 2022 IR 13 terms and false for a parse-time fallback
 /// encoding, which may legitimately carry Shift_JIS double-byte text.
+///
+/// Under a multi-valued Specific Character Set, a PN alphabetic group that
+/// Value 1 can encode directly omits all ISO 2022 designators (PS3.5 §6.2.1);
+/// a legacy group that needs an alternate keeps the escape-emitting path so
+/// existing files still round-trip (the opt-in writer validation rejects it).
 pub(crate) fn encode_multi_charset_declared(
     text: &str,
     first: &'static Encoding,
     alternates: &[&'static Encoding],
     pn: bool,
+    first_designator: Option<&'static [u8]>,
+    strict_ascii: bool,
+    strict_jis_x_0201: bool,
+) -> Vec<u8> {
+    let mode = if pn { PnMode::Declared } else { PnMode::Other };
+    encode_multi_charset_declared_impl(
+        text,
+        first,
+        alternates,
+        mode,
+        first_designator,
+        strict_ascii,
+        strict_jis_x_0201,
+    )
+}
+
+/// How the shared declared encoder treats PN delimiters and the PS3.5 §6.2.1
+/// alphabetic-group rule.
+#[derive(Clone, Copy)]
+enum PnMode {
+    Other,
+    LowLevel,
+    Declared,
+}
+
+impl PnMode {
+    fn is_pn(self) -> bool {
+        !matches!(self, Self::Other)
+    }
+
+    fn applies_first_group_rule(self) -> bool {
+        matches!(self, Self::Declared)
+    }
+}
+
+/// Shared declared encoder; `PnMode::Declared` enables the PS3.5 §6.2.1
+/// PN alphabetic-group handling for the writer, while the public low-level
+/// [`encode_multi_charset_with`] keeps its designator-per-run contract.
+fn encode_multi_charset_declared_impl(
+    text: &str,
+    first: &'static Encoding,
+    alternates: &[&'static Encoding],
+    mode: PnMode,
     first_designator: Option<&'static [u8]>,
     strict_ascii: bool,
     strict_jis_x_0201: bool,
@@ -626,7 +675,32 @@ pub(crate) fn encode_multi_charset_declared(
     }
 
     let mut bytes = Vec::with_capacity(text.len() + 8);
-    for segment in split_at_resets(text, pn) {
+    let pn = mode.is_pn();
+    let segments = split_at_resets(text, pn);
+    // PS3.5 §6.2.1: with a multi-valued SpecificCharacterSet, the alphabetic
+    // (first `=`-delimited) group of each PN value uses Value 1 only and
+    // carries no ISO 2022 designators, even when Value 1 is an ISO 2022 IR 100
+    // etc. A single-byte Value 1 that represents the whole group is written
+    // directly (including after `^` and in every VM). An unrepresentable group
+    // that needs an alternate keeps the escape-emitting path below for legacy
+    // round-trips; validate_text_encoding rejects those instead.
+    let single_byte_designator =
+        first_designator.is_some_and(|designator| designator.get(1).copied() != Some(b'$'));
+    let omit_first_group = if mode.applies_first_group_rule() && single_byte_designator {
+        pn_first_group_flags(&segments, first, strict_ascii, strict_jis_x_0201)
+    } else {
+        Vec::new()
+    };
+    for (index, segment) in segments.iter().copied().enumerate() {
+        if matches!(omit_first_group.get(index), Some(true)) {
+            bytes.extend_from_slice(&encode_strict(
+                first,
+                segment,
+                strict_ascii,
+                strict_jis_x_0201,
+            ));
+            continue;
+        }
         // Write the delimiter and ASCII prefix before any new designation.
         let Some(start) = segment.find(|c: char| !c.is_ascii()) else {
             bytes.extend_from_slice(segment.as_bytes());
@@ -705,6 +779,38 @@ pub(crate) fn encode_multi_charset_declared(
         }
     }
     bytes
+}
+
+/// Per-segment flags for PN alphabetic groups that fit a single-byte Value 1
+/// (PS3.5 §6.2.1). Each VM's text before its first `=` is checked as a whole,
+/// so an unrepresentable legacy group keeps the escape-emitting path for all
+/// of its components.
+fn pn_first_group_flags(
+    segments: &[&str],
+    first: &'static Encoding,
+    strict_ascii: bool,
+    strict_jis_x_0201: bool,
+) -> Vec<bool> {
+    let mut omit = vec![false; segments.len()];
+    let mut start = 0usize;
+    while start < segments.len() {
+        let mut value_end = start + 1;
+        while value_end < segments.len() && !segments[value_end].starts_with('\\') {
+            value_end += 1;
+        }
+        let group_end = segments[start..value_end]
+            .iter()
+            .position(|segment| segment.starts_with('='))
+            .map_or(value_end, |offset| start + offset);
+        if segments[start..group_end]
+            .iter()
+            .all(|segment| segment_can_encode(first, segment, strict_ascii, strict_jis_x_0201))
+        {
+            omit[start..group_end].fill(true);
+        }
+        start = value_end;
+    }
+    omit
 }
 
 /// PS3.5 §6.1.2.5.3 reset positions: any control character other than ESC,
@@ -1435,6 +1541,45 @@ mod tests {
             iso2022_designator_for_term("ISO 2022 IR 58"),
         );
         assert_eq!(plain, b"Doe^John".to_vec());
+    }
+
+    #[test]
+    fn pn_alphabetic_groups_omit_single_byte_designators_but_keep_legacy_groups() {
+        let latin = charset_encoding("ISO 2022 IR 100");
+        let cyrillic = charset_encoding("ISO 2022 IR 144");
+        let designator = iso2022_designator_for_term("ISO 2022 IR 100");
+        let encoded = encode_multi_charset_declared(
+            "Müller^Jürgen=Ж\\Émile^René=Ж",
+            latin,
+            &[cyrillic],
+            true,
+            designator,
+            false,
+            false,
+        );
+        assert_eq!(
+            encoded,
+            b"M\xFCller^J\xFCrgen=\x1B-L\xB6\x1B-A\\\xC9mile^Ren\xE9=\x1B-L\xB6\x1B-A".to_vec(),
+            "first groups use Value 1 only; = groups keep their designators"
+        );
+        assert_eq!(
+            decode_multi_charset(&encoded, latin, true),
+            "Müller^Jürgen=Ж\\Émile^René=Ж"
+        );
+
+        // An unrepresentable legacy group still round-trips through the
+        // alternate with the existing escapes.
+        let legacy = encode_multi_charset_declared(
+            "Ж^Ж=Ж",
+            latin,
+            &[cyrillic],
+            true,
+            designator,
+            false,
+            false,
+        );
+        assert!(legacy.windows(3).any(|w| w == b"\x1B-L"));
+        assert_eq!(decode_multi_charset(&legacy, latin, true), "Ж^Ж=Ж");
     }
 
     #[test]

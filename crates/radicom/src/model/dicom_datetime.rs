@@ -50,6 +50,14 @@ fn date_from_ymd(year: i32, month: u32, day: u32) -> Result<NaiveDate, Error> {
 }
 
 fn time_from_hms(hour: u32, min: u32, sec: u32, nano: u32) -> Result<NaiveTime, Error> {
+    // PS3.5 §6.2 allows second 60 for a leap second. chrono represents it as
+    // 59 seconds plus at least 1_000_000_000 ns; from_hms_nano_opt returns
+    // None (rather than panicking) when the components are out of range.
+    let (sec, nano) = if sec == 60 {
+        (59, nano + 1_000_000_000)
+    } else {
+        (sec, nano)
+    };
     NaiveTime::from_hms_nano_opt(hour, min, sec, nano).ok_or_else(|| {
         Error::Data(DataError::Other {
             message: format!("invalid time {hour:02}:{min:02}:{sec:02}.{nano:09}"),
@@ -312,28 +320,90 @@ pub fn parse_dt(s: &str) -> Result<Range<DtPoint>, Error> {
         })
     }
     // Try a single value first: a trailing -HH[MM][:MM] suffix binds as a
-    // UTC offset, so only a failed single parse falls back to splitting
-    // the value into a min-max range.
+    // UTC offset, so only a failed single parse falls back to splitting the
+    // value into a min-max range.
     if let Ok(p) = one(s) {
         return Ok(Range::new(p, p));
     }
-    match s.split_once('-') {
-        Some((a, b)) => {
-            let min = one(a)?;
-            let max = if b.is_empty() { min } else { one(b)? };
-            let reversed = match (min.to_fixed(), max.to_fixed()) {
-                (Some(min), Some(max)) => min > max,
-                (None, None) => min.naive > max.naive,
-                _ => false, // a missing offset depends on the containing dataset
-            };
-            if reversed {
-                return Err(Error::Data(DataError::Other {
-                    message: format!("DT range ends before it begins: \"{s}\""),
-                }));
-            }
-            Ok(Range::new(min, max))
+    if let Some(index) = find_dt_range_separator(s, false, true, |part| one(part).is_ok()) {
+        let min = one(&s[..index])?;
+        let end = &s[index + 1..];
+        let max = if end.is_empty() { min } else { one(end)? };
+        if dt_range_is_reversed(min, max) {
+            return Err(Error::Data(DataError::Other {
+                message: format!("DT range ends before it begins: \"{s}\""),
+            }));
         }
-        None => one(s).map(|p| Range::new(p, p)),
+        return Ok(Range::new(min, max));
+    }
+    one(s).map(|p| Range::new(p, p))
+}
+
+/// Finds the `-` that separates a DT range by trying each `-` from left to
+/// right until both sides are valid single components.
+///
+/// `is_component` is called only for non-empty sides. Open ends are allowed
+/// only where the caller sets the corresponding flag (PS3.4 C.2.2.2.5 query
+/// ranges omit one bound). A single DT component contains at most one `-` (its
+/// negative offset sign), so a range has at most three `-`; bailing out beyond
+/// that keeps malformed long values linear instead of quadratic.
+pub(crate) fn find_dt_range_separator(
+    s: &str,
+    allow_empty_start: bool,
+    allow_empty_end: bool,
+    mut is_component: impl FnMut(&str) -> bool,
+) -> Option<usize> {
+    let mut positions = [0usize; 3];
+    let mut count = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        if b == b'-' {
+            if count == positions.len() {
+                return None;
+            }
+            positions[count] = i;
+            count += 1;
+        }
+    }
+    for &i in &positions[..count] {
+        let left = &s[..i];
+        let right = &s[i + 1..];
+        if left.is_empty() && right.is_empty() {
+            continue;
+        }
+        if left.is_empty() {
+            if allow_empty_start && is_component(right) {
+                return Some(i);
+            }
+            continue;
+        }
+        if right.is_empty() {
+            if allow_empty_end && is_component(left) {
+                return Some(i);
+            }
+            continue;
+        }
+        if is_component(left) && is_component(right) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Whether a DT range's endpoints are ordered backwards.
+///
+/// PS3.4 C.2.2.2.5.3 compares endpoints accounting for UTC offsets: absolute
+/// instants when both carry an offset, local wall-clock values when neither
+/// does. With only one offset the other endpoint depends on the containing
+/// dataset's Time Zone Offset From UTC, so its order is unknown and not
+/// rejected here.
+pub(crate) fn dt_range_is_reversed(start: DtPoint, end: DtPoint) -> bool {
+    match (start.offset, end.offset) {
+        (Some(_), Some(_)) => match (start.to_fixed(), end.to_fixed()) {
+            (Some(start), Some(end)) => start > end,
+            _ => false,
+        },
+        (None, None) => start.naive > end.naive,
+        _ => false,
     }
 }
 
@@ -386,10 +456,18 @@ pub fn format_da(d: NaiveDate) -> String {
 /// Formats TM canonically: `HHMMSS[.F…]` — fraction only when non-zero,
 /// trailing zeros trimmed.
 pub fn format_tm(t: NaiveTime) -> String {
-    let mut s = format!("{:02}{:02}{:02}", t.hour(), t.minute(), t.second());
+    let nanos = t.nanosecond();
+    // A leap second is stored by chrono as second 59 plus >= 1e9 ns; print it
+    // back as second 60 (PS3.5 §6.2) and format only the fractional part.
+    let second = if nanos >= 1_000_000_000 {
+        60
+    } else {
+        t.second()
+    };
+    let mut s = format!("{:02}{:02}{:02}", t.hour(), t.minute(), second);
     // TM fractions are microseconds (PS3.5); a sub-microsecond value has no
     // printable fraction and must not leave a bare trailing '.' (review CORE-19).
-    let micros = t.nanosecond() / 1_000;
+    let micros = (nanos % 1_000_000_000) / 1_000;
     if micros > 0 {
         let frac = format!("{micros:06}");
         s.push('.');
@@ -673,6 +751,63 @@ mod tests {
             .to_fixed()
             .unwrap();
         assert_eq!(at.to_rfc3339(), "2026-10-29T12:00:00+08:00");
+    }
+
+    #[test]
+    fn dt_ranges_account_for_offsets() {
+        let r = parse_dt("20240101130000+0200-20240101120000+0000").unwrap();
+        assert!(r.min.to_fixed().unwrap() < r.max.to_fixed().unwrap());
+        assert!(parse_dt("20240101120000+0000-20240101130000+0200").is_err());
+
+        let r = parse_dt("20240101100000-0500-20240101110000-0500").unwrap();
+        assert_eq!(r.min.offset.map(|o| o.local_minus_utc()), Some(-5 * 3600));
+        assert_eq!(r.max.offset.map(|o| o.local_minus_utc()), Some(-5 * 3600));
+        let open = parse_dt("20240101100000-0500-").unwrap();
+        assert_eq!(open.min, open.max);
+        assert_eq!(open.min.offset.unwrap().local_minus_utc(), -5 * 3600);
+        assert!(
+            parse_dt("-20240101100000").is_err(),
+            "open start cannot be represented"
+        );
+        // A single offset leaves the other endpoint dependent on the dataset.
+        assert!(parse_dt("20240101130000-20240101120000-0500").is_ok());
+    }
+
+    #[test]
+    fn tm_and_dt_fraction_ordering_and_local_partial_ranges() {
+        assert!(parse_tm("090000.9-090000.10").is_err());
+        assert!(parse_tm("090000.10-090000.9").is_ok());
+        assert!(parse_tm("090000.10-090000.1").is_ok());
+
+        assert!(parse_dt("20240101090000.9-20240101090000.10").is_err());
+        assert!(parse_dt("20240101090000.10-20240101090000.9").is_ok());
+        assert!(parse_dt("20240101090000.10-20240101090000.1").is_ok());
+
+        assert!(parse_dt("20240101-202401").is_ok());
+        assert!(parse_dt("202401-20240101").is_ok());
+        assert!(parse_dt("20240101120000-2024010112").is_ok());
+        assert!(parse_dt("20240102-202401").is_err());
+    }
+
+    #[test]
+    fn leap_second_parses_and_formats() {
+        let leap = parse_tm("235960.5").unwrap().min;
+        assert_eq!(leap.second(), 59);
+        assert_eq!(leap.nanosecond(), 1_500_000_000);
+        assert_eq!(format_tm(leap), "235960.5");
+
+        let dt = parse_dt("20240101235960").unwrap().min;
+        assert_eq!(format_dt(dt), "20240101235960");
+        let dt_frac = parse_dt("20240101235960.123456").unwrap().min;
+        assert_eq!(format_dt(dt_frac), "20240101235960.123456");
+        assert!(parse_dt("20240101235960-20240102000000").is_ok());
+        assert!(parse_dt("20240102000000-20240101235960").is_err());
+    }
+
+    #[test]
+    fn malformed_long_dt_inputs_do_not_scan_quadratically() {
+        assert!(parse_dt(&"-".repeat(10_000)).is_err());
+        assert!(parse_dt(&"20240101-".repeat(5_000)).is_err());
     }
 }
 

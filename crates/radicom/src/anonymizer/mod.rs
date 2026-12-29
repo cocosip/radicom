@@ -16,6 +16,13 @@
 //! that keeps the original content — no meaningful text, structure or graphics
 //! survive. The `Clean*` options therefore do not weaken privacy compared with
 //! removal/blanking.
+//!
+//! # Built-in Retain Safe Private (PS3.15 E.3.10)
+//!
+//! The built-in profile classifies no private attribute as safe, so enabling
+//! [`AnonOption::RetainSafePrivate`] removes every private attribute including
+//! its private creator. A custom [`profile::SecurityProfile`] marks known-safe
+//! private values in its own rows and must retain their creators as well.
 
 use crate::anonymizer::profile::{Action, SecurityProfile};
 use crate::error::{DataError, Error};
@@ -80,6 +87,10 @@ impl Anonymizer {
     }
 
     /// Uses the built-in PS3.15 profile under a combination of options.
+    ///
+    /// Because the built-in profile classifies no private attribute as safe
+    /// (PS3.15 E.3.10), [`AnonOption::RetainSafePrivate`] removes every private
+    /// attribute including its private creator.
     pub fn with_options(options: impl Into<AnonOptions>) -> Self {
         Anonymizer::with_profile(SecurityProfile::basic(), options)
     }
@@ -1603,6 +1614,92 @@ mod tests {
             Some("ANONYMOUS"),
             "a CleanGraph-tagged private element is conservatively blanked, not left intact"
         );
+    }
+
+    #[test]
+    fn retain_safe_private_removes_unknown_private_creators_and_values() {
+        // PS3.15 E.3.10: the built-in RetainSafePrivate option has no verified
+        // safe-private allowlist. It must remove each private creator slot
+        // together with its bound private values, at the top level and inside
+        // a surviving sequence, leaving no orphan slot, stale creator binding
+        // or unsafe payload that would fail Dataset::validate().
+        use crate::model::private_creator::PrivateCreator;
+
+        fn assert_no_private(ds: &Dataset) {
+            for item in ds.items() {
+                assert!(
+                    !item.tag().is_private(),
+                    "private item survived anonymization: {}",
+                    item.tag()
+                );
+                if let DicomItem::Sequence(sequence) = item {
+                    for item in sequence.items() {
+                        assert_no_private(item);
+                    }
+                }
+            }
+        }
+
+        let creator = Arc::new(PrivateCreator::new("ACME 1.2"));
+        let top_creator_slot = Tag::new(0x0029, 0x0010);
+        let mut ds = Dataset::new();
+        // Inserting a dictionary-style private tag through the normal API
+        // reserves a genuine creator slot and binds the stored element to it.
+        ds.insert_or_update(DicomElement::new_str(
+            Tag::private(0x0029, 0x0001, creator.clone()),
+            Vr::Lo,
+            "UNSAFE-TOP-SECRET",
+        ));
+        ds.insert_str(
+            Tag::private(0x0029, 0x1002, creator.clone()),
+            Vr::Lo,
+            "UNSAFE-SECOND-VALUE",
+        );
+
+        let nested_creator = Arc::new(PrivateCreator::new("NESTED CREATOR"));
+        let mut nested = Dataset::new();
+        nested.insert_or_update(DicomElement::new_str(
+            Tag::private(0x0011, 0x0001, nested_creator),
+            Vr::Lo,
+            "UNSAFE-NESTED-SECRET",
+        ));
+        let nested_sequence = Tag::new(0x7776, 0x0010);
+        ds.insert_sequence(nested_sequence.clone()).push(nested);
+        assert_eq!(ds.get_str(&top_creator_slot).unwrap(), "ACME 1.2");
+        assert!(ds.contains(&Tag::private(0x0029, 0x1001, creator)));
+        ds.validate().unwrap();
+
+        for options in [
+            AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::RetainSafePrivate),
+            AnonOptions::bit(AnonOption::RetainSafePrivate),
+        ] {
+            let clean = Anonymizer::with_profile(SecurityProfile::basic(), options)
+                .anonymize(&ds)
+                .unwrap();
+            assert!(
+                !clean.contains(&top_creator_slot),
+                "the private creator slot must be removed with its values"
+            );
+            assert_no_private(&clean);
+            let nested_clean = clean
+                .try_get_sequence(&nested_sequence)
+                .expect("the public sequence survives");
+            assert_eq!(nested_clean.items().len(), 1);
+            let dump = clean.to_dump_string();
+            assert!(
+                !dump.contains("UNSAFE"),
+                "no private payload survives: {dump}"
+            );
+            assert!(
+                !dump.contains("ACME"),
+                "no private creator survives: {dump}"
+            );
+            assert!(
+                !dump.contains("NESTED CREATOR"),
+                "no nested private creator survives: {dump}"
+            );
+            clean.validate().unwrap();
+        }
     }
 
     #[test]

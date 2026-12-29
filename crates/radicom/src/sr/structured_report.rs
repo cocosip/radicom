@@ -313,19 +313,8 @@ impl StructuredReport {
         ] {
             required_text(dataset, tag, vr)?;
         }
-        // SeriesNumber (0020,0011) is Type 2: it must be present but may be
-        // zero-length, so check presence + VR + grammar without requiring a
-        // non-empty value.
-        {
-            let element = dataset.get_element(Tag::SERIES_NUMBER)?;
-            if element.vr() != Vr::Is {
-                return Err(invalid("incorrect VR for Type 2 SeriesNumber".into()));
-            }
-            let value = dataset.get_str(Tag::SERIES_NUMBER)?;
-            let decoded =
-                crate::model::element::DicomElement::new_str(Tag::SERIES_NUMBER, Vr::Is, value);
-            crate::validation::validate_element(&decoded)?;
-        }
+        // SeriesNumber (0020,0011) is Type 1 in Table C.17-1: required and non-empty.
+        required_text(dataset, Tag::SERIES_NUMBER, Vr::Is)?;
         if dataset.try_get_str(Tag::MODALITY).as_deref() != Some("SR") {
             return Err(invalid("SR Modality must be SR".into()));
         }
@@ -346,6 +335,9 @@ impl StructuredReport {
                 return Err(invalid(format!("incorrect VR for Type 2 {tag}")));
             }
             let value = dataset.get_str(&tag)?;
+            if matches!(vr, Vr::Da | Vr::Tm | Vr::Dt) && !value.is_empty() {
+                crate::validation::validate_stored_temporal(vr, &value).map_err(invalid)?;
+            }
             let decoded = crate::model::element::DicomElement::new_str(tag, vr, value);
             crate::validation::validate_element(&decoded)?;
         }
@@ -430,7 +422,11 @@ fn required_text(dataset: &Dataset, tag: Tag, vr: Vr) -> Result<String, Error> {
     if dataset.get_element(&tag)?.vr() != vr || (vr.is_multi_value() && value.contains('\\')) {
         return Err(invalid(format!("incorrect VR or multiplicity for {tag}")));
     }
-    crate::validation::validate_single(vr, &value).map_err(invalid)?;
+    if matches!(vr, Vr::Da | Vr::Tm | Vr::Dt) {
+        crate::validation::validate_stored_temporal(vr, &value).map_err(invalid)?;
+    } else {
+        crate::validation::validate_single(vr, &value).map_err(invalid)?;
+    }
     Ok(value)
 }
 
@@ -727,20 +723,75 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_type_two_series_number_is_valid() {
+    fn series_number_is_type_one_and_required() {
         let mut report = report_with(container());
-        // Type 2: present but may be zero-length.
+        // Type 1: present with a non-empty IS value.
+        report.validate().unwrap();
+        // ...zero-length is an error.
         report
             .file
             .dataset
             .insert_str(Tag::SERIES_NUMBER, Vr::Is, "");
-        report.validate().unwrap();
+        assert!(
+            report.validate().is_err(),
+            "SeriesNumber is Type 1 non-empty"
+        );
         //...but absent is still an error.
         report.file.dataset.remove(&Tag::SERIES_NUMBER);
         assert!(
             report.validate().is_err(),
-            "SeriesNumber is Type 2 and must be present"
+            "SeriesNumber is Type 1 and must be present"
         );
+    }
+
+    #[test]
+    fn stored_temporal_values_do_not_allow_query_ranges() {
+        for (tag, vr, bad) in [
+            (Tag::CONTENT_DATE, Vr::Da, "20260101-20260102"),
+            (Tag::CONTENT_TIME, Vr::Tm, "120000-130000"),
+            (Tag::PATIENT_BIRTH_DATE, Vr::Da, "20260101-"),
+            (Tag::STUDY_DATE, Vr::Da, "-20260101"),
+            (Tag::STUDY_TIME, Vr::Tm, "-120000"),
+        ] {
+            let mut report = report_with(container());
+            report.file.dataset.insert_str(tag.clone(), vr, bad);
+            assert!(report.validate().is_err(), "{tag} {bad}");
+        }
+        // A valid stored DT with a negative UTC offset is accepted.
+        let name = CodeItem::new("121071", "DCM").with_meaning("Finding");
+        let mut root = container();
+        root.add_child(ContentItem::date_time(
+            name.clone(),
+            Relationship::Contains,
+            "20260101120000-0500",
+        ));
+        report_with(root).validate().unwrap();
+        // DATETIME content values and TCOORD referenced DTs reject query ranges.
+        let mut root = container();
+        root.add_child(ContentItem::date_time(
+            name.clone(),
+            Relationship::Contains,
+            "-20260101120000+0000",
+        ));
+        assert!(report_with(root).validate().is_err());
+        let mut tcoord = ContentItem::tcoord(
+            name,
+            Relationship::Contains,
+            TemporalCoordinates::new(
+                TemporalRangeType::Point,
+                TemporalRange::DateTimes(vec!["20260101120000-0500".into()]),
+            )
+            .unwrap(),
+        )
+        .into_dataset();
+        tcoord.insert_str(
+            tags::REFERENCED_DATE_TIME,
+            Vr::Dt,
+            "20260101120000-20260101130000",
+        );
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(tcoord));
+        assert!(report_with(root).validate().is_err());
     }
 
     #[test]

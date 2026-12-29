@@ -4,8 +4,10 @@
 //! parsing runs with validation off (read-tolerant policy).
 
 use crate::error::{Error, TagRef, ValidationFailure};
-use crate::model::dicom_datetime::{parse_da, parse_dt, parse_tm};
-use crate::model::element::DicomElement;
+use crate::model::dicom_datetime::{
+    dt_range_is_reversed, find_dt_range_separator, parse_da, parse_dt, parse_tm,
+};
+use crate::model::element::{DicomElement, ElementValue};
 use crate::model::vr::Vr;
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -91,41 +93,46 @@ fn longer_than(s: &str, limit: usize) -> bool {
     s.chars().take(limit + 1).count() > limit
 }
 
+/// One DA component: a real calendar date `YYYYMMDD`.
+fn validate_da_component(part: &str) -> Result<(), String> {
+    let part = part.trim_end_matches(' ');
+    if part.len() != 8 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected YYYYMMDD".into());
+    }
+    // IO-09: `parse_da` validates the real calendar (month 1-12, day valid
+    // for the month/leap year), rejecting 20240000 / 20240231.
+    parse_da(part)
+        .map(|_| ())
+        .map_err(|_| "not a valid calendar date".to_string())
+}
+
 /// DA per PS3.3 C.3.1 / fo-dicom `ValidateDA`: one or two `YYYYMMDD`
 /// components joined by a single `-`, trailing spaces tolerated, and every
-/// component a real calendar date. Partial dates (`YYYY`, `YYYYMM`), `.`/`/`
-/// separators, a missing first component and month/day `00` are not conformant,
-/// even though the tolerant `parse_da` accepts the partial forms.
+/// component a real calendar date. PS3.4 C.2.2.2.5 query ranges may omit one
+/// end (`-20240305` or `20240305-`), but never both. Partial dates (`YYYY`,
+/// `YYYYMM`), `.`/`/` separators and month/day `00` are not conformant, even
+/// though the tolerant `parse_da` accepts the partial forms.
 fn validate_da(content: &str) -> Result<(), String> {
-    fn component(part: &str) -> Result<(), String> {
-        if part.len() != 8 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("expected YYYYMMDD".into());
-        }
-        // IO-09: `parse_da` validates the real calendar (month 1-12, day valid
-        // for the month/leap year), rejecting 20240000 / 20240231.
-        parse_da(part)
-            .map(|_| ())
-            .map_err(|_| "not a valid calendar date".to_string())
-    }
-
     let mut parts = content.split('-');
     let first = parts.next().unwrap_or("").trim_end_matches(' ');
     let second = parts.next().map(|p| p.trim_end_matches(' '));
     if parts.next().is_some() {
         return Err("more than one range separator".into());
     }
-    if first.is_empty() {
-        // rejects "-" and "-YYYYMMDD": a range needs its first component
+    if first.is_empty() && second.unwrap_or("").is_empty() {
+        // rejects "-" and an empty value: a range needs at least one end
         return Err("missing date component".into());
     }
-    component(first)?;
-    // a trailing separator ("YYYYMMDD-") is still tolerated as an open range
+    if !first.is_empty() {
+        validate_da_component(first)?;
+    }
+    // a trailing separator ("YYYYMMDD-") is an open range too
     if let Some(second) = second {
         if !second.is_empty() {
-            component(second)?;
+            validate_da_component(second)?;
             // PS3.3 C.3.1: a range starts at or before it ends. Both sides are
             // fixed-width YYYYMMDD, so the byte order is chronological.
-            if first > second {
+            if !first.is_empty() && first > second {
                 return Err("range ends before it begins".into());
             }
         }
@@ -213,28 +220,15 @@ fn validate_tm_component(part: &str) -> Result<(), String> {
             return Err("fraction needs SS and 1-6 digits".into());
         }
     }
-    // PS3.5 §6.2: second 60 is the leap second and is valid. The tolerant
-    // parser cannot represent it (chrono has no leap seconds), so its hour and
-    // minute are checked here instead of rejecting the value.
-    if main.len() == 6 && &main[4..6] == "60" {
-        let hour: u32 = main[..2]
-            .parse()
-            .map_err(|_| "not a valid time".to_string())?;
-        let minute: u32 = main[2..4]
-            .parse()
-            .map_err(|_| "not a valid time".to_string())?;
-        return if hour <= 23 && minute <= 59 {
-            Ok(())
-        } else {
-            Err("not a valid time".into())
-        };
-    }
+    // PS3.5 §6.2: second 60 is the leap second and is valid; the parser
+    // represents it as chrono's 59 s plus >= 1e9 ns leap second.
     parse_tm(main)
         .map(|_| ())
         .map_err(|_| "not a valid time".to_string())
 }
 
 /// TM per PS3.5 §6.2: a single value or a `-` range of single values.
+/// PS3.4 C.2.2.2.5 query ranges may omit the start (`-103000`) or the end.
 fn validate_tm(content: &str) -> Result<(), String> {
     let trimmed = content.trim_end_matches(' ');
     let mut parts = trimmed.split('-');
@@ -243,10 +237,12 @@ fn validate_tm(content: &str) -> Result<(), String> {
     if parts.next().is_some() {
         return Err("more than one range separator".into());
     }
-    if first.is_empty() {
+    if first.is_empty() && second.unwrap_or("").is_empty() {
         return Err("missing time component".into());
     }
-    validate_tm_component(first)?;
+    if !first.is_empty() {
+        validate_tm_component(first)?;
+    }
     match second {
         // a trailing separator ("0900-") is an open range
         Some("") | None => Ok(()),
@@ -254,15 +250,22 @@ fn validate_tm(content: &str) -> Result<(), String> {
             validate_tm_component(second)?;
             // PS3.3 C.3.2: a range starts at or before it ends. Components of
             // different precision are not comparable (0900 could mean 09:00:xx),
-            // so only two complete HHMMSS values are ordered; equal precision
-            // makes the text order chronological.
-            fn complete(part: &str) -> Option<&str> {
+            // so only two complete HHMMSS values are ordered. Parsing keeps the
+            // fraction so .9 > .10 and .10 == .1.
+            let complete = |part: &str| {
+                let part = part.trim_end_matches(' ');
                 let main = part.split('.').next().unwrap_or("");
-                (main.len() == 6).then_some(main)
-            }
-            if let (Some(start), Some(end)) = (complete(first), complete(second)) {
-                if start > end {
-                    return Err("range ends before it begins".into());
+                if main.len() == 6 {
+                    parse_tm(part).ok().map(|range| range.min)
+                } else {
+                    None
+                }
+            };
+            if !first.is_empty() {
+                if let (Some(start), Some(end)) = (complete(first), complete(second)) {
+                    if start > end {
+                        return Err("range ends before it begins".into());
+                    }
                 }
             }
             Ok(())
@@ -311,6 +314,10 @@ fn validate_dt_component(part: &str) -> Result<(), String> {
         } else {
             0
         };
+        // PS3.5 Table 6.2-1: -0000 (negative zero) is not a legal offset.
+        if sign < 0 && hour == 0 && minute == 0 {
+            return Err("UTC offset -0000 is not allowed".into());
+        }
         // PS3.3 §6.2: positive offsets cap at 14h, negative at 12h.
         let max = if sign > 0 { 14 } else { 12 };
         if hour > max || minute > 59 || (hour == max && minute != 0) {
@@ -390,85 +397,72 @@ fn validate_dt_body(body: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// DT per PS3.5 Table 6.2-1: a single value or a `-` range. A `-` inside an
-/// offset (legacy `&-HHMM` or the conformant trailing `-HHMM`) is the offset
-/// sign, not the range separator.
+/// DT per PS3.5 Table 6.2-1: a single value or a `-` range. The separator is
+/// whichever `-` leaves two valid single components, so an offset's `-` sign
+/// (legacy `&-HHMM` or the conformant trailing `-HHMM`) is not mistaken for it.
 fn validate_dt(content: &str) -> Result<(), String> {
+    fn valid_component(part: &str) -> bool {
+        validate_dt_component(part).is_ok()
+    }
     let trimmed = content.trim_end_matches(' ');
-    // A single value can carry an offset after any precision. Try that first;
-    // when the value is actually a range (a legal offset cannot be mistaken
-    // for the separator because offsets are bounded), fall through.
+    // A single value can carry an offset after any precision. Try that first.
     if validate_dt_component(trimmed).is_ok() {
-        return validate_dt_component(trimmed);
+        return Ok(());
     }
-    // A range's right component may carry that same offset
-    // ("20240101120000-20240101130000-0500"): its `-` is a sign, not a second
-    // separator, so peel it before looking for the range separator.
-    let (range, right_offset) = match right_component_offset(trimmed) {
-        Some((range, offset)) => (range, Some(offset)),
-        None => (trimmed, None),
-    };
-    let bytes = range.as_bytes();
-    let mut separator = None;
-    for i in 1..bytes.len() {
-        if bytes[i] != b'-' || bytes[i - 1] == b'&' {
-            continue;
-        }
-        if separator.is_some() {
-            return Err("more than one range separator".into());
-        }
-        separator = Some(i);
+    // PS3.5 Table 6.2-1 forbids the -0000 offset: a date/time followed by it
+    // is that invalid offset, not a range ending in year 0000.
+    if trimmed.ends_with("-0000") {
+        return Err("UTC offset -0000 is not allowed".into());
     }
-    let Some(index) = separator else {
+    let Some(index) = find_dt_range_separator(trimmed, true, true, valid_component) else {
         return validate_dt_component(trimmed);
     };
-    let first = &range[..index];
-    let second = &range[index + 1..];
-    validate_dt_component(first)?;
+    let first = &trimmed[..index];
+    let second = &trimmed[index + 1..];
+    if first.is_empty() && second.is_empty() {
+        return Err("missing date/time component".into());
+    }
+    if !first.is_empty() {
+        validate_dt_component(first)?;
+    }
     if second.is_empty() {
         return Ok(());
     }
-    match right_offset {
-        Some(offset) => validate_dt_component(&format!("{second}{offset}"))?,
-        None => validate_dt_component(second)?,
-    }
-    // DT values are big-endian, so the raw digits order chronologically
-    // (a shorter partial value sorts before its extension).
-    let first_body = dt_body(first);
-    let second_body = dt_body(second);
-    if first_body > second_body {
-        return Err("range ends before it begins".into());
+    validate_dt_component(second)?;
+    if !first.is_empty() {
+        // PS3.4 C.2.2.2.5.3: compare endpoints accounting for offsets when both
+        // carry one, else compare local date/time. Mixed offsets stay unordered.
+        let start_text = first.trim_end_matches(' ');
+        let end_text = second.trim_end_matches(' ');
+        if let (Ok(start), Ok(end)) = (parse_dt(start_text), parse_dt(end_text)) {
+            if dt_range_is_reversed(start.min, end.min) {
+                return Err("range ends before it begins".into());
+            }
+        }
     }
     Ok(())
 }
 
-/// Splits a right-anchored bare `[+-]HHMM` offset off the right component of a DT
-/// range (`...-20240101130000-0500`), returning the range and the offset.
-///
-/// Only a complete datetime may carry a bare offset, and a left component must
-/// remain, so a range keeps its single `-` separator after the peel (CM-04).
-fn right_component_offset(value: &str) -> Option<(&str, &str)> {
-    let bytes = value.as_bytes();
-    if bytes.len() <= 6 || !matches!(bytes[bytes.len() - 5], b'+' | b'-') {
-        return None;
-    }
-    if !bytes[bytes.len() - 4..].iter().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let range = &value[..value.len() - 5];
-    let (left, last) = range.rsplit_once('-')?;
-    if left.is_empty() || !is_dt_body_shape(last) {
-        return None;
-    }
-    Some((range, &value[value.len() - 5..]))
-}
-
-/// The date/time digits of a DT component, without its UTC offset.
-fn dt_body(part: &str) -> &str {
-    match part.split_once('&') {
-        Some((body, _)) => body,
-        None => trailing_dt_offset(part).map_or(part, |(body, _)| body),
-    }
+/// Validates a stored (non-query) DA, TM or DT value: the same single-component
+/// grammar as [`validate_single`], but no query range (PS3.4 C.2.2.2.5 ranges
+/// belong to queries only) and no legacy `&` DT offset (PS3.5 Table 6.2-1
+/// spells the offset as bare `±HHMM`). A valid negative offset such as
+/// `20240305103000-0500` remains accepted.
+pub(crate) fn validate_stored_temporal(vr: Vr, content: &str) -> Result<(), String> {
+    let content = content.trim_end_matches(' ');
+    let result = match vr {
+        Vr::Da => validate_da_component(content),
+        Vr::Tm => validate_tm_component(content),
+        Vr::Dt => {
+            if content.contains('&') {
+                Err("legacy '&' UTC offset is not allowed in a stored DT".into())
+            } else {
+                validate_dt_component(content)
+            }
+        }
+        _ => return Err(format!("{vr:?} is not a stored temporal VR")),
+    };
+    result.map_err(|reason| fail(vr, content, reason))
 }
 
 /// Validates one `\`-separated value per its VR rules (VAL-01).
@@ -685,18 +679,28 @@ pub fn validate_string(vr: Vr, value: &str) -> Result<(), String> {
         return Ok(());
     }
     if vr == Vr::Ui {
-        // UI padding is a property of the whole value field: at most one
-        // trailing NUL on the last component, never on earlier values.
-        let parts: Vec<&str> = value.split('\\').collect();
-        for (index, part) in parts.iter().enumerate() {
-            if let Some(nul) = part.find('\0') {
-                if index + 1 != parts.len() || nul + 1 != part.len() {
-                    return Err(fail(
-                        vr,
-                        value,
-                        "NUL padding is only allowed at the end of the value field",
-                    ));
-                }
+        // PS3.5 Table 6.2-1 / §6.4: UI NUL padding is a property of the whole
+        // value field, so its parity includes the `\` delimiters. At most one
+        // trailing NUL is allowed, and only after an odd-length value field.
+        let (field, padded) = match value.strip_suffix('\0') {
+            Some(field) => (field, true),
+            None => (value, false),
+        };
+        if field.contains('\0') {
+            return Err(fail(vr, value, "embedded or repeated NUL padding"));
+        }
+        if padded && field.len() % 2 == 0 {
+            return Err(fail(
+                vr,
+                value,
+                "NUL padding is only needed after an odd-length value field",
+            ));
+        }
+        let mut parts = field.split('\\').peekable();
+        while let Some(part) = parts.next() {
+            // For the last UID, the trailing NUL counts toward its 64-byte limit.
+            if padded && parts.peek().is_none() && longer_than(part, 63) {
+                return Err(fail(vr, part, "length exceeds 64"));
             }
             validate_single(vr, part)?;
         }
@@ -741,6 +745,38 @@ pub fn validate_vm(element: &DicomElement) -> Result<(), String> {
 /// Byte-backed strings are materialized so their values and VM are checked.
 pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
     let tag_ref = TagRef(element.tag().group(), element.tag().element());
+    if element.tag().is_private_creator_slot() {
+        let failure = |content: String, reason: String| {
+            Error::Validation(ValidationFailure {
+                tag: tag_ref,
+                vr: element.vr().code(),
+                content,
+                reason,
+            })
+        };
+        if let Err(reason) = validate_private_creator_vr(element.vr()) {
+            return Err(failure(String::new(), reason));
+        }
+        match element.value() {
+            ElementValue::Str(s) => {
+                validate_private_creator_bytes(s.as_bytes())
+                    .map_err(|reason| failure(s.clone(), reason.to_string()))?;
+            }
+            ElementValue::Bytes(buffer) => {
+                validate_private_creator_size(buffer.size()).map_err(|reason| {
+                    failure(format!("{} bytes", buffer.size()), reason.to_string())
+                })?;
+                let bytes = buffer.data()?;
+                validate_private_creator_bytes(&bytes).map_err(|reason| {
+                    failure(
+                        String::from_utf8_lossy(&bytes).into_owned(),
+                        reason.to_string(),
+                    )
+                })?;
+            }
+        }
+        return Ok(());
+    }
     // A binary numeric/AT value must be a whole number of VR units; otherwise
     // the writer would pad or truncate it into a different value.
     if matches!(
@@ -785,7 +821,7 @@ pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
         );
         return validate_element(&decoded);
     }
-    if let crate::model::element::ElementValue::Str(s) = element.value() {
+    if let ElementValue::Str(s) = element.value() {
         validate_string(element.vr(), s).map_err(|reason| {
             Error::Validation(ValidationFailure {
                 tag: tag_ref,
@@ -817,6 +853,53 @@ pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
             reason,
         })
     })
+}
+
+/// PS3.5 §7.8.1: Private Creator Data Elements use VR LO but shall contain only
+/// the Default Character Repertoire, regardless of (0008,0005), and are
+/// single-valued. Reject non-ASCII bytes, ISO 2022 ESC, other control
+/// characters and the multi-value backslash delimiter.
+pub(crate) fn validate_private_creator_vr(vr: Vr) -> Result<(), String> {
+    if vr == Vr::Lo {
+        Ok(())
+    } else {
+        Err(format!(
+            "Private Creator Data Elements must use VR LO (PS3.5 §7.8.1), not {}",
+            vr.code()
+        ))
+    }
+}
+
+/// The LO 64-character limit, checked before materializing a lazy buffer.
+pub(crate) fn validate_private_creator_size(size: u64) -> Result<(), &'static str> {
+    if size > 64 {
+        Err("length exceeds 64 (Private Creator Data Elements are LO)")
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn validate_private_creator_bytes(bytes: &[u8]) -> Result<(), &'static str> {
+    validate_private_creator_size(bytes.len() as u64)?;
+    if bytes.iter().any(|&b| b >= 0x80) {
+        return Err(
+            "non-ASCII (Private Creator Data Elements use the Default Character Repertoire only)",
+        );
+    }
+    if bytes.contains(&b'\\') {
+        return Err("multi-value backslash (Private Creator Data Elements are single-valued)");
+    }
+    if bytes.contains(&0x1B) {
+        return Err(
+            "ISO 2022 ESC (Private Creator Data Elements use the Default Character Repertoire only)",
+        );
+    }
+    if bytes.iter().any(|&b| b < 0x20 || b == 0x7F) {
+        return Err(
+            "control character (Private Creator Data Elements use the Default Character Repertoire only)",
+        );
+    }
+    Ok(())
 }
 
 /// PS3.3 C.12.1.1.2 Specific Character Set list rules.
@@ -1333,6 +1416,127 @@ mod tests {
     }
 
     #[test]
+    fn private_creator_slots_use_only_the_default_character_repertoire() {
+        // PS3.5 §7.8.1: LO does not let a Private Creator Data Element use the
+        // replacement repertoire of (0008,0005), and it is a single value.
+        let slot = Tag::new(0x0029, 0x0010);
+        let creator = |text: &str| DicomElement::new_str(slot.clone(), Vr::Lo, text);
+        assert!(validate_element(&creator("ACME")).is_ok());
+        for bad in ["ACMÉ", "ACME\u{1B}-A", "ACME\tX", "ACME\0X", "ACME\\BETA"] {
+            assert!(
+                validate_element(&creator(bad)).is_err(),
+                "{bad:?} must be rejected in a Private Creator Data Element"
+            );
+        }
+
+        // Byte-backed creator slots follow the same rules.
+        let bad_bytes: [&[u8]; 4] = [
+            &b"ACM\xE9"[..],
+            &b"ACME\x1B-A"[..],
+            &b"ACME\\BETA"[..],
+            &b"ACME\x01"[..],
+        ];
+        for bad in bad_bytes {
+            let element = DicomElement::new_bytes(
+                slot.clone(),
+                Vr::Lo,
+                std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(bad.to_vec())),
+            );
+            assert!(validate_element(&element).is_err(), "{bad:?} bytes");
+        }
+        let ok = DicomElement::new_bytes(
+            slot,
+            Vr::Lo,
+            std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(b"ACME".to_vec())),
+        );
+        assert!(validate_element(&ok).is_ok());
+
+        // Ordinary LO text keeps its non-ASCII validation behaviour, and a
+        // private data element inside a block is not a creator slot.
+        assert!(validate_element(&DicomElement::new_str(
+            Tag::STUDY_DESCRIPTION,
+            Vr::Lo,
+            "Müller"
+        ))
+        .is_ok());
+        assert!(validate_element(&DicomElement::new_str(
+            Tag::new(0x0029, 0x1001),
+            Vr::Lo,
+            "Müller"
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn private_creator_slots_require_lo_and_raw_bytes_within_limit() {
+        use crate::model::buffer::{ByteBuffer, MemoryBuffer};
+        use std::borrow::Cow;
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct UnmaterializedBuffer(u64);
+        impl ByteBuffer for UnmaterializedBuffer {
+            fn size(&self) -> u64 {
+                self.0
+            }
+            fn is_memory(&self) -> bool {
+                false
+            }
+            fn data(&self) -> std::io::Result<Cow<'_, [u8]>> {
+                panic!("an oversized or wrong-VR creator must not be materialized");
+            }
+        }
+
+        let slot = Tag::new(0x0029, 0x0010);
+        for vr in [Vr::Un, Vr::Sh, Vr::Sq] {
+            let element =
+                DicomElement::new_bytes(slot.clone(), vr, Arc::new(UnmaterializedBuffer(4)));
+            assert!(
+                matches!(validate_element(&element), Err(Error::Validation(_))),
+                "{vr:?} must be rejected"
+            );
+        }
+        assert!(validate_element(&DicomElement::new_str(slot.clone(), Vr::Sh, "ACME")).is_err());
+
+        // Raw bytes are checked before any decoding or trimming.
+        for bad in [&b"ACME\0"[..], &b"ACME\t"[..], &b"ACME\x7F"[..]] {
+            let element = DicomElement::new_bytes(
+                slot.clone(),
+                Vr::Lo,
+                Arc::new(MemoryBuffer::from(bad.to_vec())),
+            );
+            assert!(
+                matches!(validate_element(&element), Err(Error::Validation(_))),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        let too_long = vec![b'A'; 65];
+        let long_str = DicomElement::new_str(
+            slot.clone(),
+            Vr::Lo,
+            String::from_utf8(too_long.clone()).unwrap(),
+        );
+        let long_bytes =
+            DicomElement::new_bytes(slot.clone(), Vr::Lo, Arc::new(MemoryBuffer::from(too_long)));
+        assert!(matches!(
+            validate_element(&long_str),
+            Err(Error::Validation(_))
+        ));
+        assert!(matches!(
+            validate_element(&long_bytes),
+            Err(Error::Validation(_))
+        ));
+        let lazy =
+            DicomElement::new_bytes(slot.clone(), Vr::Lo, Arc::new(UnmaterializedBuffer(65)));
+        assert!(matches!(validate_element(&lazy), Err(Error::Validation(_))));
+
+        // Empty slots are allowed, and the LO limit is inclusive.
+        assert!(validate_element(&DicomElement::new_empty(slot.clone(), Vr::Lo)).is_ok());
+        assert!(validate_element(&DicomElement::new_str(slot, Vr::Lo, "A".repeat(64))).is_ok());
+    }
+
+    #[test]
     fn text_length_rules() {
         let lo64 = "L".repeat(64);
         let lo65 = "L".repeat(65);
@@ -1375,6 +1579,40 @@ mod tests {
         assert!(
             validate_single(Vr::Ui, &"1".repeat(65)).is_err(),
             "too long"
+        );
+    }
+
+    #[test]
+    fn ui_padding_parity_covers_the_whole_multi_value_field() {
+        // PS3.5 Table 6.2-1 / §6.4: the whole value field, including its `\`
+        // delimiters, must have odd length before the trailing NUL pad.
+        assert!(
+            validate_string(Vr::Ui, "1.23\\1.24\0").is_ok(),
+            "9 bytes before padding"
+        );
+        assert!(
+            validate_string(Vr::Ui, "1.23\\1.2\0").is_err(),
+            "8 bytes before padding"
+        );
+        assert!(
+            validate_string(Vr::Ui, "1.23\\1.24").is_ok(),
+            "unpadded values are allowed in memory"
+        );
+
+        // The last UID's trailing NUL counts toward its 64-byte limit.
+        let last_63 = "1".repeat(63);
+        let last_64 = "1".repeat(64);
+        assert!(
+            validate_string(Vr::Ui, &format!("123\\{last_63}\0")).is_ok(),
+            "63 bytes plus NUL is 64"
+        );
+        assert!(
+            validate_string(Vr::Ui, &format!("12\\{last_64}\0")).is_err(),
+            "64 bytes plus NUL exceeds 64"
+        );
+        assert!(
+            validate_string(Vr::Ui, &format!("12\\{last_64}")).is_ok(),
+            "unpadded 64-byte UID remains valid"
         );
     }
 
@@ -1472,8 +1710,65 @@ mod tests {
         assert!(validate_single(Vr::Dt, "20240101120000-20240101130000&+0500").is_ok());
         // still exactly one separator when the offset is invalid
         assert!(validate_single(Vr::Dt, "20240101120000-20240101130000-9900").is_err());
-        // a backwards range with a right offset is still backwards
-        assert!(validate_single(Vr::Dt, "20240101130000-20240101120000-0500").is_err());
+        // A reversed local range with only one offset is not rejected: the
+        // missing offset depends on the containing dataset (PS3.5 §6.2).
+        assert!(validate_single(Vr::Dt, "20240101130000-20240101120000-0500").is_ok());
+        // With both offsets defined, the reverse is still rejected.
+        assert!(validate_single(Vr::Dt, "20240101130000-0500-20240101120000-0500").is_err());
+    }
+
+    #[test]
+    fn dt_ranges_account_for_utc_offsets() {
+        assert!(validate_single(Vr::Dt, "20240101130000+0200-20240101120000+0000").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101120000+0000-20240101130000+0200").is_err());
+        // A negative offset on the left component is not a second separator.
+        assert!(validate_single(Vr::Dt, "20240101100000-0500-20240101110000-0500").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101100000-0500-").is_ok());
+        assert!(validate_single(Vr::Dt, "-20240101100000-0500").is_ok());
+        // Neither offset: compare local date/time, so a local reverse is rejected.
+        assert!(validate_single(Vr::Dt, "20240101130000-20240101120000").is_err());
+    }
+
+    #[test]
+    fn tm_and_dt_fractions_and_local_partial_precision_are_ordered() {
+        assert!(validate_single(Vr::Tm, "090000.9-090000.10").is_err());
+        assert!(validate_single(Vr::Tm, "090000.10-090000.9").is_ok());
+        assert!(validate_single(Vr::Tm, "090000.10-090000.1").is_ok());
+        assert!(validate_single(Vr::Tm, "090000.1-090000.10").is_ok());
+
+        assert!(validate_single(Vr::Dt, "20240101090000.9-20240101090000.10").is_err());
+        assert!(validate_single(Vr::Dt, "20240101090000.10-20240101090000.9").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101090000.10-20240101090000.1").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101090000.1-20240101090000.10").is_ok());
+
+        // Local partial precision uses the parsed local date/time, where the
+        // omitted trailing components default to the start of the period.
+        assert!(validate_single(Vr::Dt, "20240101-202401").is_ok());
+        assert!(validate_single(Vr::Dt, "202401-20240101").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101120000-2024010112").is_ok());
+        assert!(validate_single(Vr::Dt, "20240102-202401").is_err());
+        // Partial TM values remain not comparable and accepted.
+        assert!(validate_single(Vr::Tm, "1200-0900").is_ok());
+    }
+
+    #[test]
+    fn dt_leap_second_validates_like_tm() {
+        assert!(validate_single(Vr::Dt, "20240101235960").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101235960.123456").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101236060").is_err());
+        assert!(validate_single(Vr::Dt, "20240101240060").is_err());
+        assert!(validate_single(Vr::Dt, "20240101235960-20240102000000").is_ok());
+        assert!(validate_single(Vr::Dt, "20240102000000-20240101235960").is_err());
+        assert!(validate_single(Vr::Tm, "235959.5-235960.5").is_ok());
+        assert!(validate_single(Vr::Tm, "235960.5-235959.5").is_err());
+        assert!(validate_stored_temporal(Vr::Dt, "20240101235960").is_ok());
+    }
+
+    #[test]
+    fn malformed_long_dt_values_are_rejected_without_quadratic_scanning() {
+        assert!(validate_single(Vr::Dt, &"-".repeat(10_000)).is_err());
+        assert!(validate_single(Vr::Dt, &"20240101-".repeat(5_000)).is_err());
+        assert!(validate_single(Vr::Dt, &format!("2024{}", "0".repeat(10_000))).is_err());
     }
 
     #[test]
@@ -1491,8 +1786,12 @@ mod tests {
         // IO-09: these used to pass the old month<=12/day<=31 check.
         assert!(validate_single(Vr::Da, "-").is_err(), "lone separator");
         assert!(
-            validate_single(Vr::Da, "-20240305").is_err(),
-            "leading separator"
+            validate_single(Vr::Da, "-20240305").is_ok(),
+            "an open-start range is legal in a query (PS3.4 C.2.2.2.5)"
+        );
+        assert!(
+            validate_single(Vr::Da, "-20240230").is_err(),
+            "open-start range with an impossible date"
         );
         assert!(validate_single(Vr::Da, "20240000").is_err(), "month/day 00");
         assert!(validate_single(Vr::Da, "20240230").is_err(), "Feb 30");
@@ -1599,5 +1898,57 @@ mod tests {
         // UC permits ESC (ISO 2022 escape) but Tab is a control character.
         assert!(validate_single(Vr::Uc, "a\u{1B}b").is_ok());
         assert!(validate_single(Vr::Uc, "a\tb").is_err());
+    }
+
+    #[test]
+    fn open_start_query_ranges_and_negative_zero_dt_offset() {
+        // PS3.4 C.2.2.2.5: DA/TM/DT query ranges may omit the start component.
+        assert!(validate_single(Vr::Da, "-20240305").is_ok());
+        assert!(validate_single(Vr::Tm, "-103000").is_ok());
+        assert!(validate_single(Vr::Dt, "-20240305103000").is_ok());
+        assert!(validate_single(Vr::Dt, "-20240305103000+0000").is_ok());
+        assert!(validate_single(Vr::Dt, "-20240305103000-0500").is_ok());
+        // Existing open-end ranges still validate.
+        assert!(validate_single(Vr::Da, "20240305-").is_ok());
+        assert!(validate_single(Vr::Tm, "103000-").is_ok());
+        assert!(validate_single(Vr::Dt, "20240305103000-").is_ok());
+        // Both ends omitted and malformed ends are rejected.
+        assert!(validate_single(Vr::Da, "-").is_err());
+        assert!(validate_single(Vr::Tm, "-").is_err());
+        assert!(validate_single(Vr::Dt, "-").is_err());
+        assert!(validate_single(Vr::Da, "-20240230").is_err());
+        assert!(validate_single(Vr::Tm, "-240000").is_err());
+        assert!(validate_single(Vr::Dt, "-20241305103000").is_err());
+        // PS3.5 Table 6.2-1 forbids the -0000 DT offset; it must remain
+        // rejected rather than being read as a range ending in year 0000.
+        assert!(validate_single(Vr::Dt, "20240305103000-0000").is_err());
+        assert!(validate_single(Vr::Dt, "20240305103000&-0000").is_err());
+        assert!(validate_single(Vr::Dt, "-20240305103000-0000").is_err());
+        assert!(validate_single(Vr::Dt, "-0000").is_err());
+        assert!(validate_single(Vr::Dt, "20240305103000+0000").is_ok());
+    }
+
+    #[test]
+    fn stored_temporal_values_reject_ranges_and_legacy_offsets() {
+        // Stored SR DA/TM/DT values use single-component grammar only.
+        assert!(validate_stored_temporal(Vr::Da, "20240305").is_ok());
+        assert!(validate_stored_temporal(Vr::Tm, "103000").is_ok());
+        assert!(validate_stored_temporal(Vr::Dt, "20240305103000+0530").is_ok());
+        assert!(validate_stored_temporal(Vr::Dt, "20240305103000-0500").is_ok());
+        for (vr, bad) in [
+            (Vr::Da, "20240305-"),
+            (Vr::Da, "-20240305"),
+            (Vr::Da, "20240305-20240306"),
+            (Vr::Tm, "103000-110000"),
+            (Vr::Dt, "-20240305103000+0000"),
+            (Vr::Dt, "20240305103000-20240305110000"),
+            (Vr::Dt, "20240305103000&+0500"),
+            (Vr::Dt, "20240305103000-0000"),
+        ] {
+            assert!(
+                validate_stored_temporal(vr, bad).is_err(),
+                "{vr:?} {bad:?} must be rejected in a stored value"
+            );
+        }
     }
 }
