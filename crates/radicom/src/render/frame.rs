@@ -18,7 +18,7 @@ use crate::pixel::photometric::PhotometricInterpretation;
 use crate::pixel::PixelDataRef;
 
 use super::info::ImageInfo;
-use super::{decode_render_frame, is_multi_frame_single_bit, unsupported};
+use super::{decode_render_frame, unsupported};
 
 /// Byte layout of one frame.
 #[non_exhaustive]
@@ -301,8 +301,8 @@ impl FrameReader {
         self
     }
 
-    /// Selects the 1-bit packing order (Multi-frame Single Bit Secondary
-    /// Capture stores MSB first).
+    /// Overrides the bit order for externally supplied, non-DICOM buffers.
+    /// Native DICOM Pixel Data always uses the default LSB-first order.
     pub fn with_single_bit_msb_first(mut self, msb_first: bool) -> Self {
         self.single_bit_msb_first = msb_first;
         self
@@ -721,10 +721,7 @@ impl DecodedFrame {
                 "frame is shorter than rows×cols samples for its bit depth",
             ));
         }
-        let mut reader = FrameReader::new(buffer, layout);
-        if layout.depth.allocated == 1 && is_multi_frame_single_bit(dataset) {
-            reader = reader.with_single_bit_msb_first(true);
-        }
+        let reader = FrameReader::new(buffer, layout);
         let info = ImageInfo::from_dataset(dataset, frame)?;
         Ok(DecodedFrame { reader, info })
     }

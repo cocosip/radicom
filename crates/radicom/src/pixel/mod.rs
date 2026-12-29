@@ -46,20 +46,6 @@ pub const HIGH_BIT: Tag = Tag::HIGH_BIT;
 /// `(0028,0103)` Pixel Representation.
 pub const PIXEL_REPRESENTATION: Tag = Tag::PIXEL_REPRESENTATION;
 
-/// True for the Multi-frame Single Bit Secondary Capture SOP class, whose
-/// packed 1-bit stream is MSB first (PS3.3 C.7.6.3.1.2; fo-dicom
-/// `PixelDataFactory` reverses it).
-///
-/// The bit order decides how a frame that starts mid-byte is re-aligned, so
-/// both the re-alignment here and the render reader use this one check.
-pub(crate) fn is_multi_frame_single_bit(dataset: &Dataset) -> bool {
-    dataset
-        .try_get_str_ref(SOP_CLASS_UID)
-        .map(|uid| {
-            uid.trim() == crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE
-        })
-        .unwrap_or(false)
-}
 /// Descriptors `(0028,1101..1103)` and data `(0028,1201..1203)` of the palette LUTs.
 pub const RED_DESCRIPTOR: Tag = Tag::RED_PALETTE_COLOR_LOOKUP_TABLE_DESCRIPTOR;
 /// `(0028,1102)` Green Palette Color Lookup Table Descriptor.
@@ -334,11 +320,7 @@ macro_rules! pixel_read_methods {
                 let frame_bytes = frame_bits.div_ceil(8);
                 let shift = start_bit % 8;
                 let tail = frame_bits % 8;
-                // The SOP class decides whether bit 0 of the packed stream is
-                // the LSB or the MSB of its byte, so it also decides how a
-                // frame that starts mid-byte is shifted and how the trailing
-                // partial byte is masked.
-                let msb_first = is_multi_frame_single_bit(self.dataset);
+                // PS3.5 §8.2: native bits always run from least to most significant.
                 if shift == 0 && tail == 0 {
                     return Ok(Arc::new(RangeBuffer::new(
                         buffer,
@@ -353,15 +335,6 @@ macro_rules! pixel_read_methods {
                 let mut frame = vec![0u8; frame_bytes];
                 if shift == 0 {
                     frame.copy_from_slice(&source[..frame_bytes]);
-                } else if msb_first {
-                    // MSB first: the frame's leading sample is the high bit of
-                    // the first covering byte, so the frame is shifted left and
-                    // completed by the next byte's high bits.
-                    for (i, out) in frame.iter_mut().enumerate() {
-                        let high = source.get(i).copied().unwrap_or(0) << shift;
-                        let low = source.get(i + 1).map_or(0, |byte| byte >> (8 - shift));
-                        *out = high | low;
-                    }
                 } else {
                     for (i, out) in frame.iter_mut().enumerate() {
                         let low = source.get(i).copied().unwrap_or(0) >> shift;
@@ -372,13 +345,7 @@ macro_rules! pixel_read_methods {
                 // Drop the next frame's bits from the final partial byte.
                 if tail != 0 {
                     if let Some(last) = frame.last_mut() {
-                        // MSB first keeps the leading `tail` bits; LSB first
-                        // keeps the trailing ones.
-                        *last &= if msb_first {
-                            !((1u8 << (8 - tail)) - 1)
-                        } else {
-                            (1u8 << tail) - 1
-                        };
+                        *last &= (1u8 << tail) - 1;
                     }
                 }
                 return Ok(Arc::new(MemoryBuffer::from(frame)));
@@ -927,11 +894,6 @@ impl<'a> PixelData<'a> {
     /// byte with its neighbours. Only that shared boundary byte is rebuilt; the
     /// frames already stored stay zero-copy parts of the composite value.
     fn append_native_bits(&mut self, src: &[u8], index: u32, vr: Vr) -> Result<(), Error> {
-        // The SOP class decides whether bit 0 of a byte is the first or the
-        // eighth sample (fo-dicom reverses Multi-frame Single Bit Secondary
-        // Capture). Reading uses the same rule in `native_frame`; writing must
-        // agree with it or frames are corrupted on append/transcode.
-        let msb_first = is_multi_frame_single_bit(self.dataset);
         let frame_bits = (self.width() as usize)
             .checked_mul(self.height() as usize)
             .and_then(|pixels| pixels.checked_mul(self.samples_per_pixel() as usize))
@@ -969,27 +931,25 @@ impl<'a> PixelData<'a> {
             let mut frame = vec![0u8; frame_bytes];
             let copied = src.len().min(frame_bytes);
             frame[..copied].copy_from_slice(&src[..copied]);
+            if !frame_bits.is_multiple_of(8) {
+                frame[frame_bytes - 1] &= (1 << (frame_bits % 8)) - 1;
+            }
             parts.push(Arc::new(MemoryBuffer::from(frame)));
             total += frame_bytes as u64;
         } else {
             let merged_len = (shift + frame_bits).div_ceil(8);
             let mut merged = vec![0u8; merged_len];
-            merged[0] = boundary;
-            for bit_index in 0..frame_bits {
-                let byte = src.get(bit_index / 8).copied().unwrap_or(0);
-                let bit = if msb_first {
-                    (byte >> (7 - (bit_index % 8))) & 1
-                } else {
-                    (byte >> (bit_index % 8)) & 1
-                };
-                if bit == 1 {
-                    let position = shift + bit_index;
-                    if msb_first {
-                        merged[position / 8] |= 1u8 << (7 - (position % 8));
-                    } else {
-                        merged[position / 8] |= 1u8 << (position % 8);
-                    }
+            // Ignore padding in both the stored tail and the incoming frame.
+            merged[0] = boundary & ((1 << shift) - 1);
+            for (i, &byte) in src.iter().take(frame_bytes).enumerate() {
+                merged[i] |= byte << shift;
+                if let Some(next) = merged.get_mut(i + 1) {
+                    *next = byte >> (8 - shift);
                 }
+            }
+            let tail = (shift + frame_bits) % 8;
+            if tail != 0 {
+                merged[merged_len - 1] &= (1 << tail) - 1;
             }
             parts.push(Arc::new(MemoryBuffer::from(merged)));
             total += merged_len as u64;
@@ -2616,11 +2576,9 @@ mod review_fix_tests {
         ));
     }
 
-    /// Multi-frame Single Bit Secondary Capture is MSB-first. Appending frames
-    /// and reading them back must agree on that order (it was LSB-first on
-    /// write while the reader was MSB-first, corrupting frames on transcode).
+    /// PS3.3 A.8.2.4 uses PS3.5 §8.2 packing, even at a mid-byte boundary.
     #[test]
-    fn multi_frame_single_bit_append_round_trips_msb_first_frames() {
+    fn multi_frame_single_bit_append_round_trips_lsb_first_frames() {
         let mut ds = Dataset::new();
         ds.insert_str(
             Tag::SOP_CLASS_UID,
@@ -2639,9 +2597,9 @@ mod review_fix_tests {
         ds.set_transfer_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone());
         {
             let mut pixel = PixelData::create_new(&mut ds).unwrap();
-            pixel.add_frame([0b1010_0000u8]).unwrap();
-            pixel.add_frame([0b1100_0000u8]).unwrap();
-            pixel.add_frame([0b0110_0000u8]).unwrap();
+            pixel.add_frame([0b1111_0101u8]).unwrap();
+            pixel.add_frame([0b0000_0011u8]).unwrap();
+            pixel.add_frame([0b0000_0110u8]).unwrap();
         }
         let stored = ds
             .get_element(Tag::PIXEL_DATA)
@@ -2652,7 +2610,7 @@ mod review_fix_tests {
             .data()
             .unwrap()
             .to_vec();
-        assert_eq!(stored, vec![0b1010_1100, 0b0110_0000]);
+        assert_eq!(stored, vec![0b0011_0101, 0b0000_0110]);
         let pixel = PixelDataRef::from_dataset(&ds).unwrap();
         let frames: Vec<Vec<u8>> = (0..3)
             .map(|index| pixel.get_frame(index).unwrap().data().unwrap().to_vec())
@@ -2660,9 +2618,9 @@ mod review_fix_tests {
         assert_eq!(
             frames,
             vec![
-                vec![0b1010_0000u8],
-                vec![0b1100_0000u8],
-                vec![0b0110_0000u8]
+                vec![0b0000_0101u8],
+                vec![0b0000_0011u8],
+                vec![0b0000_0110u8]
             ]
         );
     }

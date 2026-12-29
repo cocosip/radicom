@@ -1708,7 +1708,7 @@ mod tests {
 
     #[test]
     fn review_single_text_json_keeps_literal_backslashes() {
-        let tag = Tag::new(0x0011, 0x1010);
+        let tag = Tag::private(0x0011, 0x0010, Arc::new(PrivateCreator::new("ACME")));
         for vr in [Vr::Lt, Vr::St, Vr::Ut] {
             for element in [
                 DicomElement::new_str(tag.clone(), vr, "A\\B\nC"),

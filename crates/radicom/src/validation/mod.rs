@@ -794,7 +794,7 @@ pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
                 reason,
             })
         })?;
-        // PS3.3 C.12.2: every Specific Character Set value must be a Defined
+        // PS3.3 C.12.1.1.2: every Specific Character Set value must be a Defined
         // Term, exactly (spaces around a term are trimmed). A zero-length first
         // value means the default repertoire; any other term must match the
         // registry's spelling, not a normalized variant.
@@ -825,7 +825,8 @@ pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
 /// are trimmed); a zero-length first value means the default repertoire. The
 /// same character set may not be used more than once, and the single-byte and
 /// `ISO 2022` spellings are the same set (`ISO_IR 100\ISO 2022 IR 100` is
-/// explicitly forbidden by the standard). A multi-value list uses code
+/// explicitly forbidden by the standard). A single value cannot specify a
+/// code-extension term (Table C.12-2). A multi-value list uses code
 /// extensions, so every non-empty term must come from Table C.12-3/C.12-4
 /// (the `ISO 2022` prefix), with the first value single-byte and an empty
 /// first value meaning `ISO 2022 IR 6`; multi-byte alternates are allowed from
@@ -863,6 +864,11 @@ fn validate_specific_character_set(value: &str) -> Result<(), String> {
         seen.push(identity);
         if !crate::encoding::charset::is_defined_charset_term(term) {
             return Err(format!("undefined Specific Character Set term {term:?}"));
+        }
+        if !multiple && crate::encoding::charset::is_code_extension_term(term) {
+            return Err(format!(
+                "{term:?} requires a multi-valued Specific Character Set"
+            ));
         }
         if matches!(term, "ISO_IR 192" | "GB18030" | "GBK") {
             if multiple {
@@ -991,12 +997,12 @@ mod tests {
 
     #[test]
     fn specific_character_set_terms_are_exact() {
-        // PS3.3 C.12.2: only the defined terms are valid. Spaces are trimmed,
+        // PS3.3 C.12.1.1.2: only the defined terms are valid. Spaces are trimmed,
         // but case/underscore variants are not terms.
         let element = |text: &str| DicomElement::new_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, text);
         assert!(validate_element(&element("ISO_IR 100")).is_ok());
         assert!(validate_element(&element("ISO_IR 203")).is_ok());
-        assert!(validate_element(&element("ISO 2022 IR 203")).is_ok());
+        assert!(validate_element(&element("ISO 2022 IR 203")).is_err());
         assert!(validate_element(&element("ISO 2022 IR 100\\ISO 2022 IR 144")).is_ok());
         assert!(validate_element(&element(" \\ISO 2022 IR 58 ")).is_ok());
         assert!(validate_element(&element("")).is_ok(), "empty default term");
@@ -1025,15 +1031,20 @@ mod tests {
         // list requires the ISO 2022 code-extension terms from C.12-3/C.12-4.
         let element = |text: &str| DicomElement::new_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, text);
         for bad in [
-            "ISO_IR 192\\ISO_IR 100",           // UTF-8 must be the only value
-            "GB18030\\ISO_IR 100",              // GB18030 must be the only value
-            "GBK\\ISO_IR 100",                  // GBK must be the only value
-            "ISO_IR 100\\ISO_IR 100",           // duplicate
-            "ISO_IR 100\\ISO 2022 IR 144",      // non-ISO-2022 term in a multi-value list
-            "ISO_IR 100\\ISO 2022 IR 100",      // same set as ISO_IR 100 (standard's own example)
+            "ISO 2022 IR 58",
+            "ISO 2022 IR 87",
+            "ISO 2022 IR 149",
+            "ISO 2022 IR 159",
+            "ISO 2022 IR 100",
+            "ISO_IR 192\\ISO_IR 100",      // UTF-8 must be the only value
+            "GB18030\\ISO_IR 100",         // GB18030 must be the only value
+            "GBK\\ISO_IR 100",             // GBK must be the only value
+            "ISO_IR 100\\ISO_IR 100",      // duplicate
+            "ISO_IR 100\\ISO 2022 IR 144", // non-ISO-2022 term in a multi-value list
+            "ISO_IR 100\\ISO 2022 IR 100", // same set as ISO_IR 100 (standard's own example)
             "ISO 2022 IR 100\\ISO 2022 IR 100", // exact duplicate
-            "\\ISO 2022 IR 6",                  // empty first value is already ISO 2022 IR 6
-            "ISO 2022 IR 87\\ISO 2022 IR 100",  // multi-byte set as value 1
+            "\\ISO 2022 IR 6",             // empty first value is already ISO 2022 IR 6
+            "ISO 2022 IR 87\\ISO 2022 IR 100", // multi-byte set as value 1
         ] {
             assert!(
                 validate_element(&element(bad)).is_err(),

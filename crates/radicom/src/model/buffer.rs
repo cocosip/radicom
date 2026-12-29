@@ -366,6 +366,40 @@ impl ByteBuffer for RangeBuffer {
     }
 }
 
+/// Converts legacy MSB-first bytes on demand, before any frame slicing.
+#[derive(Debug)]
+pub(crate) struct BitReversedBuffer(pub(crate) SharedBuffer);
+
+impl ByteBuffer for BitReversedBuffer {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn is_memory(&self) -> bool {
+        false
+    }
+
+    fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+        let mut bytes = self.0.data()?.into_owned();
+        for byte in &mut bytes {
+            *byte = byte.reverse_bits();
+        }
+        Ok(std::borrow::Cow::Owned(bytes))
+    }
+
+    fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.0.get_byte_range(offset, buf)?;
+        for byte in buf {
+            *byte = byte.reverse_bits();
+        }
+        Ok(())
+    }
+
+    fn copy_to(&self, w: &mut dyn io::Write) -> io::Result<u64> {
+        copy_chunked(self, w, COPY_CHUNK)
+    }
+}
+
 /// Concatenation view over several buffers (fo-dicom `CompositeByteBuffer`).
 ///
 /// `data()` is the one place that has to materialise the whole value; the

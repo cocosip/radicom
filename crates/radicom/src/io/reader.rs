@@ -257,15 +257,7 @@ struct Parser<'a, R: Read + Seek> {
     stopped: bool,
     /// Set when `partial_on_eof` absorbed a truncated value.
     suspended: bool,
-    private_creators: &'a mut PrivateCreators,
-    /// Slots overwritten while parsing the current Item, with the value they
-    /// held before. PS3.5 scopes a private creator reservation to one
-    /// Item, so they are restored when the item ends.
-    creator_journal: Vec<(
-        u16,
-        u8,
-        Option<Arc<crate::model::private_creator::PrivateCreator>>,
-    )>,
+    private_creators: PrivateCreators,
     /// Dataset-scoped `(0028,0103) Pixel Representation`, used to resolve the
     /// dictionary's "US or SS" attributes (PS3.6). Saved/restored per Item.
     pixel_representation: Option<u16>,
@@ -942,19 +934,11 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             let creator = crate::model::private_creator::PrivateCreator::intern(
                 String::from_utf8_lossy(&buffer.data()?).trim_end_matches([' ', '\0']),
             );
-            self.private_creators
+            let slots = self
+                .private_creators
                 .entry(group)
                 .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-            let slot = (element & 0xFF) as u8;
-            let previous = self
-                .private_creators
-                .get_mut(&group)
-                .expect("creator table was just inserted")[slot as usize]
-                .take();
-            self.creator_journal.push((group, slot, previous));
-            self.private_creators
-                .get_mut(&group)
-                .expect("creator table was just inserted")[slot as usize] = Some(creator);
+            slots[element as usize] = Some(creator);
         }
         Ok(Step::Element {
             raw,
@@ -1146,7 +1130,6 @@ impl DicomReader {
         observer: &mut impl ParseObserver,
         stop: Option<&dyn Fn(&ParseState) -> bool>,
     ) -> Result<ReadOutcome, Error> {
-        let mut private_creators = HashMap::new();
         let mut parser = Parser {
             source,
             options: self,
@@ -1156,8 +1139,7 @@ impl DicomReader {
             big_endian: syntax.endian() == Endian::Big,
             stopped: false,
             suspended: false,
-            private_creators: &mut private_creators,
-            creator_journal: Vec::new(),
+            private_creators: HashMap::new(),
             pixel_representation: None,
             bits_allocated: None,
             encapsulated: syntax.is_encapsulated(),
@@ -1330,7 +1312,9 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
     ) -> Result<LevelEnd, Error> {
         observer.on_begin_sequence_item(&self.ctx(pos), defined)?;
         self.enter()?;
-        let journal_len = self.creator_journal.len();
+        // PS3.5 §7.8.1: private reservations belong to this Item alone.
+        // An undeclared block stays unbound even if the parent uses it.
+        let parent_creators = std::mem::take(&mut self.private_creators);
         let saved_representation = self.pixel_representation;
         let saved_bits = self.bits_allocated;
         let inner = match defined {
@@ -1338,9 +1322,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             None => Mode::ItemDelimiter,
         };
         let end = self.parse_level(observer, stop, inner, pos)?;
-        // PS3.5 §7.8.1: a private creator reservation is scoped to one Item; it
-        // does not leak back into the parent and siblings do not inherit it.
-        self.restore_private_creators(journal_len);
+        self.private_creators = parent_creators;
         // The per-Item dataset context holds for the top-level dataset only;
         // a value inside an Item must not change its parent's or siblings'.
         self.pixel_representation = saved_representation;
@@ -1348,20 +1330,6 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         self.depth -= 1;
         observer.on_end_sequence_item(&self.here()?)?;
         Ok(end)
-    }
-
-    /// Rolls the private creator table back to its state at `len` journal
-    /// entries, undoing every registration inside the Item that just ended.
-    fn restore_private_creators(&mut self, len: usize) {
-        while self.creator_journal.len() > len {
-            let (group, slot, previous) = self
-                .creator_journal
-                .pop()
-                .expect("journal length was just checked");
-            if let Some(slots) = self.private_creators.get_mut(&group) {
-                slots[slot as usize] = previous;
-            }
-        }
     }
 }
 
@@ -2054,10 +2022,7 @@ mod tests {
 
     #[test]
     fn private_creators_are_scoped_to_their_item() {
-        // PS3.5 §7.8.1: a private creator is scoped to the Item that declares
-        // it, so an item's creator is restored when the item ends and never
-        // leaks to the parent or a sibling. An inner item still sees the
-        // creators of its enclosing item (fo-dicom's reader keeps them visible).
+        // Neither child nor parent inherits the other's reservations.
         let mut body = Vec::new();
         body.extend_from_slice(&explicit_element(0x0029, 0x0010, Vr::Lo, b"BETA"));
         body.extend_from_slice(&explicit_element(0x0029, 0x1001, Vr::Lo, b"inner"));
@@ -2084,7 +2049,7 @@ mod tests {
             "the parent creator survives the item's creator"
         );
 
-        // A sibling item without its own creator sees the parent's ACME.
+        // A sibling without a reservation retains an unbound private tag.
         let mut first_item = Vec::new();
         first_item.extend_from_slice(&explicit_element(0x0029, 0x0010, Vr::Lo, b"BETA"));
         first_item.extend_from_slice(&explicit_element(0x0029, 0x1001, Vr::Lo, b"one"));
@@ -2105,16 +2070,18 @@ mod tests {
             })
             .expect("private sequence");
         assert_eq!(sequence.items().len(), 2);
-        let sibling = &sequence.items()[1];
-        let creator = sibling
-            .items()
-            .find(|item| item.tag().element() == 0x1001)
-            .and_then(|item| item.tag().private_creator().map(|c| c.as_str().to_string()));
         assert_eq!(
-            creator.as_deref(),
-            Some("ACME"),
-            "a sibling item must not inherit the previous item's creator"
+            creator_of(&sequence.items()[0], 0x1001).as_deref(),
+            Some("BETA")
         );
+        let sibling = &sequence.items()[1];
+        assert_eq!(creator_of(sibling, 0x1001), None);
+        assert_eq!(sibling.get_str(Tag::new(0x0029, 0x1001)).unwrap(), "two");
+        ds.validate_values().unwrap();
+        let mut bad = sibling.clone();
+        bad.insert_str(Tag::STUDY_DATE, Vr::Da, "bad date");
+        assert!(bad.validate_values().is_err());
+        assert!(matches!(ds.validate(), Err(Error::Validation(_))));
     }
 
     #[test]

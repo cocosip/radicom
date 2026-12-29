@@ -3,6 +3,8 @@
 //! The profile is the fo-dicom PS3.15 de-identification map, extracted to
 //! `ps3.15.csv` (MS-PL; provenance in
 //! `crates/radicom-dict/dictionaries/ATTRIBUTION.md`, "Anonymizer profile").
+//! It also includes the PS3.15 2026e Table E.1-1 rows for Display URI and
+//! Dose Calculation Model Name, which postdate the pinned dictionary.
 //! Each row is:
 //!
 //! ```text
@@ -38,7 +40,9 @@ pub enum AnonOption {
     RetainPatientChars = 5,
     /// Retain Long Full Dates Option: keep full dates instead of shortening them.
     RetainLongFullDates = 6,
-    /// Retain Long Modified Dates Option: keep full dates on modified attributes.
+    /// Retain Long Modified Dates Option: subtract 3653 days and add 3661
+    /// seconds, carrying midnight into the date of a DT or a DA/TM pair.
+    /// Standalone times wrap modulo one day.
     RetainLongModifDates = 7,
     /// Clean Descriptors Option: PS3.15 C action. Implemented conservatively as
     /// blanking/removal to a safe dummy (fo-dicom `BlankItem` parity), **not**

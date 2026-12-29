@@ -104,6 +104,14 @@ impl DicomElement {
         self
     }
 
+    /// Relabel the raw native pixel buffer without narrowing samples to u16.
+    pub(crate) fn into_pixel_words(mut self) -> Self {
+        debug_assert_eq!(self.tag, Tag::PIXEL_DATA);
+        debug_assert_eq!(self.vr, Vr::Ob);
+        self.vr = Vr::Ow;
+        self
+    }
+
     /// The element VR.
     #[inline]
     pub fn vr(&self) -> Vr {

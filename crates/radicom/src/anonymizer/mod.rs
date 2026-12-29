@@ -150,23 +150,22 @@ impl Anonymizer {
         // (`replaced_uids_arc`) still aliases it; then it detaches a fresh map,
         // so a held snapshot never shows later replacements.
         self.walk(dataset, Arc::make_mut(&mut replaced), 0)?;
-        // PS3.15 E.3.6: the longitudinal temporal information option in effect
-        // must be declared. Full Dates keeps dates untouched, Modified Dates
-        // shifts them in `blank`; the declaration is written whenever the
-        // option is in effect so an options-only run is still honest.
-        if self.options.contains(AnonOption::RetainLongFullDates) {
-            dataset.insert_str(
-                Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED,
-                Vr::Cs,
-                "UNMODIFIED",
-            );
+        // PS3.15 E.2 and E.3.6: replace stale declarations, including when
+        // neither temporal retention option is enabled under the Basic Profile.
+        let temporal = if self.options.contains(AnonOption::RetainLongFullDates) {
+            "UNMODIFIED"
         } else if self.options.contains(AnonOption::RetainLongModifDates) {
-            dataset.insert_str(
-                Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED,
-                Vr::Cs,
-                "MODIFIED",
-            );
-        }
+            "MODIFIED"
+        } else if self.options.contains(AnonOption::BasicProfile) {
+            "REMOVED"
+        } else {
+            return Ok(());
+        };
+        dataset.insert_str(
+            Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED,
+            Vr::Cs,
+            temporal,
+        );
         if !self.options.contains(AnonOption::BasicProfile) {
             return Ok(());
         }
@@ -204,30 +203,26 @@ impl Anonymizer {
             return Ok(());
         }
         self.anonymize_in_place(&mut file.dataset)?;
+        // Even an options-only run can change dates or remove identifiers.
+        file.invalidate_received_spool();
+        if !self.options.contains(AnonOption::BasicProfile) {
+            return Ok(());
+        }
         // PS3.10 Table 7.1-1 / PS3.15 E.1.1: the file-meta instance UID must
         // equal the (now anonymized) dataset SOP instance UID, whether or not
         // the source file already carried one.
         if let Some(sop_instance) = file.dataset.try_get_str(SOP_INSTANCE_UID) {
             file.file_meta
                 .insert_str(MEDIA_STORAGE_SOP_INSTANCE_UID, Vr::Ui, sop_instance);
+        } else if !self.options.contains(AnonOption::RetainUids) {
+            // A DICOMDIR has only a media-storage instance UID.
+            self.replace_uid(
+                &mut file.file_meta,
+                &MEDIA_STORAGE_SOP_INSTANCE_UID,
+                Arc::make_mut(&mut lock(&self.replaced)),
+            );
         }
-        // PS3.15 E.1.1 item 7: the File Meta Information can identify the source
-        // (AE titles, private information), so those entries are replaced by the
-        // de-identifier's own description; the writer forces the implementation
-        // fields and the media-storage UIDs on save. This is a Basic Profile
-        // step: an options-only run did not de-identify, so it must not rewrite
-        // the source's meta either.
-        if self.options.contains(AnonOption::BasicProfile) {
-            for tag in [
-                Tag::SOURCE_APPLICATION_ENTITY_TITLE,
-                Tag::SENDING_APPLICATION_ENTITY_TITLE,
-                Tag::RECEIVING_APPLICATION_ENTITY_TITLE,
-                Tag::PRIVATE_INFORMATION_CREATOR_UID,
-                Tag::PRIVATE_INFORMATION,
-            ] {
-                file.file_meta.remove(&tag);
-            }
-        }
+        file.reset_anonymized_header();
         Ok(())
     }
 
@@ -271,10 +266,38 @@ impl Anonymizer {
             }));
         }
         let mut to_remove: Vec<Tag> = Vec::new();
-        let tags: Vec<Tag> = dataset.items().map(|item| item.tag().clone()).collect();
+        let sr = self.options.contains(AnonOption::BasicProfile)
+            && dataset.try_get_str(Tag::MODALITY).as_deref() == Some("SR");
+        let mut tags = Vec::with_capacity(dataset.len());
+        let mut times = Vec::new();
+        for item in dataset.items() {
+            // DA needs its original TM to account for rollover, even for
+            // CalibrationTime, which sorts before CalibrationDate.
+            if self.options.contains(AnonOption::RetainLongModifDates) && item.vr() == Vr::Tm {
+                times.push(item.tag().clone());
+            } else {
+                tags.push(item.tag().clone());
+            }
+        }
 
-        for tag in tags {
-            let action = self.profile.action_for_tag_options(&tag, self.options);
+        for tag in tags.into_iter().chain(times) {
+            let mut action = self.profile.action_for_tag_options(&tag, self.options);
+            if sr {
+                // Resolve the conditional PS3.15 E.1-1 actions for SR
+                // (PS3.3 C.17.2 Type 1 dates and C.17.1 Type 2 reference).
+                if action == Some(Action::ZeroLength)
+                    && (tag == Tag::CONTENT_DATE || tag == Tag::CONTENT_TIME)
+                {
+                    action = Some(Action::Dummy);
+                } else if action == Some(Action::Remove)
+                    && tag == Tag::REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE
+                {
+                    action = Some(Action::ZeroLength);
+                } else if action == Some(Action::Dummy) && tag == Tag::VERIFYING_OBSERVER_SEQUENCE {
+                    self.redact_verifying_observers(dataset);
+                    continue;
+                }
+            }
 
             // sequences, exactly like fo-dicom `AnonymizeInPlace`: recurse only
             // for a null or K action; D/Z/U/C replace the whole sequence with
@@ -359,6 +382,40 @@ impl Anonymizer {
         Ok(())
     }
 
+    /// PS3.3 C.17.2 requires at least one item for a verified document.
+    /// Build new items so unlisted fields cannot carry an observer's identity.
+    fn redact_verifying_observers(&self, dataset: &mut Dataset) {
+        let old = dataset.remove(Tag::VERIFYING_OBSERVER_SEQUENCE);
+        let clean = dataset.insert_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE);
+        let Some(DicomItem::Sequence(old)) = old else {
+            return;
+        };
+        for item in old.items() {
+            let mut observer = Dataset::new();
+            let date_time = item
+                .try_get_str(Tag::VERIFICATION_DATE_TIME)
+                .and_then(|dt| {
+                    if self.options.contains(AnonOption::RetainLongFullDates) {
+                        crate::validation::validate_single(Vr::Dt, &dt).ok()?;
+                        Some(dt)
+                    } else if self.options.contains(AnonOption::RetainLongModifDates) {
+                        shift_dt(&dt)
+                    } else {
+                        None
+                    }
+                });
+            observer.insert_str(
+                Tag::VERIFICATION_DATE_TIME,
+                Vr::Dt,
+                date_time.as_deref().unwrap_or("19000101000000"),
+            );
+            observer.insert_str(Tag::VERIFYING_OBSERVER_NAME, Vr::Pn, "ANONYMOUS");
+            observer.insert_str(Tag::VERIFYING_ORGANIZATION, Vr::Lo, "ANONYMOUS");
+            observer.insert_sequence(Tag::VERIFYING_OBSERVER_IDENTIFICATION_CODE_SEQUENCE);
+            clean.push(observer);
+        }
+    }
+
     /// Applies the per-tag patient overrides.
     ///
     /// fo-dicom runs these checks outside the profile-action switch, so a custom
@@ -428,10 +485,7 @@ impl Anonymizer {
         if matches!(vr, Vr::Da | Vr::Dt | Vr::Tm) {
             if non_zero {
                 if self.options.contains(AnonOption::RetainLongModifDates) {
-                    if let Some(shifted) = dataset
-                        .try_get_str(&tag)
-                        .and_then(|text| shift_modified_date_time(&text, vr))
-                    {
+                    if let Some(shifted) = shift_modified_date_time(dataset, &tag, vr) {
                         dataset.insert_str(tag, vr, shifted);
                         return Ok(());
                     }
@@ -499,39 +553,165 @@ fn is_other(vr: Vr) -> bool {
 /// dates survive; 3653 days is about ten years and keeps shifted dates plausible.
 const MODIFIED_DATE_SHIFT_DAYS: i64 = 3653;
 
-/// Seconds added to a TM under the same option, modulo 24 h. A constant offset
-/// keeps relative times intact across a study.
+/// Seconds added to a TM or the time in a DT. Carry into the corresponding
+/// date if available, otherwise a standalone TM wraps modulo 24 hours.
 const MODIFIED_TIME_SHIFT_SECONDS: i64 = 3661;
 
-/// Shifts one DA/DT/TM value by the modified-dates constants, or `None` when the
-/// value cannot be parsed (the caller then writes the old dummy).
-fn shift_modified_date_time(text: &str, vr: Vr) -> Option<String> {
-    match vr {
-        Vr::Da => shift_da(text),
-        Vr::Dt => shift_dt(text),
-        Vr::Tm => shift_tm(text),
-        _ => None,
-    }
+/// DA/TM pairs in Table E.1-1. The spacing between tags is not uniform.
+fn paired_time(date: &Tag) -> Option<Tag> {
+    const PAIRS: &[(Tag, Tag)] = &[
+        (Tag::INSTANCE_CREATION_DATE, Tag::INSTANCE_CREATION_TIME),
+        (Tag::STUDY_DATE, Tag::STUDY_TIME),
+        (Tag::SERIES_DATE, Tag::SERIES_TIME),
+        (Tag::ACQUISITION_DATE, Tag::ACQUISITION_TIME),
+        (Tag::CONTENT_DATE, Tag::CONTENT_TIME),
+        (Tag::OVERLAY_DATE, Tag::OVERLAY_TIME),
+        (Tag::CURVE_DATE, Tag::CURVE_TIME),
+        (Tag::CALIBRATION_DATE, Tag::CALIBRATION_TIME),
+        (Tag::MODIFIED_IMAGE_DATE, Tag::MODIFIED_IMAGE_TIME),
+        (Tag::STUDY_VERIFIED_DATE, Tag::STUDY_VERIFIED_TIME),
+        (Tag::STUDY_READ_DATE, Tag::STUDY_READ_TIME),
+        (
+            Tag::SCHEDULED_STUDY_START_DATE,
+            Tag::SCHEDULED_STUDY_START_TIME,
+        ),
+        (
+            Tag::SCHEDULED_STUDY_STOP_DATE,
+            Tag::SCHEDULED_STUDY_STOP_TIME,
+        ),
+        (Tag::STUDY_ARRIVAL_DATE, Tag::STUDY_ARRIVAL_TIME),
+        (Tag::STUDY_COMPLETION_DATE, Tag::STUDY_COMPLETION_TIME),
+        (Tag::SCHEDULED_ADMISSION_DATE, Tag::SCHEDULED_ADMISSION_TIME),
+        (Tag::SCHEDULED_DISCHARGE_DATE, Tag::SCHEDULED_DISCHARGE_TIME),
+        (Tag::ADMITTING_DATE, Tag::ADMITTING_TIME),
+        (Tag::DISCHARGE_DATE, Tag::DISCHARGE_TIME),
+        (
+            Tag::SCHEDULED_PROCEDURE_STEP_START_DATE,
+            Tag::SCHEDULED_PROCEDURE_STEP_START_TIME,
+        ),
+        (
+            Tag::SCHEDULED_PROCEDURE_STEP_END_DATE,
+            Tag::SCHEDULED_PROCEDURE_STEP_END_TIME,
+        ),
+        (
+            Tag::PERFORMED_PROCEDURE_STEP_START_DATE,
+            Tag::PERFORMED_PROCEDURE_STEP_START_TIME,
+        ),
+        (
+            Tag::PERFORMED_PROCEDURE_STEP_END_DATE,
+            Tag::PERFORMED_PROCEDURE_STEP_END_TIME,
+        ),
+        (
+            Tag::PRESENTATION_CREATION_DATE,
+            Tag::PRESENTATION_CREATION_TIME,
+        ),
+        (Tag::CREATION_DATE, Tag::CREATION_TIME),
+        (Tag::STRUCTURE_SET_DATE, Tag::STRUCTURE_SET_TIME),
+        (
+            Tag::TREATMENT_CONTROL_POINT_DATE,
+            Tag::TREATMENT_CONTROL_POINT_TIME,
+        ),
+        (Tag::SAFE_POSITION_EXIT_DATE, Tag::SAFE_POSITION_EXIT_TIME),
+        (
+            Tag::SAFE_POSITION_RETURN_DATE,
+            Tag::SAFE_POSITION_RETURN_TIME,
+        ),
+        (Tag::TREATMENT_DATE, Tag::TREATMENT_TIME),
+        (Tag::RT_PLAN_DATE, Tag::RT_PLAN_TIME),
+        (
+            Tag::SOURCE_STRENGTH_REFERENCE_DATE,
+            Tag::SOURCE_STRENGTH_REFERENCE_TIME,
+        ),
+        (Tag::REVIEW_DATE, Tag::REVIEW_TIME),
+        (
+            Tag::INTERPRETATION_RECORDED_DATE,
+            Tag::INTERPRETATION_RECORDED_TIME,
+        ),
+        (
+            Tag::INTERPRETATION_TRANSCRIPTION_DATE,
+            Tag::INTERPRETATION_TRANSCRIPTION_TIME,
+        ),
+        (
+            Tag::INTERPRETATION_APPROVAL_DATE,
+            Tag::INTERPRETATION_APPROVAL_TIME,
+        ),
+        (
+            Tag::DATE_OF_SECONDARY_CAPTURE,
+            Tag::TIME_OF_SECONDARY_CAPTURE,
+        ),
+        (Tag::DATE_OF_LAST_CALIBRATION, Tag::TIME_OF_LAST_CALIBRATION),
+        (
+            Tag::DATE_OF_LAST_DETECTOR_CALIBRATION,
+            Tag::TIME_OF_LAST_DETECTOR_CALIBRATION,
+        ),
+        (
+            Tag::ISSUE_DATE_OF_IMAGING_SERVICE_REQUEST,
+            Tag::ISSUE_TIME_OF_IMAGING_SERVICE_REQUEST,
+        ),
+        (
+            Tag::FINDINGS_GROUP_RECORDING_DATE_TRIAL,
+            Tag::FINDINGS_GROUP_RECORDING_TIME_TRIAL,
+        ),
+        (Tag::OBSERVATION_DATE_TRIAL, Tag::OBSERVATION_TIME_TRIAL),
+        (
+            Tag::DATE_OF_DOCUMENT_OR_VERBAL_TRANSACTION_TRIAL,
+            Tag::TIME_OF_DOCUMENT_CREATION_OR_VERBAL_TRANSACTION_TRIAL,
+        ),
+    ];
+    PAIRS
+        .iter()
+        .find(|(da, _)| da == date)
+        .map(|(_, tm)| tm.clone())
 }
 
-/// Shifts an eight-digit DA value by [`MODIFIED_DATE_SHIFT_DAYS`].
-fn shift_da(text: &str) -> Option<String> {
-    let (year, month, day) = parse_ymd(text.trim())?;
-    shifted_date(year, month, day)
+/// Apply one offset to the complete timestamp, pairing corresponding values
+/// by index for multi-valued attributes such as Date/Time of Last Calibration.
+fn shift_modified_date_time(dataset: &Dataset, tag: &Tag, vr: Vr) -> Option<String> {
+    let text = dataset.try_get_str(tag)?;
+    let times = if vr == Vr::Da {
+        paired_time(tag).and_then(|tm| dataset.try_get_str(tm))
+    } else {
+        None
+    };
+    let mut times = times.as_deref().unwrap_or_default().split('\\');
+    let shifted = text
+        .split('\\')
+        .map(|value| match vr {
+            Vr::Da => {
+                let (year, month, day) = parse_ymd(value.trim())?;
+                let carry = times
+                    .next()
+                    .and_then(shift_tm)
+                    .map_or(0, |(_, carry)| carry);
+                shifted_date(year, month, day, carry)
+            }
+            Vr::Dt => shift_dt(value),
+            Vr::Tm => shift_tm(value).map(|(time, _)| time),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(shifted.join("\\"))
 }
 
-/// Shifts the leading date of a DT value, leaving its time, fraction and UTC
-/// offset untouched. A DT shorter than a full date cannot be shifted safely.
+/// Shift local wall time while retaining DT precision and the UTC offset.
 fn shift_dt(text: &str) -> Option<String> {
     let text = text.trim();
+    crate::validation::validate_single(Vr::Dt, text).ok()?;
     let (year, month, day) = parse_ymd(text.get(..8)?)?;
-    let shifted = shifted_date(year, month, day)?;
-    Some(format!("{shifted}{}", &text[8..]))
+    let rest = &text[8..];
+    let (time, offset) = rest.split_at(rest.find(['+', '-']).unwrap_or(rest.len()));
+    let (time, carry) = if time.is_empty() {
+        (String::new(), 0)
+    } else {
+        shift_tm(time)?
+    };
+    let shifted = shifted_date(year, month, day, carry)?;
+    Some(format!("{shifted}{time}{offset}"))
 }
 
 /// Shifts a TM value by [`MODIFIED_TIME_SHIFT_SECONDS`] modulo 24 h, keeping the
 /// original precision and any fractional seconds.
-fn shift_tm(text: &str) -> Option<String> {
+fn shift_tm(text: &str) -> Option<(String, i64)> {
     let text = text.trim();
     let (body, fraction) = match text.split_once('.') {
         Some((body, fraction)) => (body, Some(fraction)),
@@ -559,8 +739,8 @@ fn shift_tm(text: &str) -> Option<String> {
             return None;
         }
     }
-    let total =
-        (hours * 3600 + minutes * 60 + seconds + MODIFIED_TIME_SHIFT_SECONDS).rem_euclid(24 * 3600);
+    let total = hours * 3600 + minutes * 60 + seconds + MODIFIED_TIME_SHIFT_SECONDS;
+    let (carry, total) = (total / 86400, total % 86400);
     let (hours, rest) = (total / 3600, total % 3600);
     let (minutes, seconds) = (rest / 60, rest % 60);
     let mut out = match body.len() {
@@ -572,7 +752,7 @@ fn shift_tm(text: &str) -> Option<String> {
         out.push('.');
         out.push_str(fraction);
     }
-    Some(out)
+    Some((out, carry))
 }
 
 /// Parses a `YYYYMMDD` date, rejecting impossible calendar days.
@@ -595,8 +775,8 @@ fn parse_ymd(text: &str) -> Option<(i64, i64, i64)> {
 }
 
 /// Shifts a date by the fixed day count, or `None` when it leaves years 1..=9999.
-fn shifted_date(year: i64, month: i64, day: i64) -> Option<String> {
-    let days = days_from_civil(year, month, day).checked_sub(MODIFIED_DATE_SHIFT_DAYS)?;
+fn shifted_date(year: i64, month: i64, day: i64, carry: i64) -> Option<String> {
+    let days = days_from_civil(year, month, day).checked_sub(MODIFIED_DATE_SHIFT_DAYS)? + carry;
     let (year, month, day) = civil_from_days(days);
     if !(1..=9999).contains(&year) {
         return None;
@@ -657,6 +837,201 @@ mod tests {
         ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4"); // SOPInstanceUID: U
         ds.insert_str(Tag::MODALITY, Vr::Cs, "CT"); // Modality: not in table → keep
         ds
+    }
+
+    #[test]
+    fn basic_clears_the_part10_preamble_and_source_addresses() {
+        let mut file = DicomFile::from_dataset(dataset());
+        file.dataset
+            .insert_str(Tag::SOP_CLASS_UID, Vr::Ui, crate::uids::CT_IMAGE_STORAGE);
+        let addresses = [
+            Tag::SOURCE_PRESENTATION_ADDRESS,
+            Tag::SENDING_PRESENTATION_ADDRESS,
+            Tag::RECEIVING_PRESENTATION_ADDRESS,
+        ];
+        for tag in &addresses {
+            file.file_meta
+                .insert_str(tag.clone(), Vr::Ur, "dicom:source.invalid:104");
+        }
+        let mut bytes = file.to_bytes(&Default::default()).unwrap();
+        bytes[..128].fill(42);
+        let original = DicomFile::from_bytes(&bytes, &Default::default()).unwrap();
+        let clean = Anonymizer::basic().anonymize_file(&original).unwrap();
+        let out = clean.to_bytes(&Default::default()).unwrap();
+        assert_eq!(&out[..128], &[0; 128]);
+        let reopened = DicomFile::from_bytes(&out, &Default::default()).unwrap();
+        for tag in &addresses {
+            assert!(!clean.file_meta.contains(tag));
+            assert!(!reopened.file_meta.contains(tag));
+        }
+        let retained = Anonymizer::with_options(AnonOptions::bit(AnonOption::RetainUids))
+            .anonymize_file(&original)
+            .unwrap();
+        assert_eq!(retained.to_bytes(&Default::default()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn basic_removes_display_uri_and_dose_model_in_nested_items() {
+        // PS3.15 2026e attributes not yet in the pinned PS3.6 dictionary.
+        let uri = Tag::parse("0040,E012").unwrap();
+        let model = Tag::parse("3004,007F").unwrap();
+        let mut ds = dataset();
+        ds.insert_str(uri.clone(), Vr::Ur, "https://example.invalid/patient");
+        let mut item = Dataset::new();
+        item.insert_str(model.clone(), Vr::Lo, "Secret");
+        ds.insert_sequence(Tag::DOSE_CALCULATION_MODEL_SEQUENCE)
+            .push(item);
+        let clean = Anonymizer::basic().anonymize(&ds).unwrap();
+        assert!(!clean.contains(&uri));
+        assert!(!clean
+            .try_get_sequence(Tag::DOSE_CALCULATION_MODEL_SEQUENCE)
+            .unwrap()
+            .items()[0]
+            .contains(&model));
+        let profile = SecurityProfile::basic();
+        assert_eq!(
+            profile.action_for_tag(&model, AnonOption::CleanDesc),
+            Some(Action::Clean)
+        );
+        assert_eq!(profile.action_for_tag(&uri, AnonOption::CleanDesc), None);
+    }
+
+    #[test]
+    fn basic_declares_removed_dates_even_with_a_stale_declaration() {
+        for stale in [None, Some("MODIFIED"), Some("UNMODIFIED")] {
+            let mut ds = dataset();
+            if let Some(value) = stale {
+                ds.insert_str(
+                    Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED,
+                    Vr::Cs,
+                    value,
+                );
+            }
+            Anonymizer::basic().anonymize_in_place(&mut ds).unwrap();
+            assert_eq!(
+                ds.try_get_str(Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED)
+                    .as_deref(),
+                Some("REMOVED")
+            );
+        }
+    }
+
+    #[test]
+    fn modified_dates_keep_paired_and_combined_timestamps_in_sync_across_midnight() {
+        let anon = Anonymizer::with_options(AnonOption::RetainLongModifDates);
+        let mut shifted = Vec::new();
+        for (date, time) in [
+            ("20260101", "225800"),
+            ("20260101", "230000"),
+            ("20260102", "000000"),
+        ] {
+            let mut ds = Dataset::new();
+            ds.insert_str(Tag::ACQUISITION_DATE, Vr::Da, date);
+            ds.insert_str(Tag::ACQUISITION_TIME, Vr::Tm, format!("{time}.123"));
+            ds.insert_str(
+                Tag::ACQUISITION_DATE_TIME,
+                Vr::Dt,
+                format!("{date}{time}.123-0500"),
+            );
+            anon.anonymize_in_place(&mut ds).unwrap();
+            let da = ds.get_str(Tag::ACQUISITION_DATE).unwrap();
+            let tm = ds.get_str(Tag::ACQUISITION_TIME).unwrap();
+            let dt = ds.get_str(Tag::ACQUISITION_DATE_TIME).unwrap();
+            assert_eq!(dt, format!("{da}{tm}-0500"));
+            assert!(tm.ends_with(".123"));
+            shifted.push(test_day_number(&da) * 86400 + test_time_seconds(&tm));
+        }
+        assert_eq!(shifted[1] - shifted[0], 120);
+        assert_eq!(shifted[2] - shifted[1], 3600);
+    }
+
+    #[test]
+    fn modified_calibration_dates_handle_tag_order_and_multiple_pairs() {
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::CALIBRATION_TIME, Vr::Tm, "230000");
+        ds.insert_str(Tag::CALIBRATION_DATE, Vr::Da, "20260101");
+        ds.insert_str(Tag::DATE_OF_LAST_CALIBRATION, Vr::Da, "20260101\\20260101");
+        ds.insert_str(Tag::TIME_OF_LAST_CALIBRATION, Vr::Tm, "120000\\230000");
+        Anonymizer::with_options(AnonOption::RetainLongModifDates)
+            .anonymize_in_place(&mut ds)
+            .unwrap();
+        assert_eq!(ds.get_str(Tag::CALIBRATION_DATE).unwrap(), "20160102");
+        assert_eq!(ds.get_str(Tag::CALIBRATION_TIME).unwrap(), "000101");
+        assert_eq!(
+            ds.get_str(Tag::DATE_OF_LAST_CALIBRATION).unwrap(),
+            "20160101\\20160102"
+        );
+        assert_eq!(
+            ds.get_str(Tag::TIME_OF_LAST_CALIBRATION).unwrap(),
+            "130101\\000101"
+        );
+    }
+
+    #[test]
+    fn basic_keeps_a_verified_sr_valid_without_observer_identity() {
+        use crate::sr::{CodeItem, ContentItem, StructuredReport};
+        let mut ds = dataset();
+        for (tag, vr, value) in [
+            (Tag::MODALITY, Vr::Cs, "SR"),
+            (Tag::STUDY_INSTANCE_UID, Vr::Ui, "1.2.3"),
+            (Tag::SERIES_INSTANCE_UID, Vr::Ui, "1.2.4"),
+            (Tag::SERIES_NUMBER, Vr::Is, "1"),
+            (Tag::INSTANCE_NUMBER, Vr::Is, "1"),
+            (Tag::CONTENT_DATE, Vr::Da, "20260101"),
+            (Tag::CONTENT_TIME, Vr::Tm, "230000"),
+            (Tag::PATIENT_BIRTH_DATE, Vr::Da, ""),
+            (Tag::PATIENT_SEX, Vr::Cs, ""),
+            (Tag::STUDY_DATE, Vr::Da, ""),
+            (Tag::STUDY_TIME, Vr::Tm, ""),
+            (Tag::REFERRING_PHYSICIAN_NAME, Vr::Pn, ""),
+            (Tag::STUDY_ID, Vr::Sh, ""),
+            (Tag::MANUFACTURER, Vr::Lo, ""),
+        ] {
+            ds.insert_str(tag, vr, value);
+        }
+        ds.insert_sequence(Tag::PERFORMED_PROCEDURE_CODE_SEQUENCE);
+        ds.insert_sequence(Tag::REFERENCED_PERFORMED_PROCEDURE_STEP_SEQUENCE);
+        let mut observer = Dataset::new();
+        observer.insert_str(Tag::VERIFYING_OBSERVER_NAME, Vr::Pn, "Secret^Name");
+        observer.insert_str(Tag::VERIFYING_ORGANIZATION, Vr::Lo, "Secret clinic");
+        observer.insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, "20260101230100");
+        observer.insert_sequence(Tag::VERIFYING_OBSERVER_IDENTIFICATION_CODE_SEQUENCE);
+        observer.insert_str(Tag::TEXT_VALUE, Vr::Ut, "Secret notes");
+        ds.insert_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE)
+            .push(observer);
+        let mut sr = StructuredReport::from_dataset(ds);
+        sr.set_completion_flag("COMPLETE")
+            .set_verification_flag("VERIFIED");
+        sr.set_root(ContentItem::container(
+            CodeItem::new("126000", "DCM").with_meaning("Imaging Measurement Report"),
+            None,
+            Some("SEPARATE"),
+        ));
+        sr.validate().unwrap();
+        for option in [
+            AnonOption::BasicProfile,
+            AnonOption::RetainLongFullDates,
+            AnonOption::RetainLongModifDates,
+        ] {
+            let clean = Anonymizer::with_options(option)
+                .anonymize_file(sr.file())
+                .unwrap();
+            let bytes = clean.to_bytes(&Default::default()).unwrap();
+            assert!(!bytes.windows(6).any(|w| w == b"Secret"));
+            let report = StructuredReport::from_bytes(&bytes).unwrap();
+            report.validate().unwrap();
+            assert_eq!(report.verification_flag().as_deref(), Some("VERIFIED"));
+            let observer = &report
+                .dataset()
+                .try_get_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE)
+                .unwrap()
+                .items()[0];
+            let dt = observer.get_str(Tag::VERIFICATION_DATE_TIME).unwrap();
+            assert_eq!(
+                dt == "20260101230100",
+                option == AnonOption::RetainLongFullDates
+            );
+        }
     }
 
     #[test]
@@ -1262,7 +1637,7 @@ mod tests {
             60,
             "the 60-day interval is preserved"
         );
-        // DT keeps its time, fraction and offset; only the date part moves
+        // DT shifts its time too, retaining fractional seconds and UTC offset.
         let mut datetime = Dataset::new();
         datetime.insert_str(
             Tag::ACQUISITION_DATE_TIME,
@@ -1272,8 +1647,8 @@ mod tests {
         anon.anonymize_in_place(&mut datetime).unwrap();
         let dt = datetime.try_get_str(Tag::ACQUISITION_DATE_TIME).unwrap();
         assert!(
-            dt.ends_with("120000.123456-0500"),
-            "time/fraction/offset intact: {dt}"
+            dt.ends_with("130101.123456-0500"),
+            "time shifted with fraction/offset intact: {dt}"
         );
         assert_ne!(&dt[..8], "20240101", "the date part moved");
         // TM shifts by the same amount and keeps the fraction

@@ -989,14 +989,6 @@ fn linear_exact(value: f64, center: f64, width: f64) -> f64 {
     ((value - center) / width + 0.5) * 255.0
 }
 
-/// True for the Multi-frame Single Bit Secondary Capture SOP class, whose 1-bit
-/// pixel stream is MSB first (fo-dicom `PixelDataFactory` reverses it). The bit
-/// order is decided once, in the pixel layer, because it also governs how a
-/// frame that starts mid-byte is re-aligned there.
-fn is_multi_frame_single_bit(dataset: &Dataset) -> bool {
-    crate::pixel::is_multi_frame_single_bit(dataset)
-}
-
 /// True for X-Ray Angiographic / X-Ray Radiofluoroscopic Image Storage SOP
 /// classes (including the retired biplane class), whose display omits the
 /// modality LUT (Clunie guidance, docs; GrayscaleRenderOptions.cs:167-174).
@@ -1203,7 +1195,7 @@ fn visit_frame_stored_values(
 fn visit_stored_samples(raw: &[u8], depth: BitDepth, count: usize, mut f: impl FnMut(f64)) {
     match depth.allocated {
         1 => {
-            for bit in single_bit_samples(raw, count, false) {
+            for bit in single_bit_samples(raw, count) {
                 f(stored_value(depth.normalize(bit), depth));
             }
         }
@@ -1236,15 +1228,11 @@ fn stored_value(normalized: u16, depth: BitDepth) -> f64 {
     }
 }
 
-/// Unpacks `width`×`height` one-bit samples packed continuously, least
-/// significant bit first; row boundaries do not force byte alignment (PS3.5
-///). `PixelData::get_frame` already split the frame into its own
-/// LSB-first byte buffer (review #5).
-fn single_bit_samples(raw: &[u8], count: usize, msb_first: bool) -> impl Iterator<Item = u16> + '_ {
-    let first_bit = if msb_first { 7 } else { 0 };
+/// PS3.5 §8.2: rows are continuous and the first sample occupies bit zero.
+fn single_bit_samples(raw: &[u8], count: usize) -> impl Iterator<Item = u16> + '_ {
     (0..count).map(move |index| {
         let byte = raw.get(index / 8).copied().unwrap_or(0);
-        ((byte >> (first_bit ^ (index % 8))) & 1) as u16
+        ((byte >> (index % 8)) & 1) as u16
     })
 }
 
@@ -1780,15 +1768,12 @@ fn render_grayscale_with_threshold(
         resolve_window(&mut options, range)?;
     }
 
-    // 1-bit frames are packed continuously; the SOP class decides the bit
-    // order. Samples are stored values 0/1 and go through the same window or
+    // One-bit samples are stored values 0/1 and go through the same window or
     // VOI LUT stage as other monochrome data (with no window metadata the
     // automatic 0..1 window still produces black/white).
     if bits == 1 {
         adjust_options(&mut options);
-        // Multi-frame Single Bit Secondary Capture packs MSB first (fo-dicom
-        // `Render/PixelData.cs:116-131` calls ReverseBits for this SOP class).
-        let samples = single_bit_samples(raw, count, is_multi_frame_single_bit(dataset));
+        let samples = single_bit_samples(raw, count);
         let mut bytes = Vec::with_capacity(count * 4);
         for v in samples {
             let gray = options.map(f64::from(v));
@@ -4810,40 +4795,43 @@ mod tests {
     }
 
     #[test]
-    fn multi_frame_single_bit_secondary_capture_is_msb_first() {
-        // fo-dicom PixelDataFactory reverses the bits for this SOP class
-        // (Render/PixelData.cs:116-131): byte 0b1000_0000 means pixel 0, not 7.
-        let mut ds = single_bit_image(8, 1, &[0b1000_0000]);
-        ds.insert_str(
-            Tag::SOP_CLASS_UID,
-            Vr::Ui,
-            crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE,
-        );
-        let image = render_frame(&ds, 0).unwrap();
-        assert_eq!(greys(&image), vec![255, 0, 0, 0, 0, 0, 0, 0]);
-        // a plain 1-bit Secondary Capture keeps the LSB-first order
-        let plain = single_bit_image(8, 1, &[0b1000_0000]);
-        assert_eq!(
-            greys(&render_frame(&plain, 0).unwrap()),
-            vec![0, 0, 0, 0, 0, 0, 0, 255]
-        );
-    }
-
-    #[test]
-    fn multi_frame_single_bit_frames_that_start_mid_byte_are_msb_first() {
-        // Three 3-pixel frames packed MSB first: frame 0 = [1,0,0], frame 1 =
-        // [0,1,0], frame 2 = [0,0,1]. Only frame 0 starts on a byte boundary, so
-        // the re-alignment and the trailing mask must both keep the high bits.
-        let mut ds = single_bit_image(3, 1, &[0x88, 0x80]);
-        ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, "3");
-        ds.insert_str(
-            Tag::SOP_CLASS_UID,
-            Vr::Ui,
-            crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE,
-        );
-        assert_eq!(greys(&render_frame(&ds, 0).unwrap()), vec![255, 0, 0]);
-        assert_eq!(greys(&render_frame(&ds, 1).unwrap()), vec![0, 255, 0]);
-        assert_eq!(greys(&render_frame(&ds, 2).unwrap()), vec![0, 0, 255]);
+    fn multi_frame_single_bit_sc_uses_native_lsb_order() {
+        // PS3.3 A.8.2.4 forbids a VOI LUT Module. Check stored values and
+        // automatic rendering independently, with and without byte alignment.
+        for (width, packed) in [(8u16, [0x01u8, 0x80]), (4, [0x21, 0])] {
+            let mut ds = single_bit_image(width, 1, &packed);
+            ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, "2");
+            ds.insert_str(
+                Tag::SOP_CLASS_UID,
+                Vr::Ui,
+                crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE,
+            );
+            for frame in 0..2 {
+                let mut expected = vec![0; width as usize];
+                let index = match (frame, width) {
+                    (0, _) => 0,
+                    (_, 8) => 7,
+                    _ => 1,
+                };
+                expected[index] = 1;
+                let decoded = DecodedFrame::decode(&ds, frame).unwrap();
+                let mut scratch = Vec::new();
+                assert_eq!(
+                    decoded
+                        .reader()
+                        .read_band(0, 1, &mut scratch)
+                        .unwrap()
+                        .bytes,
+                    expected
+                );
+                expected[index] = 255;
+                assert_eq!(greys(&render_frame(&ds, frame).unwrap()), expected);
+                assert_eq!(
+                    greys(&render_grayscale_frame(&ds, frame).unwrap()),
+                    expected
+                );
+            }
+        }
     }
 
     /// Builds a 32-bit MONOCHROME2 frame from raw `u32` sample bits (signed

@@ -205,7 +205,7 @@ pub struct DicomFile {
     /// [`Self::save_received`] copies verbatim. See
     /// [`Self::from_dataset_with_spool`].
     spooled: Option<Arc<crate::model::buffer::TempFileSpill>>,
-    /// True when `spooled` holds a bare dataset (no preamble, no file meta).
+    /// True while the bare dataset spool is eligible for verbatim copying.
     spooled_dataset: bool,
     /// Owns the temporary file that backs the dataset's lazy value windows when
     /// they do not read from the opened file: a stream spooled by
@@ -265,11 +265,56 @@ impl DicomFile {
         self
     }
 
-    /// True when the owned spool holds a bare dataset (see
-    /// [`Self::from_dataset_with_spool`]), so [`Self::save_received`] can copy
-    /// it behind a freshly written preamble and file meta.
+    /// True when [`Self::save_received`] can copy the received dataset spool.
+    /// File anonymization and bit-order conversion disable this verbatim copy path.
     pub fn has_spooled_dataset(&self) -> bool {
         self.spooled_dataset
+    }
+
+    /// Keep lazy values backed by the received spool alive after an edit.
+    pub(crate) fn invalidate_received_spool(&mut self) {
+        self.spooled_dataset = false;
+    }
+
+    /// PS3.15 E.1.1 item 7. Discard the entire source header, including
+    /// unknown optional fields. Keep lazy windows alive, but prevent
+    /// save_received from copying the original, identifying body verbatim.
+    pub(crate) fn reset_anonymized_header(&mut self) {
+        self.preamble.fill(0);
+        let class = self
+            .dataset
+            .try_get_str(Tag::SOP_CLASS_UID)
+            .or_else(|| self.file_meta.try_get_str(Tag::MEDIA_STORAGE_SOP_CLASS_UID));
+        let instance = self
+            .file_meta
+            .try_get_str(Tag::MEDIA_STORAGE_SOP_INSTANCE_UID);
+        self.file_meta = Dataset::new();
+        if let Some(class) = class {
+            self.file_meta
+                .insert_str(Tag::MEDIA_STORAGE_SOP_CLASS_UID, Vr::Ui, class);
+        }
+        if let Some(instance) = instance {
+            self.file_meta
+                .insert_str(Tag::MEDIA_STORAGE_SOP_INSTANCE_UID, Vr::Ui, instance);
+        }
+        Self::refresh_implementation_meta(&mut self.file_meta, &self.dataset.transfer_syntax());
+    }
+
+    fn refresh_implementation_meta(meta: &mut Dataset, syntax: &TransferSyntax) {
+        if !meta.contains(&Tag::FILE_META_INFORMATION_VERSION) {
+            meta.insert_value(Tag::FILE_META_INFORMATION_VERSION, vec![0x00u8, 0x01u8]);
+        }
+        meta.insert_str(Tag::TRANSFER_SYNTAX_UID, Vr::Ui, syntax.uid());
+        meta.insert_str(
+            Tag::IMPLEMENTATION_CLASS_UID,
+            Vr::Ui,
+            IMPLEMENTATION_CLASS_UID,
+        );
+        meta.insert_str(
+            Tag::IMPLEMENTATION_VERSION_NAME,
+            Vr::Sh,
+            IMPLEMENTATION_VERSION_NAME,
+        );
     }
 
     /// Opens and parses a file from disk (FILE-01, default read options).
@@ -503,6 +548,40 @@ impl DicomFile {
         Ok((dataset, None))
     }
 
+    /// Converts known legacy MSB-first native 1-bit Pixel Data to DICOM
+    /// LSB-first order. Call **once**, before rendering, appending or saving.
+    ///
+    /// Bit order cannot be inferred from the SOP Class or the pixel bytes.
+    /// Applying this to a standard file would reverse its samples. Conversion
+    /// is lazy and operates on the continuous bitstream across frame boundaries.
+    pub fn normalize_msb_first_pixel_data(&mut self) -> Result<(), Error> {
+        use crate::model::buffer::BitReversedBuffer;
+        use crate::model::element::DicomElement;
+        use crate::pixel::pixel_err;
+
+        if self.dataset.transfer_syntax().is_encapsulated()
+            || self.dataset.try_get::<u16>(Tag::BITS_ALLOCATED) != Some(1)
+        {
+            return Err(pixel_err("expected native 1-bit Pixel Data"));
+        }
+        let element = self.dataset.get_element(Tag::PIXEL_DATA)?;
+        let buffer = element
+            .value()
+            .as_buffer()
+            .filter(|b| {
+                b.bulk_uri().is_none() && b.size() > 0 && matches!(element.vr(), Vr::Ob | Vr::Ow)
+            })
+            .ok_or_else(|| pixel_err("expected native OB or OW pixel bytes"))?;
+        let normalized = DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            element.vr(),
+            Arc::new(BitReversedBuffer(buffer.clone())),
+        );
+        self.dataset.try_insert_or_update(normalized)?;
+        self.invalidate_received_spool();
+        Ok(())
+    }
+
     /// Replaces the top-level Pixel Data in the original file bytes.
     ///
     /// The preamble, file meta and all other data elements are copied byte for byte,
@@ -630,39 +709,29 @@ impl DicomFile {
         write_atomically(path, |out| self.write_stream(&mut *out, options))
     }
 
-    /// Saves a received instance by copying its already-spooled dataset bytes
-    /// behind a freshly written preamble and file meta group.
+    /// Saves a file built by [`Self::from_dataset_with_spool`].
     ///
-    /// This is pass-through only: the spool holds the wire dataset exactly as
-    /// received, and it is copied verbatim, so no parse → encode round trip can
-    /// change a byte (unusual VLs, private encodings, an unknown transfer
-    /// syntax's encapsulated body). The meta's TransferSyntaxUID is the
-    /// dataset's own syntax — the negotiated syntax the bytes arrived in — and
-    /// works for uncompressed, deflated (the spool is the compressed body) and
-    /// encapsulated (the spool is the raw encapsulated body) datasets.
+    /// The unmodified wire body is copied verbatim behind a rebuilt header.
+    /// This preserves private encodings, compressed data and unusual lengths.
+    /// After file anonymization or explicit bit-order conversion the original
+    /// spool is ineligible, so this uses [`Self::save_with`] instead.
     ///
-    /// Only a file built by [`Self::from_dataset_with_spool`] qualifies. Use
-    /// [`Self::save_with`] when the dataset was modified after parsing or must
-    /// be transcoded. The file meta group is still rebuilt from the dataset's
-    /// SOP Class/Instance UIDs and transfer syntax, so an edit there would
-    /// produce a file whose meta describes the edit while the body is the old
-    /// bytes; this call is therefore only valid on the unmodified received file.
+    /// Direct edits to the public dataset cannot be detected automatically.
+    /// Always use [`Self::save_with`] after making such edits.
     pub fn save_received(
         &self,
         path: impl AsRef<Path>,
         options: &WriteOptions,
     ) -> Result<(), Error> {
         let path = path.as_ref();
-        if !self.spooled_dataset {
+        let Some(spool) = self.spooled.as_ref() else {
             return Err(Error::File(FileError::Other(
                 "save_received requires a file built from a bare dataset spool".into(),
             )));
-        }
-        let Some(spool) = self.spooled.as_ref() else {
-            return Err(Error::File(FileError::Other(
-                "save_received requires a spooled dataset".into(),
-            )));
         };
+        if !self.spooled_dataset {
+            return self.save_with(path, options);
+        }
         let spool_len = spool.size();
         write_atomically(path, |out| {
             self.write_prefix(&mut *out, options)?;
@@ -811,21 +880,7 @@ impl DicomFile {
         // PS3.10 Table 7.1-1: FileMetaInformationVersion is Type 1 and always
         // 00\01, even when an incoming meta group omitted it (fo-dicom
         // DicomFileMetaInformation always sets Version).
-        if !meta.contains(&Tag::FILE_META_INFORMATION_VERSION) {
-            meta.insert_value(Tag::FILE_META_INFORMATION_VERSION, vec![0x00u8, 0x01u8]);
-        }
-        let syntax = self.dataset.transfer_syntax();
-        meta.insert_str(Tag::TRANSFER_SYNTAX_UID, Vr::Ui, syntax.uid());
-        meta.insert_str(
-            Tag::IMPLEMENTATION_CLASS_UID,
-            Vr::Ui,
-            IMPLEMENTATION_CLASS_UID,
-        );
-        meta.insert_str(
-            Tag::IMPLEMENTATION_VERSION_NAME,
-            Vr::Sh,
-            IMPLEMENTATION_VERSION_NAME,
-        );
+        Self::refresh_implementation_meta(&mut meta, &self.dataset.transfer_syntax());
         // The media storage SOP class must describe the dataset's own SOP, never
         // a guessed secondary-capture default; an inconsistent meta group is an
         // error, and a dataset with no SOP class cannot build a file (review #8).
@@ -1967,6 +2022,91 @@ mod tests {
                 .to_vec(),
             other => panic!("expected Pixel Data element, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn anonymization_disables_passthrough_of_the_identifying_spool() {
+        let mut ds = sample_file().dataset;
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Secret^Name");
+        let (original, _) = spooled_received_file(ds);
+        let clean = crate::anonymizer::Anonymizer::basic()
+            .anonymize_file(&original)
+            .unwrap();
+        assert!(original.has_spooled_dataset());
+        assert!(!clean.has_spooled_dataset());
+        let path = temp_file("save-clean-received");
+        clean
+            .save_received(&path, &WriteOptions::default())
+            .unwrap();
+        let output = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(!output.windows(6).any(|w| w == b"Secret"));
+        let saved = DicomFile::from_bytes(&output, &ReadOptions::default()).unwrap();
+        assert_eq!(saved.get_str(Tag::PATIENT_IDENTITY_REMOVED), "YES");
+        assert_eq!(
+            saved.get_str(Tag::SOP_INSTANCE_UID),
+            clean.get_str(Tag::SOP_INSTANCE_UID)
+        );
+    }
+
+    #[test]
+    fn legacy_bit_order_is_explicit_and_converted_before_slicing_or_saving() {
+        use crate::pixel::PixelDataRef;
+        let mut ds = received_dataset(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(), vec![0x84, 0]);
+        let mut eight_bit = DicomFile::from_dataset(ds.clone());
+        assert!(eight_bit.normalize_msb_first_pixel_data().is_err());
+        ds.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE,
+        );
+        ds.insert_value(Tag::BITS_ALLOCATED, 1u16);
+        ds.insert_value(Tag::BITS_STORED, 1u16);
+        ds.insert_value(Tag::HIGH_BIT, 0u16);
+        ds.insert_value(Tag::COLUMNS, 4u16);
+        ds.insert_value(Tag::NUMBER_OF_FRAMES, 2u16);
+        let (source, _) = spooled_received_file(ds);
+        let mut converted = source.clone();
+        converted.normalize_msb_first_pixel_data().unwrap();
+        assert!(source.has_spooled_dataset());
+        assert!(!converted.has_spooled_dataset());
+        assert_eq!(saved_pixel_data(&source.dataset), [0x84, 0]);
+        let pixels = PixelDataRef::from_dataset(&converted.dataset).unwrap();
+        for (index, value) in [(0, 1), (1, 2)] {
+            assert_eq!(
+                pixels.get_frame(index).unwrap().data().unwrap().as_ref(),
+                &[value]
+            );
+        }
+        let path = temp_file("save-normalized-bits");
+        converted
+            .save_received(&path, &WriteOptions::default())
+            .unwrap();
+        let saved = DicomFile::open(&path).unwrap();
+        assert_eq!(saved_pixel_data(&saved.dataset), [0x21, 0]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn options_only_dates_also_invalidate_the_received_spool() {
+        use crate::anonymizer::{AnonOption, AnonOptions, Anonymizer};
+        let mut ds = sample_file().dataset;
+        ds.insert_str(Tag::STUDY_DATE, Vr::Da, "20260101");
+        let (mut file, _) = spooled_received_file(ds);
+        Anonymizer::with_options(AnonOptions::NONE)
+            .anonymize_file_in_place(&mut file)
+            .unwrap();
+        assert!(file.has_spooled_dataset());
+        Anonymizer::with_options(AnonOptions::bit(AnonOption::RetainLongModifDates))
+            .anonymize_file_in_place(&mut file)
+            .unwrap();
+        assert!(!file.has_spooled_dataset());
+        let path = temp_file("save-modified-dates");
+        file.save_received(&path, &WriteOptions::default()).unwrap();
+        let saved = DicomFile::open(&path).unwrap();
+        assert_eq!(saved.get_str(Tag::STUDY_DATE), "20160101");
+        assert!(!saved.dataset.contains(&Tag::PATIENT_IDENTITY_REMOVED));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

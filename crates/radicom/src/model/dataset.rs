@@ -401,8 +401,7 @@ impl Dataset {
     /// [`Self::try_insert_value`] to handle that as an error. The previous
     /// behavior silently wrapped the value into the target width.
     pub fn insert_value<V: IntoElement>(&mut self, tag: Tag, value: V) -> &mut Self {
-        let vr = self.resolve_vr(&tag, value.preferred_vr(), value.is_negative_integer());
-        match value.try_into_element(tag.clone(), vr) {
+        match self.typed_element(tag, value) {
             Ok(element) => self.insert_or_update(element),
             Err(error) => panic!("{error}"),
         }
@@ -416,8 +415,7 @@ impl Dataset {
         tag: Tag,
         value: V,
     ) -> Result<&mut Self, Error> {
-        let vr = self.resolve_vr(&tag, value.preferred_vr(), value.is_negative_integer());
-        let element = value.try_into_element(tag, vr)?;
+        let element = self.typed_element(tag, value)?;
         self.try_insert_or_update(element)
     }
 
@@ -452,8 +450,7 @@ impl Dataset {
     ///
     /// Validates when validation is enabled (M3), like [`Self::insert`].
     pub fn insert_new<V: IntoElement>(&mut self, tag: Tag, value: V) -> Result<&mut Self, Error> {
-        let vr = self.resolve_vr(&tag, value.preferred_vr(), value.is_negative_integer());
-        self.insert(value.into_element(tag, vr))
+        self.insert(self.typed_element(tag, value)?)
     }
 
     /// Inserts an empty (zero-length) element — the "null" semantics of
@@ -787,16 +784,42 @@ impl Dataset {
     /// parser deliberately runs with them off so tolerant round-trips keep
     /// working.
     pub fn validate(&self) -> Result<(), Error> {
-        self.validate_items()
+        self.validate_items(true)
     }
 
-    fn validate_items(&self) -> Result<(), Error> {
+    /// Validates element values and multiplicities recursively without checking
+    /// private block reservations. Use for legacy imports with incomplete
+    /// private metadata. This never infers or changes a private creator.
+    /// Use [`Self::validate`] for the full check.
+    pub fn validate_values(&self) -> Result<(), Error> {
+        self.validate_items(false)
+    }
+
+    fn validate_items(&self, check_creators: bool) -> Result<(), Error> {
         for item in self.items.values() {
+            let tag = item.tag();
+            if check_creators && tag.is_private() && tag.element() >= 0x1000 {
+                // PS3.5 §7.8.1: the block must be reserved in this dataset.
+                let slot = Tag::new(tag.group(), tag.element() >> 8);
+                let creator = self.try_get_str(&slot).unwrap_or_default();
+                if creator.trim().is_empty()
+                    || tag
+                        .private_creator()
+                        .is_some_and(|c| c.as_str() != creator.trim())
+                {
+                    return Err(Error::Validation(crate::error::ValidationFailure {
+                        tag: TagRef(tag.group(), tag.element()),
+                        vr: item.vr().code(),
+                        content: creator,
+                        reason: format!("missing or mismatched local private creator {slot}"),
+                    }));
+                }
+            }
             match item {
                 DicomItem::Element(e) => crate::validation::validate_element(e)?,
                 DicomItem::Sequence(s) => {
                     for item_ds in s.items() {
-                        item_ds.validate_items()?;
+                        item_ds.validate_items(check_creators)?;
                     }
                 }
                 DicomItem::Fragments(_) => {}
@@ -852,6 +875,25 @@ impl Dataset {
         crate::validation::validate_element(element)
     }
 
+    fn typed_element<V: IntoElement>(&self, tag: Tag, value: V) -> Result<DicomElement, Error> {
+        let preferred = value.preferred_vr();
+        if tag == Tag::PIXEL_DATA && preferred.is_some_and(|vr| vr == Vr::Ob || is_numeric_hint(vr))
+        {
+            // PS3.5 A.2: OW describes the wire words, not the width of a sample.
+            // Preserve the original bytes even for 32- and 64-bit pixel cells.
+            let syntax = &self.transfer_syntax;
+            let mut element = value.try_into_element(tag, Vr::Ob)?;
+            if !syntax.is_encapsulated()
+                && (!syntax.is_explicit_vr() || self.get_or(Tag::BITS_ALLOCATED, 8u16) > 8)
+            {
+                element = element.into_pixel_words();
+            }
+            return Ok(element);
+        }
+        let vr = self.resolve_vr(&tag, preferred, value.is_negative_integer());
+        value.try_into_element(tag, vr)
+    }
+
     fn resolve_vr(&self, tag: &Tag, preferred: Option<Vr>, negative: bool) -> Vr {
         // The dictionary is authoritative for known tags. The value's own
         // preference is only a hint: a `u16` written to ROWS must produce US
@@ -870,9 +912,13 @@ impl Dataset {
         if preferred.is_none() && !dict_vr.is_string() {
             return Vr::Lo;
         }
-        // A negative integer must not be written into an unsigned VR. When the
-        // dictionary offers the `US\SS` alternatives, select SS (CM-01).
-        let pick_ss = negative && dict_vr == Vr::Us && vrs.contains(&Vr::Ss);
+        // PS3.3 C.7.5.1: even a positive padding value uses SS for a signed
+        // image. Keep the sign-based fallback for datasets without this context.
+        let pick_ss = dict_vr == Vr::Us
+            && vrs.contains(&Vr::Ss)
+            && self
+                .try_get::<u16>(Tag::PIXEL_REPRESENTATION)
+                .map_or(negative, |repr| repr == 1);
         // A numeric value written to a binary attribute (Pixel Data, OB/OW/UN,
         //...) must take the dictionary's binary VR: the value's IS/DS hint is
         // only text and cannot represent those bytes (CM-12).
@@ -1025,6 +1071,50 @@ mod tests {
     const PATIENT_ID: Tag = Tag::PATIENT_ID;
     const ROWS: Tag = Tag::ROWS;
     const COLUMNS: Tag = Tag::COLUMNS;
+
+    #[test]
+    fn pixel_vr_follows_image_context_for_typed_inserts() {
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::BITS_ALLOCATED, 16u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 1u16);
+        ds.insert_value(Tag::PIXEL_DATA, vec![1u16, 2]);
+        ds.insert_new(Tag::PIXEL_PADDING_VALUE, 7i16).unwrap();
+        ds.try_insert_value(Tag::PIXEL_PADDING_RANGE_LIMIT, 9u16)
+            .unwrap();
+        assert_eq!(ds.get_element(Tag::PIXEL_DATA).unwrap().vr(), Vr::Ow);
+        assert_eq!(
+            ds.get_element(Tag::PIXEL_PADDING_VALUE).unwrap().vr(),
+            Vr::Ss
+        );
+        assert_eq!(
+            ds.get_element(Tag::PIXEL_PADDING_RANGE_LIMIT).unwrap().vr(),
+            Vr::Ss
+        );
+        assert!(ds
+            .try_insert_value(Tag::PIXEL_PADDING_VALUE, 40000u16)
+            .is_err());
+
+        let mut encoded = Vec::new();
+        crate::io::writer::DicomWriter::new(Default::default())
+            .write_dataset(&ds, &ds.transfer_syntax(), &mut encoded)
+            .unwrap();
+        assert!(encoded.windows(6).any(|w| w == b"\xe0\x7f\x10\0OW"));
+        assert!(encoded.windows(6).any(|w| w == b"\x28\0\x20\x01SS"));
+
+        ds.insert_value(Tag::BITS_ALLOCATED, 32u16);
+        ds.try_insert_value(Tag::PIXEL_DATA, vec![0x1234_5678u32])
+            .unwrap();
+        let pixels = ds.get_element(Tag::PIXEL_DATA).unwrap();
+        assert_eq!(pixels.vr(), Vr::Ow);
+        assert_eq!(pixels.value().as_buffer().unwrap().size(), 4);
+
+        ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
+        ds.insert_value(Tag::PIXEL_DATA, vec![1u8, 2]);
+        assert_eq!(ds.get_element(Tag::PIXEL_DATA).unwrap().vr(), Vr::Ob);
+        ds.set_transfer_syntax(syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone());
+        ds.insert_value(Tag::PIXEL_DATA, vec![1u8, 2]);
+        assert_eq!(ds.get_element(Tag::PIXEL_DATA).unwrap().vr(), Vr::Ow);
+    }
 
     #[test]
     fn insert_value_uses_the_binary_dictionary_vr_for_a_numeric_vector() {

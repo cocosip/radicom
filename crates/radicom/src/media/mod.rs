@@ -689,7 +689,7 @@ impl DicomDirectory {
         validate_source_type_one(dataset, &RecordType::Study)?;
         validate_source_type_one(dataset, &RecordType::Series)?;
         validate_source_type_one(dataset, &record_kind)?;
-        validate_conditional_source_keys(dataset, &record_kind)?;
+        let verification = latest_verification(dataset, &record_kind)?;
 
         // trim like `find_patient` compares, else "P1 " and "P1" become two
         // distinct patient records (duplicated hierarchy)
@@ -748,6 +748,9 @@ impl DicomDirectory {
         // above, a Type 2 key the source lacks is written zero-length, and the
         // optional identifying attributes are copied when present (PS3.3 F.5).
         populate_record_keys(&mut record, dataset, &record_kind);
+        if let Some(dt) = verification {
+            record.insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, dt);
+        }
 
         // fo-dicom copies the source charset into every record so non-ASCII
         // names keep their encoding (DicomDirectory.cs:719-727).
@@ -1352,13 +1355,10 @@ fn optional_attributes(kind: &RecordType) -> &'static [(Tag, Vr)] {
         (Tag::SERIES_TIME, Vr::Tm),
         (Tag::SERIES_DESCRIPTION, Vr::Lo),
     ];
-    const SR: &[(Tag, Vr)] = &[(Tag::VERIFICATION_DATE_TIME, Vr::Dt)];
     const PRESENTATION: &[(Tag, Vr)] = &[(Tag::CONTENT_CREATOR_NAME, Vr::Pn)];
     match kind {
         RecordType::Patient => PATIENT,
         RecordType::Series => SERIES,
-        RecordType::SrDocument => SR,
-        RecordType::KeyObject => SR,
         RecordType::Presentation => PRESENTATION,
         _ => &[],
     }
@@ -1415,22 +1415,59 @@ fn validate_source_type_one(source: &Dataset, kind: &RecordType) -> Result<(), E
     Ok(())
 }
 
-/// Type 1C keys whose presence depends on another key of the record.
-fn validate_conditional_source_keys(source: &Dataset, kind: &RecordType) -> Result<(), Error> {
-    if matches!(kind, RecordType::SrDocument) {
-        // PS3.3 F.5.25 Table F.5-25: VerificationDateTime is required if
-        // VerificationFlag is VERIFIED.
-        let verified = source
+/// PS3.3 C.17.2 and F.5.25: the source has one timestamp per observer,
+/// whereas the directory has a single top-level key. Compare instants before
+/// building the record, retaining the winning timestamp's original precision.
+fn latest_verification(source: &Dataset, kind: &RecordType) -> Result<Option<String>, Error> {
+    if !matches!(kind, RecordType::SrDocument)
+        || !source
             .try_get_str(Tag::VERIFICATION_FLAG)
-            .is_some_and(|flag| flag.trim().eq_ignore_ascii_case("VERIFIED"));
-        if verified && !has_key(source, &Tag::VERIFICATION_DATE_TIME) {
-            return Err(record_error(format!(
-                "SR DOCUMENT directory record source is missing its Type 1C attribute VerificationDateTime {} required because VerificationFlag is VERIFIED (PS3.3 F.5.25)",
-                Tag::VERIFICATION_DATE_TIME
-            )));
-        }
+            .is_some_and(|flag| flag.trim().eq_ignore_ascii_case("VERIFIED"))
+    {
+        return Ok(None);
     }
-    Ok(())
+    let missing = || {
+        record_error(
+            "VERIFIED SR requires VerificationDateTime in each VerifyingObserverSequence item",
+        )
+    };
+    let observers = source
+        .try_get_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE)
+        .filter(|seq| !seq.items().is_empty())
+        .ok_or_else(missing)?;
+    let zone = source
+        .try_get_str(Tag::TIMEZONE_OFFSET_FROM_UTC)
+        .unwrap_or_default();
+    let mut latest = None;
+    for observer in observers.items() {
+        let mut dt = observer
+            .try_get_str(Tag::VERIFICATION_DATE_TIME)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(missing)?;
+        if !dt.contains(['+', '-']) {
+            dt.push_str(zone.trim());
+        }
+        crate::validation::validate_single(Vr::Dt, &dt).map_err(record_error)?;
+        let range = crate::model::dicom_datetime::parse_dt(&dt)?;
+        if range.min != range.max {
+            return Err(record_error("VerificationDateTime cannot be a range"));
+        }
+        let point = range.min;
+        let zoned = point.offset.is_some();
+        let instant = point.to_fixed().map_or(point.naive, |dt| dt.naive_utc());
+        if let Some((time, known_offset, _)) = &latest {
+            if zoned != *known_offset {
+                return Err(record_error(
+                    "Cannot compare local and offset VerificationDateTime values without TimezoneOffsetFromUTC",
+                ));
+            }
+            if instant <= *time {
+                continue;
+            }
+        }
+        latest = Some((instant, zoned, dt));
+    }
+    Ok(latest.map(|(_, _, dt)| dt))
 }
 
 fn validate_type_one(record: &Dataset, kind: &RecordType) -> Result<(), Error> {
@@ -4059,6 +4096,37 @@ mod tests {
     }
 
     #[test]
+    fn verification_comparison_needs_a_common_time_basis() {
+        let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        file.dataset
+            .insert_str(Tag::VERIFICATION_FLAG, Vr::Cs, "VERIFIED");
+        let observers = file
+            .dataset
+            .insert_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE);
+        for dt in ["20260101120000+0000", "20260101113000.1"] {
+            let mut item = Dataset::new();
+            item.insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, dt);
+            observers.push(item);
+        }
+        let mut dir = DicomDirectory::new("MYFS");
+        // An unknown local offset cannot be assumed to be UTC.
+        assert!(dir.add_file(&file, "SR0001").is_err());
+        assert!(dir.records().is_empty());
+        file.dataset
+            .insert_str(Tag::TIMEZONE_OFFSET_FROM_UTC, Vr::Sh, "-0200");
+        dir.add_file(&file, "SR0001").unwrap();
+        assert_eq!(
+            dir.records()
+                .last()
+                .unwrap()
+                .dataset
+                .get_str(Tag::VERIFICATION_DATE_TIME)
+                .unwrap(),
+            "20260101113000.1-0200"
+        );
+    }
+
+    #[test]
     fn a_verified_sr_requires_and_copies_verification_datetime() {
         // PS3.3 F.5.25: VerificationDateTime is Type 1C, required when
         // VerificationFlag is VERIFIED.
@@ -4075,16 +4143,30 @@ mod tests {
         );
         assert!(dir.records().is_empty());
 
+        // A top-level copy alone cannot satisfy the SR Document General Module.
         file.dataset
             .insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, "20260101120000");
-        let mut dir = DicomDirectory::new("MYFS");
+        assert!(dir.add_file(&file, "SR0001").is_err());
+        file.dataset.remove(Tag::VERIFICATION_DATE_TIME);
+        let observers = file
+            .dataset
+            .insert_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE);
+        for dt in [
+            "20260101120000+0000",
+            "20260101113000.1-0200",
+            "20260101140000+0200",
+        ] {
+            let mut item = Dataset::new();
+            item.insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, dt);
+            observers.push(item);
+        }
         dir.add_file(&file, "SR0001").unwrap();
         let leaf = dir.records().last().unwrap();
         assert_eq!(
             leaf.dataset
                 .try_get_str(Tag::VERIFICATION_DATE_TIME)
                 .as_deref(),
-            Some("20260101120000")
+            Some("20260101113000.1-0200")
         );
     }
 

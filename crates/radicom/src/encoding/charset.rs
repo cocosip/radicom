@@ -1,7 +1,7 @@
 //! Character set handling (ENC-01..04).
 //!
 //! Maps Specific Character Set terms to encodings, handles ISO 2022
-//! escape-sequence switching on decode, and per-segment fallback encoding
+//! escape-sequence switching on decode, and mixed-repertoire encoding
 //! with escape injection on encode.
 //!
 //! Known limit: ISO 2022 IR 159 (JIS X 0212, `ESC $ (D`) has no encoding table
@@ -14,7 +14,8 @@
 //! Defined Term: PS3.3 Table C.12-4 only has `ISO 2022 IR 149`) still maps to
 //! EUC-KR for the same reason. Writing is strict instead: ISO-IR 13 output is
 //! limited to JIS X 0201 bytes, and ISO_IR 100 / 148 never emit the Windows
-//! code-page bytes outside ISO-8859-1 / ISO-8859-9.
+//! code-page bytes outside ISO-8859-1 / ISO-8859-9. ISO 2022 IR 58 permits
+//! only GB 2312 assignments, even though its decoder accepts GBK extensions.
 
 use crate::error::{DataError, Error};
 use encoding_rs::Encoding;
@@ -61,13 +62,12 @@ static BUILTINS: &[(&str, &str)] = &[
     // term governs untagged bytes (the `ESC $ (D` escape decodes to U+FFFD).
     ("ISO 2022 IR 159", "ISO-2022-JP"),
     ("ISO 2022 IR 166", "windows-874"),
-    ("ISO 2022 GBK", "GBK"),
 ];
 
 /// Terms accepted only for lenient decoding, never as Defined Terms. `ISO_IR 149`
 /// is not in PS3.3 Table C.12-3/C.12-4 (only the `ISO 2022` form is), but older
 /// files use it, so it keeps the same EUC-KR mapping on read.
-const LENIENT_TERMS: &[(&str, &str)] = &[("ISO_IR 149", "EUC-KR")];
+const LENIENT_TERMS: &[(&str, &str)] = &[("ISO_IR 149", "EUC-KR"), ("ISO 2022 GBK", "GBK")];
 
 static REGISTRY: Lazy<RwLock<HashMap<String, &'static Encoding>>> = Lazy::new(|| {
     let mut m = HashMap::new();
@@ -171,7 +171,7 @@ pub fn is_known_charset(term: &str) -> bool {
     })
 }
 
-/// True when `term` is one of the PS3.3 C.12.2 Defined Terms, matched exactly
+/// True when `term` is one of the PS3.3 C.12.1.1.2 Defined Terms, matched exactly
 /// after trimming surrounding spaces. Unlike [`is_known_charset`] (which
 /// tolerates case/punctuation variants for lenient decoding), `iso_ir 100`,
 /// `ISO IR 100` and `ISO_IR100` are not defined terms and must be rejected by
@@ -179,6 +179,11 @@ pub fn is_known_charset(term: &str) -> bool {
 pub fn is_defined_charset_term(term: &str) -> bool {
     let term = term.trim();
     BUILTINS.iter().any(|(defined, _)| *defined == term)
+}
+
+/// Include tolerant spellings since they select the same escapes on write.
+pub(crate) fn is_code_extension_term(term: &str) -> bool {
+    with_normalized_term(term, |key| key.starts_with("ISO2022"))
 }
 
 fn ensure_registry() {
@@ -285,6 +290,17 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
             }
             input.extend_from_slice(slice);
             out.push_str(&enc.decode(&input).0);
+            return;
+        }
+        // GB 2312 and GBK share all but two assigned code points. Only
+        // correct these under an explicit IR 58 designation; GBK keeps its
+        // own punctuation, and existing GBK extensions still decode.
+        if designator == Some(b"\x1B$)A") {
+            out.extend(enc.decode(slice).0.chars().map(|c| match c {
+                '\u{00B7}' => '\u{30FB}',
+                '\u{2014}' => '\u{2015}',
+                c => c,
+            }));
             return;
         }
         // ISO 2022 IR 13: ESC (I / ESC) I put JIS X 0201 katakana in G0/G1.
@@ -519,10 +535,8 @@ fn encoding_for_escape(seq: &[u8]) -> Option<&'static Encoding> {
 
 // -- encoding (ENC-03) -------------------------------------------------------
 
-/// Encodes a string into `first` with per-segment fallback to `alternates`
-/// when the strict encoder fails; successful alternates get their ISO 2022
-/// escape prefix injected. When everything fails, encodes with `first` and
-/// replacement characters (documented last resort).
+/// Prefers one repertoire per segment. If none fits, switch between the
+/// declared repertoires within the segment, replacing only unencodable text.
 pub fn encode_multi_charset(
     text: &str,
     first: &'static Encoding,
@@ -604,168 +618,89 @@ pub(crate) fn encode_multi_charset_declared(
     strict_ascii: bool,
     strict_jis_x_0201: bool,
 ) -> Vec<u8> {
-    let Some(designator) = first_designator else {
-        return encode_multi_charset_plain(
-            text,
-            first,
-            alternates,
-            pn,
-            strict_ascii,
-            strict_jis_x_0201,
-        );
-    };
     if text.is_ascii() {
         return text.as_bytes().to_vec();
     }
+    if first_designator.is_none() && alternates.is_empty() {
+        return encode_strict(first, text, strict_ascii, strict_jis_x_0201);
+    }
 
-    let segments = split_at_resets(text, pn);
     let mut bytes = Vec::with_capacity(text.len() + 8);
-    // a G0 designation (JIS X 0201) must be undone before ASCII runs
-    let g0_designation = designator.starts_with(b"\x1B(");
-    let mut g0_active = false;
-    for segment in segments {
-        match segment.find(|c: char| !c.is_ascii()) {
-            None => {
-                if g0_active {
-                    bytes.extend_from_slice(b"\x1B(B");
-                    g0_active = false;
-                }
-                bytes.extend_from_slice(segment.as_bytes());
-            }
-            Some(split) => {
-                bytes.extend_from_slice(&segment.as_bytes()[..split]);
-                if g0_active {
-                    bytes.extend_from_slice(b"\x1B(B");
-                }
-                let rest = &segment[split..];
-                if segment_can_encode(first, rest, strict_ascii, strict_jis_x_0201) {
-                    bytes.extend_from_slice(designator);
-                    g0_active = g0_designation;
-                    bytes.extend_from_slice(&encode_strict(
-                        first,
-                        rest,
-                        strict_ascii,
-                        strict_jis_x_0201,
-                    ));
-                } else if let Some(enc) = alternates
-                    .iter()
-                    .copied()
-                    .find(|enc| segment_can_encode(enc, rest, false, strict_jis_x_0201))
-                {
-                    if let Some(esc) = escape_for_encoding(enc) {
-                        bytes.extend_from_slice(esc);
-                        g0_active = esc.starts_with(b"\x1B(");
-                    }
-                    bytes.extend_from_slice(&encode_strict(enc, rest, false, strict_jis_x_0201));
-                } else {
-                    bytes.extend_from_slice(designator);
-                    g0_active = g0_designation;
-                    let mut encoded = encode_strict(first, rest, strict_ascii, strict_jis_x_0201);
-                    // Last resort keeps the strict 7-bit mask of an ISO-IR 6
-                    // first term (no candidate could encode the segment).
-                    if strict_ascii {
-                        mask_non_ascii(&mut encoded);
-                    }
-                    bytes.extend_from_slice(&encoded);
-                }
-            }
-        }
-    }
-    bytes
-}
-
-/// The original per-segment fallback encoder (no first-charset designation).
-fn encode_multi_charset_plain(
-    text: &str,
-    first: &'static Encoding,
-    alternates: &[&'static Encoding],
-    pn: bool,
-    strict_ascii: bool,
-    strict_jis_x_0201: bool,
-) -> Vec<u8> {
-    // Pure 7-bit ASCII is invariant in every DICOM repertoire, so it never needs
-    // a segment scan or a designation.
-    if text.is_ascii() {
-        return text.as_bytes().to_vec();
-    }
-    // Try the whole string with the first encoding. With `strict_ascii` the
-    // first term is ISO-IR 6: a successful windows-1252 encode of a non-ASCII
-    // scalar is not a valid default-repertoire encode, so it must fall through
-    // to the per-segment fallback instead of masking the result.
-    if !strict_ascii && segment_can_encode(first, text, false, strict_jis_x_0201) {
-        return encode_strict(first, text, false, strict_jis_x_0201);
-    }
-
-    // Per-segment fallback: split at every PS3.5 §6.1.2.5.3 reset position,
-    // pick the first encoding that encodes the segment strictly, inject its
-    // escape. The delimiter starts the next segment, so it is written in the
-    // value-1 charset before any alternate designation is re-inserted.
-    let segments = split_at_resets(text, pn);
-
-    let candidates: Vec<&'static Encoding> = std::iter::once(first)
-        .chain(alternates.iter().copied())
-        .collect();
-    let mut bytes = Vec::with_capacity(text.len());
-    // The active candidate is tracked by position, not by encoding identity:
-    // `encoding_rs` maps both ISO-IR 6 and ISO 2022 IR 100 to WINDOWS_1252, so
-    // the pointer alone cannot tell the designated alternate from the
-    // strict-ASCII default repertoire.
-    let mut active = 0usize;
-    for (i, segment) in segments.iter().enumerate() {
-        // reset to the first encoding at reset positions (the reset char
-        // itself starts the next segment)
-        if i > 0 {
-            active = 0;
-        }
-        // PS3.5 §6.1.2.5.3: the designation is (re)established *after* a PN/text
-        // delimiter, so an ASCII prefix (which includes the delimiter that
-        // starts the segment) is written in the first encoding before the
-        // alternate's escape, not after it.
-        let split = segment
-            .find(|c: char| !c.is_ascii())
-            .unwrap_or(segment.len());
-        if split > 0 {
-            bytes.extend_from_slice(&segment.as_bytes()[..split]);
-        }
-        let rest = &segment[split..];
-        if rest.is_empty() {
+    for segment in split_at_resets(text, pn) {
+        // Write the delimiter and ASCII prefix before any new designation.
+        let Some(start) = segment.find(|c: char| !c.is_ascii()) else {
+            bytes.extend_from_slice(segment.as_bytes());
             continue;
-        }
-        let mut chosen: Option<usize> = None;
-        for (index, enc) in candidates.iter().enumerate() {
-            if segment_can_encode(enc, rest, strict_ascii && index == 0, strict_jis_x_0201) {
-                chosen = Some(index);
-                break;
-            }
-        }
-        match chosen {
-            Some(index) => {
-                let enc = candidates[index];
-                // A designated alternate must be announced even when its
-                // `encoding_rs` pointer equals the strict-ASCII first term's
-                // windows-1252 superset.
-                if index != active || (index != 0 && strict_ascii && enc == first) {
-                    if let Some(esc) = escape_for_encoding(enc) {
+        };
+        bytes.extend_from_slice(&segment.as_bytes()[..start]);
+        let rest = &segment[start..];
+        let choose = |run: &str| {
+            std::iter::once(first)
+                .chain(alternates.iter().copied())
+                .enumerate()
+                .find_map(|(index, enc)| {
+                    let designation = if index == 0 {
+                        first_designator
+                    } else {
+                        escape_for_encoding(enc)
+                    };
+                    let encoded = if designation == Some(&b"\x1B$)A"[..]) {
+                        encode_gb2312(run)?
+                    } else {
+                        let ascii = index == 0 && strict_ascii;
+                        if !segment_can_encode(enc, run, ascii, strict_jis_x_0201) {
+                            return None;
+                        }
+                        encode_strict(enc, run, ascii, strict_jis_x_0201)
+                    };
+                    Some((index, designation, encoded))
+                })
+        };
+        // Use one repertoire when possible, preserving the existing wire
+        // form. In a mixed segment only unrepresentable scalars are lost.
+        let mut active = None;
+        let mut emit =
+            |bytes: &mut Vec<u8>,
+             (index, designation, encoded): (usize, Option<&[u8]>, Vec<u8>)| {
+                // The index distinguishes strict ASCII and Latin-1 even though
+                // encoding_rs resolves both labels to windows-1252.
+                if active != Some(index) {
+                    if let Some(esc) = designation {
                         bytes.extend_from_slice(esc);
+                    } else if index == 0 && active.is_some() && !strict_ascii {
+                        if let Some(esc) = escape_for_encoding(first) {
+                            bytes.extend_from_slice(esc);
+                        }
                     }
-                }
-                active = index;
-                let mut encoded =
-                    encode_strict(enc, rest, strict_ascii && index == 0, strict_jis_x_0201);
-                // Only the first (default repertoire) encoding is forced to
-                // strict ASCII; an alternate keeps its own bytes.
-                if strict_ascii && index == 0 {
-                    mask_non_ascii(&mut encoded);
+                    active = Some(index);
                 }
                 bytes.extend_from_slice(&encoded);
+            };
+        if let Some(run) = choose(rest) {
+            emit(&mut bytes, run);
+        } else {
+            for c in rest.chars() {
+                // G0 remains available for ASCII. Designating IR 13 before
+                // plain ASCII would be ambiguous with 7-bit katakana.
+                if c.is_ascii() {
+                    bytes.push(c as u8);
+                    continue;
+                }
+                let mut buf = [0; 4];
+                if let Some(run) = choose(c.encode_utf8(&mut buf)) {
+                    emit(&mut bytes, run);
+                } else if alternates.is_empty() {
+                    emit(&mut bytes, (0, first_designator, vec![b'?']));
+                } else {
+                    bytes.push(b'?');
+                }
             }
-            None => {
-                // last resort: first encoding with replacement characters
-                let mut encoded = encode_strict(first, rest, strict_ascii, strict_jis_x_0201);
-                if strict_ascii {
-                    mask_non_ascii(&mut encoded);
-                }
-                bytes.extend_from_slice(&encoded);
+        }
+        // Restore the initial G1 before the delimiter or end of value.
+        // With ASCII as G0 alone, G1 need not be reset (PS3.5 §6.1.2.5.3).
+        if active.is_some_and(|index| index != 0) {
+            if let Some(esc) = first_designator {
+                bytes.extend_from_slice(esc);
             }
         }
     }
@@ -870,7 +805,7 @@ fn latin5_byte(c: char) -> Option<u8> {
 }
 
 /// Members of the single-byte JIS X 0201 repertoire: ASCII Roman characters,
-/// the two Roman replacements, and half-width katakana (PS3.3 C.12.2 Note).
+/// the two Roman replacements, and half-width katakana (PS3.3 C.12.1.1.2 Note).
 fn is_jis_x_0201(c: char) -> bool {
     c.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&c) || matches!(c, '\u{00A5}' | '\u{203E}')
 }
@@ -891,13 +826,52 @@ fn encode_jis_x_0201(text: &str) -> Vec<u8> {
     out
 }
 
-/// Replaces every non-7-bit byte with `?` (strict ASCII encode semantics).
-fn mask_non_ascii(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        if *b >= 0x80 {
-            *b = b'?';
+/// GB 2312-80 has 7,445 assigned cells. GBK fills holes in the symbol
+/// rows and the last five positions of row 55, as well as adding whole rows.
+fn gb2312_cell(lead: u8, trail: u8) -> bool {
+    match lead {
+        0xA1 | 0xA3 | 0xB0..=0xD6 | 0xD8..=0xF7 => (0xA1..=0xFE).contains(&trail),
+        0xA2 => matches!(trail, 0xB1..=0xE2 | 0xE5..=0xEE | 0xF1..=0xFC),
+        0xA4 => (0xA1..=0xF3).contains(&trail),
+        0xA5 => (0xA1..=0xF6).contains(&trail),
+        0xA6 => matches!(trail, 0xA1..=0xB8 | 0xC1..=0xD8),
+        0xA7 => matches!(trail, 0xA1..=0xC1 | 0xD1..=0xF1),
+        0xA8 => matches!(trail, 0xA1..=0xBA | 0xC5..=0xE9),
+        0xA9 => (0xA4..=0xEF).contains(&trail),
+        0xD7 => (0xA1..=0xF9).contains(&trail),
+        _ => false,
+    }
+}
+
+fn encode_gb2312(text: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut encoder = encoding_rs::GBK.new_encoder();
+    for c in text.chars() {
+        match c {
+            // These two assignments differ between GB 2312 and GBK.
+            '\u{30FB}' => out.extend_from_slice(&[0xA1, 0xA4]),
+            '\u{2015}' => out.extend_from_slice(&[0xA1, 0xAA]),
+            '\u{00B7}' | '\u{2014}' => return None,
+            c if c.is_ascii() => out.push(c as u8),
+            _ => {
+                // GBK shares an encoder with GB18030, which reserves four bytes.
+                let mut pair = [0; 4];
+                let (result, _, written) = encoder.encode_from_utf8_without_replacement(
+                    c.encode_utf8(&mut [0; 4]),
+                    &mut pair,
+                    false,
+                );
+                if result != encoding_rs::EncoderResult::InputEmpty
+                    || written != 2
+                    || !gb2312_cell(pair[0], pair[1])
+                {
+                    return None;
+                }
+                out.extend_from_slice(&pair[..written]);
+            }
         }
     }
+    Some(out)
 }
 
 /// True when `term` declares the default ISO-IR 6 repertoire, whose encoding
@@ -918,7 +892,7 @@ fn escape_for_encoding(enc: &'static Encoding) -> Option<&'static [u8]> {
         "ISO-8859-6" => Some(b"\x1B-G"),
         "ISO-8859-8" => Some(b"\x1B-H"),
         "ISO-8859-5" => Some(b"\x1B-L"),
-        "ISO-8859-9" => Some(b"\x1B-M"),
+        "windows-1254" => Some(b"\x1B-M"), // WHATWG alias for ISO-8859-9
         "ISO-8859-15" => Some(b"\x1B-b"),
         "windows-874" => Some(b"\x1B-T"),
         // Shift_JIS only reaches this path as the ISO 2022 IR 13 alternative:
@@ -940,6 +914,52 @@ fn escape_for_encoding(enc: &'static Encoding) -> Option<&'static [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_charset_runs_keep_ascii_and_reset_before_controls() {
+        let first = charset_encoding("ISO 2022 IR 13");
+        let cyrillic = charset_encoding("ISO 2022 IR 144");
+        let text = "ｱЖA\rЖ\nЖ\tЖ\u{c}Жｱ";
+        let bytes = encode_multi_charset_with(
+            text,
+            first,
+            &[cyrillic],
+            false,
+            iso2022_designator_for_term("ISO 2022 IR 13"),
+        );
+        assert_eq!(decode_multi_charset(&bytes, first, false), text);
+        for &delimiter in b"\r\n\t\x0c" {
+            let mut expected = *b"\x1b)I\r\x1b-L";
+            expected[3] = delimiter;
+            assert!(bytes.windows(7).any(|w| w == expected));
+        }
+    }
+
+    #[test]
+    fn ir58_round_trips_every_assigned_gb2312_cell() {
+        let mut bytes = b"\x1B$)A".to_vec();
+        for lead in 0xA1..=0xFE {
+            for trail in 0xA1..=0xFE {
+                if gb2312_cell(lead, trail) {
+                    bytes.extend_from_slice(&[lead, trail]);
+                }
+            }
+        }
+        let ascii = charset_encoding("ISO_IR 6");
+        let text = decode_multi_charset(&bytes, ascii, false);
+        assert_eq!(text.chars().count(), 7445);
+        assert_eq!(encode_gb2312(&text).unwrap(), &bytes[4..]);
+        assert_eq!(
+            decode_multi_charset(b"\x1B$)A\xa1\xa4\xa1\xaa\xfd\x93", ascii, false),
+            "\u{30FB}\u{2015}\u{9F98}"
+        );
+        assert_eq!(
+            decode_multi_charset(b"\xa1\xa4\xa1\xaa", encoding_rs::GBK, false),
+            "\u{00B7}\u{2014}"
+        );
+        assert!(encode_gb2312("\u{00B7}").is_none());
+        assert!(encode_gb2312("\u{2014}").is_none());
+    }
 
     #[test]
     fn ir13_uses_the_katakana_designator() {
@@ -1025,7 +1045,7 @@ mod tests {
         use crate::io::writer::WriteOptions;
         use crate::model::{dataset::Dataset, tag::Tag, vr::Vr};
 
-        // PS3.3 C.12.2: IR 87 is the default (stateful JIS) term and IR 100 is a
+        // Legacy input uses IR 87 as the first term and IR 100 as a
         // designated alternate. The value is not representable in JIS X 0208, so
         // the writer emits ESC - A plus the Latin-1 byte; the reader must decode
         // that segment instead of handing it to the ISO-2022-JP decoder.

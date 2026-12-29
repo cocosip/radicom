@@ -45,7 +45,9 @@ impl Default for WriteOptions {
 }
 
 /// A resolved SpecificCharacterSet for one dataset level (ENC-03).
+#[derive(Clone)]
 struct Charsets {
+    declared: bool,
     first: &'static encoding_rs::Encoding,
     alternates: Vec<&'static encoding_rs::Encoding>,
     /// ISO 2022 designation the declared first term requires (PS3.5
@@ -61,16 +63,7 @@ struct Charsets {
 
 impl Charsets {
     /// Reads `(0008,0005)` from `ds`; falls back to the enclosing level.
-    fn resolve(ds: &Dataset, inherited: Option<&Charsets>) -> Option<Charsets> {
-        let inherit = || {
-            inherited.map(|c| Charsets {
-                first: c.first,
-                alternates: c.alternates.clone(),
-                first_designator: c.first_designator,
-                strict_ascii: c.strict_ascii,
-                strict_jis0201: c.strict_jis0201,
-            })
-        };
+    fn resolve(ds: &Dataset, inherited: Option<&Charsets>) -> Result<Option<Charsets>, Error> {
         // Only a text encoding of (0008,0005) declares a charset; a
         // non-conformant binary value selects nothing.
         let charset_element = match ds.item(&Tag::SPECIFIC_CHARACTER_SET) {
@@ -82,21 +75,27 @@ impl Charsets {
             _ => None,
         };
         let Some(element) = charset_element else {
+            // Item declarations override inherited declarations. A fallback
+            // applies only when neither level declared a character set.
+            if inherited.is_some_and(|c| c.declared) {
+                return Ok(inherited.cloned());
+            }
             // A dataset read with a fallback encoding writes its text back with
             // that encoding, so a round-trip of a legacy Latin-1/Shift-JIS file
             // does not silently become UTF-8 without (0008,0005) (H1). No ISO 2022
             // designation: a fallback has no declared term to derive one from,
             // and fo-dicom encodes with the bare Encoding too.
             if let Some((first, rest)) = ds.fallback_encodings().split_first() {
-                return Some(Charsets {
+                return Ok(Some(Charsets {
+                    declared: false,
                     first,
                     alternates: rest.to_vec(),
                     first_designator: None,
                     strict_ascii: false,
                     strict_jis0201: false,
-                });
+                }));
             }
-            return inherit();
+            return Ok(inherited.cloned());
         };
         let text = element.text_value();
         // PS3.5 / CP-965: a leading empty term declares the default
@@ -104,6 +103,13 @@ impl Charsets {
         // alternates an escape may switch into.
         let mut terms = text.split('\\').map(str::trim);
         let first = terms.next().unwrap_or("");
+        // A lone ISO 2022 term cannot authorize any escape, including those
+        // produced by the stateful Japanese encoder (PS3.5 §6.1.2.5.4).
+        if !text.contains('\\') && crate::encoding::charset::is_code_extension_term(first) {
+            return Err(Error::other(format!(
+                "{first:?} requires a multi-valued Specific Character Set"
+            )));
+        }
         let first_encoding = if first.is_empty() {
             charset_encoding("ISO_IR 6")
         } else {
@@ -117,13 +123,14 @@ impl Charsets {
                 charset_encoding(term)
             })
             .collect();
-        Some(Charsets {
+        Ok(Some(Charsets {
+            declared: true,
             first: first_encoding,
             alternates,
             first_designator: iso2022_designator_for_term(first),
             strict_ascii: first.is_empty() || is_strict_ascii_term(first),
             strict_jis0201,
-        })
+        }))
     }
 }
 
@@ -160,6 +167,53 @@ impl DicomWriter {
         DicomWriter { options }
     }
 
+    /// Checks that in-memory strings survive encoding and decoding before saving.
+    ///
+    /// This opt-in check follows nested charset declarations and reader fallbacks.
+    /// It reports the first affected tag without including the patient's text.
+    /// Raw byte values pass through unchanged and are never materialized here.
+    pub fn validate_text_encoding(ds: &Dataset) -> Result<(), Error> {
+        fn check(ds: &Dataset, inherited: Option<&Charsets>) -> Result<(), Error> {
+            let charset = Charsets::resolve(ds, inherited)?;
+            for item in ds.items() {
+                match item {
+                    DicomItem::Sequence(seq) => {
+                        for child in seq.items() {
+                            check(child, charset.as_ref())?;
+                        }
+                    }
+                    DicomItem::Element(e) => {
+                        let ElementValue::Str(text) = e.value() else {
+                            continue;
+                        };
+                        if text.is_ascii() && !text.contains('\x1b') {
+                            continue;
+                        }
+                        let Some(encoded) = encode_value(e, charset.as_ref())? else {
+                            continue;
+                        };
+                        if let Some(c) = &charset {
+                            let decoded = crate::encoding::charset::decode_multi_charset(
+                                &encoded,
+                                c.first,
+                                e.vr() == Vr::Pn,
+                            );
+                            if decoded != *text {
+                                return Err(Error::other(format!(
+                                    "{}: text cannot round-trip through the selected character set",
+                                    e.tag()
+                                )));
+                            }
+                        }
+                    }
+                    DicomItem::Fragments(_) => {}
+                }
+            }
+            Ok(())
+        }
+        check(ds, None)
+    }
+
     /// Writes `ds` encoded with `syntax`; returns the byte count.
     pub fn write_dataset<W: Write>(
         &self,
@@ -192,7 +246,7 @@ impl DicomWriter {
     ) -> Result<Vec<Measured>, Error> {
         // (0008,0005) is inherited by nested items (PS3.5 §6.1.2.5.2), so the
         // resolved set must reach the values here exactly as it does on write.
-        let charset = Charsets::resolve(ds, inherited);
+        let charset = Charsets::resolve(ds, inherited)?;
         let charset = charset.as_ref();
         let mut measured = Vec::with_capacity(ds.len());
         // PS3.5 §7.1: a tag may appear at most once. Checking during the
@@ -281,7 +335,7 @@ impl DicomWriter {
         out: &mut ByteTargetWriter<W>,
         written: &mut u64,
     ) -> Result<(), Error> {
-        let charset = Charsets::resolve(ds, inherited);
+        let charset = Charsets::resolve(ds, inherited)?;
         let charset = charset.as_ref();
         let mut group: Option<u16> = None;
         // Group lengths are summed from the same measurement (a group length
@@ -545,7 +599,7 @@ impl DicomWriter {
         syntax: &TransferSyntax,
         inherited: Option<&Charsets>,
     ) -> Result<u64, Error> {
-        let charset = Charsets::resolve(ds, inherited);
+        let charset = Charsets::resolve(ds, inherited)?;
         let charset = charset.as_ref();
         let mut total = 0u64;
         let mut group: Option<u16> = None;
@@ -690,7 +744,7 @@ fn recalculate_level(
     // carries none. Resolving every level with `None` priced inherited text as
     // UTF-8, so the enclosing group length differed from the bytes actually
     // written (and every later offset shifted with it).
-    let charset = Charsets::resolve(ds, inherited);
+    let charset = Charsets::resolve(ds, inherited)?;
     let sequences: Vec<Tag> = ds
         .items()
         .filter(|item| matches!(item, DicomItem::Sequence(_)))
@@ -1009,6 +1063,117 @@ mod tests {
         ))
         .unwrap();
         ds
+    }
+
+    #[test]
+    fn text_encoding_check_reports_loss_without_exposing_text_or_changing_output() {
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "\\ISO 2022 IR 58");
+        ds.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "中文?");
+        DicomWriter::validate_text_encoding(&ds).unwrap();
+        let mut child = Dataset::new();
+        child.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Secret^龘");
+        ds.insert_sequence(Tag::CONTENT_SEQUENCE).push(child);
+        let before = encode(&ds, &le(), WriteOptions::default());
+        let error = DicomWriter::validate_text_encoding(&ds)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("(0010,0010)"));
+        assert!(!error.contains("Secret") && !error.contains('龘'));
+        assert_eq!(encode(&ds, &le(), WriteOptions::default()), before);
+        ds.sequence_mut(Tag::CONTENT_SEQUENCE).unwrap().items_mut()[0].insert_str(
+            Tag::SPECIFIC_CHARACTER_SET,
+            Vr::Cs,
+            "ISO_IR 192",
+        );
+        DicomWriter::validate_text_encoding(&ds).unwrap();
+        let back =
+            parse_dataset_bytes(&encode(&ds, &le(), WriteOptions::default()), &le()).unwrap();
+        assert_eq!(
+            back.get_sequence(Tag::CONTENT_SEQUENCE).unwrap().items()[0]
+                .get_str(Tag::PATIENT_NAME)
+                .unwrap(),
+            "Secret^龘"
+        );
+    }
+
+    #[test]
+    fn inherited_declaration_takes_precedence_over_reader_fallback() {
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "\\ISO 2022 IR 58");
+        let mut child = Dataset::new();
+        child.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "中文");
+        ds.insert_sequence(Tag::CONTENT_SEQUENCE).push(child);
+        ds.set_fallback_encodings(vec![encoding_rs::WINDOWS_1252]);
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(
+            back.get_sequence(Tag::CONTENT_SEQUENCE).unwrap().items()[0]
+                .get_str(Tag::STUDY_DESCRIPTION)
+                .unwrap(),
+            "中文"
+        );
+    }
+
+    #[test]
+    fn charset_switches_within_a_value_and_restores_the_first_g1_set() {
+        let mut ds = Dataset::new();
+        ds.insert_str(
+            Tag::SPECIFIC_CHARACTER_SET,
+            Vr::Cs,
+            "ISO 2022 IR 100\\ISO 2022 IR 144",
+        );
+        ds.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "éЖ");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "éЖ");
+        assert!(bytes.ends_with(b"\x1b-A\xe9\x1b-L\xb6\x1b-A "));
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Ж^Ж=Ж\\Ж");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        for &delimiter in b"^=\\" {
+            let mut expected = *b"\x1b-A^\x1b-L";
+            expected[3] = delimiter;
+            assert!(bytes.windows(7).any(|w| w == expected));
+        }
+    }
+
+    #[test]
+    fn charset_latin5_alternate_designates_turkish() {
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "\\ISO 2022 IR 148");
+        ds.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "Ğ");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        assert!(bytes.ends_with(b"\x1b-M\xd0"));
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "Ğ");
+    }
+
+    #[test]
+    fn charset_ir58_excludes_gbk_extensions_even_inside_the_symbol_rows() {
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "\\ISO 2022 IR 58");
+        ds.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "中龘ⅰ文");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "中??文");
+
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "GBK");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        assert!(bytes.ends_with(b"\xd6\xd0\xfd\x93\xa2\xa1\xce\xc4"));
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "中龘ⅰ文");
+    }
+
+    #[test]
+    fn charset_single_iso2022_term_cannot_enable_code_extensions() {
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO 2022 IR 58");
+        ds.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "中文");
+        let mut out = Vec::new();
+        let writer = DicomWriter::default();
+        assert!(writer.write_dataset(&ds, &le(), &mut out).is_err());
+        assert!(out.is_empty());
+        assert!(writer.dataset_length(&ds, &le()).is_err());
     }
 
     #[test]
