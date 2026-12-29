@@ -80,7 +80,7 @@ pub mod tags {
 /// The SOP class of a media storage directory.
 pub const MEDIA_STORAGE_DIRECTORY_SOP_CLASS: &str = crate::uids::MEDIA_STORAGE_DIRECTORY_STORAGE;
 
-/// Directory record types (PS3.3 F.5.1).
+/// Directory record types (PS3.3 F.5).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RecordType {
     /// PATIENT: the root record holding one patient's studies.
@@ -93,6 +93,8 @@ pub enum RecordType {
     Image,
     /// SR DOCUMENT: one Structured Report instance of the series.
     SrDocument,
+    /// KEY OBJECT DOC: one Key Object Selection Document instance of the series.
+    KeyObject,
     /// PRESENTATION: one presentation state instance of the series.
     Presentation,
     /// Any other record type, kept verbatim so unknown trees round-trip.
@@ -108,6 +110,7 @@ impl RecordType {
             RecordType::Series => "SERIES",
             RecordType::Image => "IMAGE",
             RecordType::SrDocument => "SR DOCUMENT",
+            RecordType::KeyObject => "KEY OBJECT DOC",
             RecordType::Presentation => "PRESENTATION",
             RecordType::Other(raw) => raw.as_str(),
         }
@@ -121,6 +124,7 @@ impl RecordType {
             "SERIES" => RecordType::Series,
             "IMAGE" => RecordType::Image,
             "SR DOCUMENT" => RecordType::SrDocument,
+            "KEY OBJECT DOC" => RecordType::KeyObject,
             "PRESENTATION" => RecordType::Presentation,
             other => RecordType::Other(other.to_string()),
         }
@@ -134,6 +138,8 @@ pub enum StorageCategory {
     Image,
     /// A Structured Report document.
     SrDocument,
+    /// A Key Object Selection Document.
+    KeyObject,
     /// A presentation state object.
     Presentation,
 }
@@ -152,15 +158,13 @@ impl StorageCategory {
         use crate::uids;
         match sop_class.trim() {
             // Basic/Enhanced/Comprehensive/Extensible SR, Comprehensive 3D SR,
-            // Mammography/Chest/Colon CAD SR, Key Object Selection, radiation
-            // dose SRs, procedure log, acquisition context, and the newer SR
-            // document classes
+            // Mammography/Chest/Colon CAD SR, radiation dose SRs, procedure
+            // log, acquisition context, and the newer SR document classes
             uids::BASIC_TEXT_SR_STORAGE
             | uids::ENHANCED_SR_STORAGE
             | uids::COMPREHENSIVE_SR_STORAGE
             | uids::COMPREHENSIVE3_DSR_STORAGE
             | uids::EXTENSIBLE_SR_STORAGE
-            | uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE
             | uids::MAMMOGRAPHY_CADSR_STORAGE
             | uids::CHEST_CADSR_STORAGE
             | uids::X_RAY_RADIATION_DOSE_SR_STORAGE
@@ -174,6 +178,9 @@ impl StorageCategory {
             | uids::PERFORMED_IMAGING_AGENT_ADMINISTRATION_SR_STORAGE
             | uids::ENHANCED_X_RAY_RADIATION_DOSE_SR_STORAGE
             | uids::WAVEFORM_ANNOTATION_SR_STORAGE => StorageCategory::SrDocument,
+            // PS3.3 F.5.26: a Key Object Selection Document has its own
+            // KEY OBJECT DOC record type, not SR DOCUMENT.
+            uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE => StorageCategory::KeyObject,
             // Softcopy presentation states, including the volumetric/MPR ones
             uids::GRAYSCALE_SOFTCOPY_PRESENTATION_STATE_STORAGE
             | uids::COLOR_SOFTCOPY_PRESENTATION_STATE_STORAGE
@@ -198,6 +205,7 @@ impl StorageCategory {
         match self {
             StorageCategory::Image => RecordType::Image,
             StorageCategory::SrDocument => RecordType::SrDocument,
+            StorageCategory::KeyObject => RecordType::KeyObject,
             StorageCategory::Presentation => RecordType::Presentation,
         }
     }
@@ -319,9 +327,10 @@ impl RecordIndex {
             RecordType::Patient => (record.patient_id(), true),
             RecordType::Study => (record.study_uid(), true),
             RecordType::Series => (record.series_uid(), true),
-            RecordType::Image | RecordType::SrDocument | RecordType::Presentation => {
-                (record.sop_instance_uid(), false)
-            }
+            RecordType::Image
+            | RecordType::SrDocument
+            | RecordType::KeyObject
+            | RecordType::Presentation => (record.sop_instance_uid(), false),
             RecordType::Other(_) => return,
         };
         let Some(key) = key else { return };
@@ -665,18 +674,26 @@ impl DicomDirectory {
         generator: Option<&dyn IconGenerator>,
     ) -> Result<DicomDirectoryEntry, Error> {
         let dataset = &file.dataset;
-        // trim like `find_patient` compares, else "P1 " and "P1" become two
-        // distinct patient records (duplicated hierarchy)
-        let patient_id = dataset
-            .try_get_str(tags::PATIENT_ID)
-            .unwrap_or_default()
-            .trim()
-            .to_string();
         let study_uid = required(dataset, tags::STUDY_INSTANCE_UID, "Study Instance UID")?;
         let series_uid = required(dataset, tags::SERIES_INSTANCE_UID, "Series Instance UID")?;
         let sop_class = required(dataset, tags::SOP_CLASS_UID, "SOP Class UID")?;
         let sop_instance = required(dataset, tags::SOP_INSTANCE_UID, "SOP Instance UID")?;
         let file_id = path_to_file_id(referenced_file_id)?;
+        let category = StorageCategory::of_sop_class(&sop_class);
+        let record_kind = category.record_type();
+
+        // Every key is derived from the source; validate the Type 1 keys of
+        // every record this file contributes to before creating anything, so a
+        // missing key is neither invented nor leaves a partial hierarchy.
+        validate_source_type_one(dataset, &RecordType::Patient)?;
+        validate_source_type_one(dataset, &RecordType::Study)?;
+        validate_source_type_one(dataset, &RecordType::Series)?;
+        validate_source_type_one(dataset, &record_kind)?;
+        validate_conditional_source_keys(dataset, &record_kind)?;
+
+        // trim like `find_patient` compares, else "P1 " and "P1" become two
+        // distinct patient records (duplicated hierarchy)
+        let patient_id = required(dataset, tags::PATIENT_ID, "PatientID")?;
 
         let patient = match self.find_patient(&patient_id) {
             Some(index) => index,
@@ -685,9 +702,6 @@ impl DicomDirectory {
                 record
                     .dataset
                     .insert_str(tags::PATIENT_ID, Vr::Lo, patient_id.clone());
-                // PS3.3 F.5-1: PatientID is Type 1; a source without it cannot be
-                // indexed, and inventing one would put a fabricated key in the
-                // directory.
                 validate_type_one(&record.dataset, &RecordType::Patient)?;
                 self.push_record(record)
             }
@@ -698,10 +712,9 @@ impl DicomDirectory {
 
         // fo-dicom `CreateImageRecord`: an existing record for this SOP instance
         // is returned instead of appending a second one (FEAT-14).
-        let category = StorageCategory::of_sop_class(&sop_class);
         if let Some(instance) =
             self.record_index
-                .find_child(series, category.record_type(), &sop_instance)
+                .find_child(series, record_kind.clone(), &sop_instance)
         {
             return Ok(DicomDirectoryEntry {
                 patient,
@@ -731,21 +744,10 @@ impl DicomDirectory {
         );
         record.insert_str(tags::REFERENCED_FILE_ID, Vr::Cs, file_id);
 
-        // Identifying attributes of the leaf record, matching fo-dicom's
-        // `DicomDirectoryRecordType` tag sets (FEAT-15).
-        for (tag, vr) in leaf_attributes(category) {
-            if let Some(text) = dataset.try_get_str(tag) {
-                record.insert_str(tag.clone(), *vr, text);
-            }
-        }
-        for tag in leaf_sequences(category) {
-            if let Some(sequence) = dataset.try_get_sequence(tag) {
-                let target = record.insert_sequence(tag.clone());
-                for item in sequence.items() {
-                    target.push(item.clone());
-                }
-            }
-        }
+        // Leaf record keys come from the source: Type 1 keys were validated
+        // above, a Type 2 key the source lacks is written zero-length, and the
+        // optional identifying attributes are copied when present (PS3.3 F.5).
+        populate_record_keys(&mut record, dataset, &record_kind);
 
         // fo-dicom copies the source charset into every record so non-ASCII
         // names keep their encoding (DicomDirectory.cs:719-727).
@@ -761,9 +763,10 @@ impl DicomDirectory {
             }
         }
 
-        // PS3.3 F.5-4: InstanceNumber is Type 1 in the IMAGE record. The image
-        // dataset itself has it as Type 3, so it is often absent; do not invent it.
-        validate_type_one(&record, &category.record_type())?;
+        // PS3.3 F.5.4 Table F.5-4: InstanceNumber is Type 1 in the IMAGE
+        // record. The image dataset itself has it as Type 3, so it is often
+        // absent; do not invent it.
+        validate_type_one(&record, &record_kind)?;
 
         let instance = self.push_record(DirectoryRecord {
             dataset: record,
@@ -794,8 +797,9 @@ impl DicomDirectory {
             _ => tags::STUDY_INSTANCE_UID,
         };
         record.dataset.insert_str(uid_tag, Vr::Ui, uid.to_string());
-        // PS3.3 F.5-2/F.5-3: StudyDate/StudyTime/StudyID and Modality/SeriesNumber
-        // are Type 1; the record can only be built when the source carries them.
+        // PS3.3 F.5.2/F.5.3 Tables F.5-2/F.5-3: StudyDate/StudyTime/StudyID and
+        // Modality/SeriesNumber are Type 1; the record can only be built when
+        // the source carries them.
         validate_type_one(&record.dataset, &kind)?;
         record.parent = Some(parent);
         Ok(self.push_record(record))
@@ -932,11 +936,36 @@ impl DicomDirectory {
         );
     }
 
-    /// Saves the directory, rebuilding the offsets first.
+    /// Saves the directory atomically, rebuilding the offsets first.
+    ///
+    /// The encoded file goes to a unique sibling temporary file that is renamed
+    /// over `path`, so a failed write never destroys an existing DICOMDIR. The
+    /// temporary file is removed on any failure.
     pub fn save(&mut self, path: impl AsRef<Path>) -> Result<(), Error> {
+        let path = path.as_ref();
         let bytes = self.to_bytes()?;
-        std::fs::write(path, bytes)
-            .map_err(|e| Error::File(FileError::Other(format!("write: {e}"))))
+        let dir = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let (temp_path, mut file) =
+            crate::io::temp::create_unique_file(dir, "radicom-dicomdir", "tmp")
+                .map_err(|error| save_io_error(path, "create", error))?;
+        let written = std::io::Write::write_all(&mut file, &bytes)
+            .and_then(|()| std::io::Write::flush(&mut file))
+            .map_err(|error| save_io_error(path, "write", error));
+        // Close the handle before renaming; Windows requires it.
+        drop(file);
+        match written {
+            Ok(()) => std::fs::rename(&temp_path, path).map_err(|error| {
+                let _ = std::fs::remove_file(&temp_path);
+                save_io_error(path, "rename", error)
+            }),
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_path);
+                Err(error)
+            }
+        }
     }
 
     /// Serializes the directory, rebuilding the offsets first.
@@ -1013,16 +1042,20 @@ impl DicomDirectory {
     }
 }
 
-/// A level record pre-populated with the identifying attributes of its level.
+/// A key of a directory record: its tag, VR and DICOM keyword (for errors).
+#[derive(Debug, Clone)]
+struct RecordKey {
+    tag: Tag,
+    vr: Vr,
+    name: &'static str,
+}
+
+/// A level record pre-populated with the keys of its level.
 fn level_record(kind: RecordType, source: &Dataset) -> DirectoryRecord {
     let mut record = Dataset::new();
     record.insert_str(tags::RECORD_TYPE, Vr::Cs, kind.as_str());
     record.insert_value(tags::RECORD_IN_USE_FLAG, 0xFFFFu16);
-    for (tag, vr) in identifying_attributes(&kind) {
-        if let Some(text) = source.try_get_str(tag) {
-            record.insert_str(tag.clone(), *vr, text);
-        }
-    }
+    populate_record_keys(&mut record, source, &kind);
     copy_specific_character_set(&mut record, source);
     DirectoryRecord {
         dataset: record,
@@ -1041,114 +1074,385 @@ fn copy_specific_character_set(record: &mut Dataset, source: &Dataset) {
     }
 }
 
-/// Attributes copied from the file into a level record.
-fn identifying_attributes(kind: &RecordType) -> &'static [(Tag, Vr)] {
-    const PATIENT: &[(Tag, Vr)] = &[
-        (tags::PATIENT_NAME, Vr::Pn),
-        (Tag::PATIENT_BIRTH_DATE, Vr::Da),
-        (Tag::PATIENT_SEX, Vr::Cs),
-    ];
-    const STUDY: &[(Tag, Vr)] = &[
-        (Tag::STUDY_DATE, Vr::Da),        // Study Date
-        (Tag::STUDY_TIME, Vr::Tm),        // Study Time
-        (Tag::ACCESSION_NUMBER, Vr::Sh),  // Accession Number
-        (Tag::STUDY_DESCRIPTION, Vr::Lo), // Study Description
-        (Tag::STUDY_ID, Vr::Sh),          // Study ID
-    ];
-    const SERIES: &[(Tag, Vr)] = &[
-        (Tag::MODALITY, Vr::Cs),           // Modality
-        (Tag::SERIES_DATE, Vr::Da),        // Series Date
-        (Tag::SERIES_TIME, Vr::Tm),        // Series Time
-        (Tag::SERIES_NUMBER, Vr::Is),      // Series Number
-        (Tag::SERIES_DESCRIPTION, Vr::Lo), // Series Description
-    ];
-    match kind {
-        RecordType::Patient => PATIENT,
-        RecordType::Study => STUDY,
-        RecordType::Series => SERIES,
-        _ => &[],
+/// Populates all directory-record keys defined for `kind` from `source`.
+///
+/// Type 1 keys are copied (the source was validated before this runs); a Type 2
+/// key is written as a zero-length value when the source lacks it, as PS3.3 F.5
+/// requires; Type 3 identifying attributes and conditional sequences are copied
+/// only when present.
+fn populate_record_keys(record: &mut Dataset, source: &Dataset, kind: &RecordType) {
+    for key in type_one_attributes(kind) {
+        copy_record_key(record, source, key);
+    }
+    for key in type_two_attributes(kind) {
+        if has_key(source, &key.tag) {
+            copy_record_key(record, source, key);
+        } else {
+            record.insert_empty(key.tag.clone(), key.vr);
+        }
+    }
+    for (tag, vr) in optional_attributes(kind) {
+        if let Some(text) = source.try_get_str(tag) {
+            record.insert_str(tag.clone(), *vr, text);
+        }
+    }
+    for tag in optional_sequences(kind) {
+        copy_sequence(record, source, tag);
+    }
+    if matches!(kind, RecordType::SrDocument | RecordType::KeyObject) {
+        // PS3.3 F.5.25 Table F.5-25 / F.5.26 Table F.5-26: the record's Content
+        // Sequence holds all, and only, the root Content Items joined by HAS
+        // CONCEPT MOD. Copying the source's whole Content Sequence would also
+        // carry CONTAINS children the directory record must not include.
+        if let Some(items) = root_has_concept_mod_items(source) {
+            let sequence = record.insert_sequence(Tag::CONTENT_SEQUENCE);
+            for item in items {
+                sequence.push(item);
+            }
+        }
     }
 }
 
-/// Scalar identifying attributes of a leaf record, per fo-dicom
-/// `DicomDirectoryRecordType` (PS3.3 F.5, FEAT-15).
-fn leaf_attributes(category: StorageCategory) -> &'static [(Tag, Vr)] {
-    const IMAGE: &[(Tag, Vr)] = &[(Tag::INSTANCE_NUMBER, Vr::Is)];
-    const SR: &[(Tag, Vr)] = &[
-        (Tag::INSTANCE_NUMBER, Vr::Is),
-        (Tag::COMPLETION_FLAG, Vr::Cs),
-        (Tag::VERIFICATION_FLAG, Vr::Cs),
-        (Tag::CONTENT_DATE, Vr::Da),
-        (Tag::CONTENT_TIME, Vr::Tm),
-        (Tag::VERIFICATION_DATE_TIME, Vr::Dt),
-    ];
-    const PRESENTATION: &[(Tag, Vr)] = &[
-        (Tag::INSTANCE_NUMBER, Vr::Is),
-        (Tag::PRESENTATION_CREATION_DATE, Vr::Da),
-        (Tag::PRESENTATION_CREATION_TIME, Vr::Tm),
-    ];
-    match category {
-        StorageCategory::Image => IMAGE,
-        StorageCategory::SrDocument => SR,
-        StorageCategory::Presentation => PRESENTATION,
+fn copy_record_key(record: &mut Dataset, source: &Dataset, key: &RecordKey) {
+    if key.vr == Vr::Sq {
+        copy_sequence(record, source, &key.tag);
+    } else if let Some(text) = source.try_get_str(&key.tag) {
+        if text.is_empty() {
+            record.insert_empty(key.tag.clone(), key.vr);
+        } else {
+            record.insert_str(key.tag.clone(), key.vr, text);
+        }
     }
 }
 
-/// Sequence-valued identifying attributes of a leaf record (FEAT-15).
-fn leaf_sequences(category: StorageCategory) -> &'static [Tag] {
-    const SR: &[Tag] = &[Tag::CONCEPT_NAME_CODE_SEQUENCE];
-    const PRESENTATION: &[Tag] = &[Tag::REFERENCED_SERIES_SEQUENCE];
-    match category {
-        StorageCategory::SrDocument => SR,
-        StorageCategory::Presentation => PRESENTATION,
-        StorageCategory::Image => &[],
+fn copy_sequence(record: &mut Dataset, source: &Dataset, tag: &Tag) {
+    if let Some(sequence) = source.try_get_sequence(tag) {
+        let target = record.insert_sequence(tag.clone());
+        for item in sequence.items() {
+            target.push(item.clone());
+        }
     }
 }
 
-/// Type 1 attributes each directory record must carry (PS3.3 F.5-1..F.5-4).
+/// The root Content Items that modify the root's Concept Name through a
+/// HAS CONCEPT MOD relationship, or `None` when there are none.
+fn root_has_concept_mod_items(source: &Dataset) -> Option<Vec<Dataset>> {
+    let items: Vec<Dataset> = source
+        .try_get_sequence(Tag::CONTENT_SEQUENCE)?
+        .items()
+        .iter()
+        .filter(|item| {
+            item.try_get_str(Tag::RELATIONSHIP_TYPE)
+                .is_some_and(|value| value.trim() == "HAS CONCEPT MOD")
+        })
+        .cloned()
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
+/// True when `dataset` carries `tag` with a value: a non-empty string, or a
+/// sequence with at least one item.
+fn has_key(dataset: &Dataset, tag: &Tag) -> bool {
+    if let Some(sequence) = dataset.try_get_sequence(tag) {
+        return !sequence.items().is_empty();
+    }
+    dataset
+        .try_get_str(tag)
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Type 1 keys each directory record must carry, per PS3.3: PATIENT F.5.1
+/// Table F.5-1, STUDY F.5.2 Table F.5-2, SERIES F.5.3 Table F.5-3, IMAGE F.5.4
+/// Table F.5-4, PRESENTATION F.5.23 Table F.5-23, SR DOCUMENT F.5.25
+/// Table F.5-25.
 ///
 /// A record without them is not a conformant Basic Directory record, so the
 /// build fails instead of fabricating a placeholder value. `InstanceNumber`
 /// is Type 3 in the image dataset itself but Type 1 in the IMAGE record, so it
-/// is checked on the record, not on the source.
-fn type_one_attributes(kind: &RecordType) -> &'static [(Tag, &'static str)] {
-    const PATIENT: &[(Tag, &str)] = &[(tags::PATIENT_ID, "PatientID")];
-    const STUDY: &[(Tag, &str)] = &[
-        (Tag::STUDY_DATE, "StudyDate"),
-        (Tag::STUDY_TIME, "StudyTime"),
-        (Tag::STUDY_ID, "StudyID"),
-        (tags::STUDY_INSTANCE_UID, "StudyInstanceUID"),
+/// is checked on the source, not fabricated.
+fn type_one_attributes(kind: &RecordType) -> &'static [RecordKey] {
+    const PATIENT: &[RecordKey] = &[RecordKey {
+        tag: tags::PATIENT_ID,
+        vr: Vr::Lo,
+        name: "PatientID",
+    }];
+    const STUDY: &[RecordKey] = &[
+        RecordKey {
+            tag: Tag::STUDY_DATE,
+            vr: Vr::Da,
+            name: "StudyDate",
+        },
+        RecordKey {
+            tag: Tag::STUDY_TIME,
+            vr: Vr::Tm,
+            name: "StudyTime",
+        },
+        RecordKey {
+            tag: tags::STUDY_INSTANCE_UID,
+            vr: Vr::Ui,
+            name: "StudyInstanceUID",
+        },
+        RecordKey {
+            tag: Tag::STUDY_ID,
+            vr: Vr::Sh,
+            name: "StudyID",
+        },
     ];
-    const SERIES: &[(Tag, &str)] = &[
-        (Tag::MODALITY, "Modality"),
-        (tags::SERIES_INSTANCE_UID, "SeriesInstanceUID"),
-        (Tag::SERIES_NUMBER, "SeriesNumber"),
+    const SERIES: &[RecordKey] = &[
+        RecordKey {
+            tag: Tag::MODALITY,
+            vr: Vr::Cs,
+            name: "Modality",
+        },
+        RecordKey {
+            tag: tags::SERIES_INSTANCE_UID,
+            vr: Vr::Ui,
+            name: "SeriesInstanceUID",
+        },
+        RecordKey {
+            tag: Tag::SERIES_NUMBER,
+            vr: Vr::Is,
+            name: "SeriesNumber",
+        },
     ];
-    const IMAGE: &[(Tag, &str)] = &[(Tag::INSTANCE_NUMBER, "InstanceNumber")];
+    const IMAGE: &[RecordKey] = &[RecordKey {
+        tag: Tag::INSTANCE_NUMBER,
+        vr: Vr::Is,
+        name: "InstanceNumber",
+    }];
+    const SR_DOCUMENT: &[RecordKey] = &[
+        RecordKey {
+            tag: Tag::INSTANCE_NUMBER,
+            vr: Vr::Is,
+            name: "InstanceNumber",
+        },
+        RecordKey {
+            tag: Tag::COMPLETION_FLAG,
+            vr: Vr::Cs,
+            name: "CompletionFlag",
+        },
+        RecordKey {
+            tag: Tag::VERIFICATION_FLAG,
+            vr: Vr::Cs,
+            name: "VerificationFlag",
+        },
+        RecordKey {
+            tag: Tag::CONTENT_DATE,
+            vr: Vr::Da,
+            name: "ContentDate",
+        },
+        RecordKey {
+            tag: Tag::CONTENT_TIME,
+            vr: Vr::Tm,
+            name: "ContentTime",
+        },
+        RecordKey {
+            tag: Tag::CONCEPT_NAME_CODE_SEQUENCE,
+            vr: Vr::Sq,
+            name: "ConceptNameCodeSequence",
+        },
+    ];
+    const KEY_OBJECT: &[RecordKey] = &[
+        RecordKey {
+            tag: Tag::INSTANCE_NUMBER,
+            vr: Vr::Is,
+            name: "InstanceNumber",
+        },
+        RecordKey {
+            tag: Tag::CONTENT_DATE,
+            vr: Vr::Da,
+            name: "ContentDate",
+        },
+        RecordKey {
+            tag: Tag::CONTENT_TIME,
+            vr: Vr::Tm,
+            name: "ContentTime",
+        },
+        RecordKey {
+            tag: Tag::CONCEPT_NAME_CODE_SEQUENCE,
+            vr: Vr::Sq,
+            name: "ConceptNameCodeSequence",
+        },
+    ];
+    const PRESENTATION: &[RecordKey] = &[
+        RecordKey {
+            tag: Tag::PRESENTATION_CREATION_DATE,
+            vr: Vr::Da,
+            name: "PresentationCreationDate",
+        },
+        RecordKey {
+            tag: Tag::PRESENTATION_CREATION_TIME,
+            vr: Vr::Tm,
+            name: "PresentationCreationTime",
+        },
+        RecordKey {
+            tag: Tag::INSTANCE_NUMBER,
+            vr: Vr::Is,
+            name: "InstanceNumber",
+        },
+        RecordKey {
+            tag: Tag::CONTENT_LABEL,
+            vr: Vr::Sh,
+            name: "ContentLabel",
+        },
+    ];
     match kind {
         RecordType::Patient => PATIENT,
         RecordType::Study => STUDY,
         RecordType::Series => SERIES,
         RecordType::Image => IMAGE,
-        // Lower-level leaves (SR DOCUMENT, PRESENTATION STATE, …) have their own
-        // Type 1 sets; those are not fabricated here either.
+        RecordType::SrDocument => SR_DOCUMENT,
+        RecordType::KeyObject => KEY_OBJECT,
+        RecordType::Presentation => PRESENTATION,
+        RecordType::Other(_) => &[],
+    }
+}
+
+/// Type 2 keys a directory record shall carry (PS3.3 F.5 general convention):
+/// the record writes a zero-length value when the source has none.
+fn type_two_attributes(kind: &RecordType) -> &'static [RecordKey] {
+    const PATIENT: &[RecordKey] = &[RecordKey {
+        tag: tags::PATIENT_NAME,
+        vr: Vr::Pn,
+        name: "PatientName",
+    }];
+    const STUDY: &[RecordKey] = &[
+        RecordKey {
+            tag: Tag::STUDY_DESCRIPTION,
+            vr: Vr::Lo,
+            name: "StudyDescription",
+        },
+        RecordKey {
+            tag: Tag::ACCESSION_NUMBER,
+            vr: Vr::Sh,
+            name: "AccessionNumber",
+        },
+    ];
+    const PRESENTATION: &[RecordKey] = &[RecordKey {
+        tag: Tag::CONTENT_DESCRIPTION,
+        vr: Vr::Lo,
+        name: "ContentDescription",
+    }];
+    match kind {
+        RecordType::Patient => PATIENT,
+        RecordType::Study => STUDY,
+        RecordType::Presentation => PRESENTATION,
         _ => &[],
     }
 }
 
-fn validate_type_one(record: &Dataset, kind: &RecordType) -> Result<(), Error> {
-    for (tag, name) in type_one_attributes(kind) {
-        let present = record
-            .try_get_str(tag)
-            .is_some_and(|value| !value.trim().is_empty());
-        if !present {
+/// Type 3 identifying attributes copied from the source when present.
+fn optional_attributes(kind: &RecordType) -> &'static [(Tag, Vr)] {
+    const PATIENT: &[(Tag, Vr)] = &[
+        (Tag::PATIENT_BIRTH_DATE, Vr::Da),
+        (Tag::PATIENT_SEX, Vr::Cs),
+    ];
+    const SERIES: &[(Tag, Vr)] = &[
+        (Tag::SERIES_DATE, Vr::Da),
+        (Tag::SERIES_TIME, Vr::Tm),
+        (Tag::SERIES_DESCRIPTION, Vr::Lo),
+    ];
+    const SR: &[(Tag, Vr)] = &[(Tag::VERIFICATION_DATE_TIME, Vr::Dt)];
+    const PRESENTATION: &[(Tag, Vr)] = &[(Tag::CONTENT_CREATOR_NAME, Vr::Pn)];
+    match kind {
+        RecordType::Patient => PATIENT,
+        RecordType::Series => SERIES,
+        RecordType::SrDocument => SR,
+        RecordType::KeyObject => SR,
+        RecordType::Presentation => PRESENTATION,
+        _ => &[],
+    }
+}
+
+/// Sequence-valued keys beyond the Type 1 ones that are copied when present
+/// (PS3.3 F.5.23 and Table 10-12; Type 1C/Type 3).
+fn optional_sequences(kind: &RecordType) -> &'static [Tag] {
+    const PRESENTATION: &[Tag] = &[
+        Tag::REFERENCED_SERIES_SEQUENCE,
+        Tag::BLENDING_SEQUENCE,
+        Tag::CONCEPT_NAME_CODE_SEQUENCE,
+        Tag::ALTERNATE_CONTENT_DESCRIPTION_SEQUENCE,
+        Tag::CONTENT_CREATOR_IDENTIFICATION_CODE_SEQUENCE,
+    ];
+    match kind {
+        RecordType::Presentation => PRESENTATION,
+        _ => &[],
+    }
+}
+
+/// Rejects a source missing any Type 1 key of `kind` before anything is built.
+fn validate_source_type_one(source: &Dataset, kind: &RecordType) -> Result<(), Error> {
+    for key in type_one_attributes(kind) {
+        if !has_key(source, &key.tag) {
             return Err(record_error(format!(
-                "{} directory record is missing its Type 1 attribute {name} {tag}",
-                kind.as_str()
+                "{} directory record source is missing its Type 1 attribute {} {}{}",
+                kind.as_str(),
+                key.name,
+                key.tag,
+                if key.vr == Vr::Sq {
+                    " (needs at least one sequence item)"
+                } else {
+                    ""
+                }
+            )));
+        }
+    }
+    // PS3.3 F.5.25 Table F.5-25 / F.5.26 Table F.5-26: Concept Name Code
+    // Sequence carries a single Item ("Only a single Item shall be included");
+    // a non-conformant source must not be copied into the record.
+    if matches!(kind, RecordType::SrDocument | RecordType::KeyObject) {
+        let count = source
+            .try_get_sequence(Tag::CONCEPT_NAME_CODE_SEQUENCE)
+            .map_or(0, |sequence| sequence.items().len());
+        if count != 1 {
+            return Err(record_error(format!(
+                "{} directory record source must have exactly one item in its Type 1 attribute ConceptNameCodeSequence {} (PS3.3 §F.5), found {count}",
+                kind.as_str(),
+                Tag::CONCEPT_NAME_CODE_SEQUENCE
             )));
         }
     }
     Ok(())
+}
+
+/// Type 1C keys whose presence depends on another key of the record.
+fn validate_conditional_source_keys(source: &Dataset, kind: &RecordType) -> Result<(), Error> {
+    if matches!(kind, RecordType::SrDocument) {
+        // PS3.3 F.5.25 Table F.5-25: VerificationDateTime is required if
+        // VerificationFlag is VERIFIED.
+        let verified = source
+            .try_get_str(Tag::VERIFICATION_FLAG)
+            .is_some_and(|flag| flag.trim().eq_ignore_ascii_case("VERIFIED"));
+        if verified && !has_key(source, &Tag::VERIFICATION_DATE_TIME) {
+            return Err(record_error(format!(
+                "SR DOCUMENT directory record source is missing its Type 1C attribute VerificationDateTime {} required because VerificationFlag is VERIFIED (PS3.3 F.5.25)",
+                Tag::VERIFICATION_DATE_TIME
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_type_one(record: &Dataset, kind: &RecordType) -> Result<(), Error> {
+    for key in type_one_attributes(kind) {
+        if !has_key(record, &key.tag) {
+            return Err(record_error(format!(
+                "{} directory record is missing its Type 1 attribute {} {}",
+                kind.as_str(),
+                key.name,
+                key.tag
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Maps an I/O failure of [`DicomDirectory::save`] to a file error.
+fn save_io_error(path: &Path, action: &str, error: std::io::Error) -> Error {
+    Error::File(FileError::Other(format!(
+        "{} {action}: {error}",
+        path.display()
+    )))
 }
 
 fn required(dataset: &Dataset, tag: Tag, what: &str) -> Result<String, Error> {
@@ -1717,7 +2021,19 @@ fn read_u32(bytes: &[u8], at: usize, little_endian: bool) -> Option<u32> {
 fn has_long_length_field(vr: &[u8; 2]) -> bool {
     matches!(
         vr,
-        b"OB" | b"OD" | b"OF" | b"OL" | b"OV" | b"OW" | b"SQ" | b"UC" | b"UR" | b"UT" | b"UN"
+        b"OB"
+            | b"OD"
+            | b"OF"
+            | b"OL"
+            | b"OV"
+            | b"OW"
+            | b"SQ"
+            | b"SV"
+            | b"UC"
+            | b"UR"
+            | b"UT"
+            | b"UN"
+            | b"UV"
     )
 }
 
@@ -1802,6 +2118,51 @@ mod tests {
             ),
         ));
         DicomFile::from_dataset(dataset)
+    }
+
+    /// A Comprehensive SR instance carrying every SR DOCUMENT directory key.
+    fn sr_instance(patient_id: &str, study: &str, series: &str, instance_uid: &str) -> DicomFile {
+        let mut file = instance(
+            patient_id,
+            study,
+            series,
+            crate::uids::COMPREHENSIVE_SR_STORAGE,
+            instance_uid,
+        );
+        let ds = &mut file.dataset;
+        ds.insert_str(Tag::INSTANCE_NUMBER, Vr::Is, "7");
+        ds.insert_str(Tag::COMPLETION_FLAG, Vr::Cs, "COMPLETE");
+        ds.insert_str(Tag::VERIFICATION_FLAG, Vr::Cs, "UNVERIFIED");
+        ds.insert_str(Tag::CONTENT_DATE, Vr::Da, "20260101");
+        ds.insert_str(Tag::CONTENT_TIME, Vr::Tm, "120000");
+        let mut concept = Dataset::new();
+        concept.insert_str(Tag::CODE_VALUE, Vr::Sh, "12345");
+        ds.insert_sequence(Tag::CONCEPT_NAME_CODE_SEQUENCE)
+            .push(concept);
+        file
+    }
+
+    /// A Grayscale Softcopy Presentation State instance carrying every
+    /// PRESENTATION directory key (ContentDescription is the Type 2 key).
+    fn presentation_instance(
+        patient_id: &str,
+        study: &str,
+        series: &str,
+        instance_uid: &str,
+    ) -> DicomFile {
+        let mut file = instance(
+            patient_id,
+            study,
+            series,
+            crate::uids::GRAYSCALE_SOFTCOPY_PRESENTATION_STATE_STORAGE,
+            instance_uid,
+        );
+        let ds = &mut file.dataset;
+        ds.insert_str(Tag::INSTANCE_NUMBER, Vr::Is, "3");
+        ds.insert_str(Tag::PRESENTATION_CREATION_DATE, Vr::Da, "20260101");
+        ds.insert_str(Tag::PRESENTATION_CREATION_TIME, Vr::Tm, "120000");
+        ds.insert_str(Tag::CONTENT_LABEL, Vr::Sh, "PRES");
+        file
     }
 
     #[test]
@@ -2246,6 +2607,11 @@ mod tests {
                 "{uid}"
             );
         }
+        assert_eq!(
+            StorageCategory::of_sop_class(crate::uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE),
+            StorageCategory::KeyObject,
+            "PS3.3 F.5.26 gives Key Object Selection its own record type"
+        );
         for uid in [
             uids::GRAYSCALE_SOFTCOPY_PRESENTATION_STATE_STORAGE,
             uids::VOLUME_RENDERING_VOLUMETRIC_PRESENTATION_STATE_STORAGE,
@@ -2390,25 +2756,10 @@ mod tests {
     #[test]
     fn storage_category_selects_the_leaf_record_type() {
         let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&sr_instance("P1", "1.2.3", "1.2.3.4", "9.9.9"), "SR1")
+            .unwrap();
         dir.add_file(
-            &instance(
-                "P1",
-                "1.2.3",
-                "1.2.3.4",
-                "1.2.840.10008.5.1.4.1.1.88.33",
-                "9.9.9",
-            ),
-            "SR1",
-        )
-        .unwrap();
-        dir.add_file(
-            &instance(
-                "P1",
-                "1.2.3",
-                "1.2.3.4",
-                "1.2.840.10008.5.1.4.1.1.11.2",
-                "8.8.8",
-            ),
+            &presentation_instance("P1", "1.2.3", "1.2.3.4", "8.8.8"),
             "GS1",
         )
         .unwrap();
@@ -2529,6 +2880,54 @@ mod tests {
         assert!(dataset.get::<u32>(tags::OFFSET_LAST_ROOT).unwrap() > 0);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn save_uses_a_sibling_temp_file_and_cleans_it_up_on_failure() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "radicom-dicomdir-atomic-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut directory = DicomDirectory::new("MYFS");
+        directory
+            .add_file(&instance("P1", "1.2.3", "1.2.4", CT, "1.2.5"), "IMG0001")
+            .unwrap();
+
+        // A successful save leaves only the destination, never its temp file.
+        let target = dir.join("DICOMDIR");
+        directory.save(&target).unwrap();
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["DICOMDIR"], "the temp file was renamed away");
+
+        // A failed rename (the destination is a directory) removes the temp
+        // file and leaves the destination in place.
+        let blocked = dir.join("BLOCKED");
+        std::fs::create_dir(&blocked).unwrap();
+        let error = directory
+            .save(&blocked)
+            .expect_err("renaming a file onto a directory fails");
+        assert!(error.to_string().contains("rename"), "{error}");
+        assert!(blocked.is_dir(), "the destination was not removed");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["BLOCKED", "DICOMDIR"],
+            "the failed save cleaned up its temp file"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3100,6 +3499,7 @@ mod tests {
             RecordType::Series,
             RecordType::Image,
             RecordType::SrDocument,
+            RecordType::KeyObject,
             RecordType::Presentation,
         ] {
             assert_eq!(RecordType::parse(kind.as_str()), kind);
@@ -3492,8 +3892,9 @@ mod tests {
 
     #[test]
     fn a_record_missing_its_type_1_key_is_an_error_not_invented() {
-        // PS3.3 F.5-1..F.5-4 Type 1 keys: the directory cannot invent PatientID,
-        // StudyDate/Time/ID, Modality, SeriesNumber or InstanceNumber.
+        // PS3.3 F.5.1-F.5.4 Tables F.5-1..F.5-4 Type 1 keys: the directory
+        // cannot invent PatientID, StudyDate/Time/ID, Modality, SeriesNumber
+        // or InstanceNumber.
         for (tag, name) in [
             (Tag::PATIENT_ID, "PatientID"),
             (Tag::STUDY_DATE, "StudyDate"),
@@ -3521,6 +3922,374 @@ mod tests {
         file.dataset.insert_str(Tag::STUDY_ID, Vr::Sh, "");
         let error = dir.add_file(&file, "A").expect_err("empty StudyID");
         assert!(error.to_string().contains("StudyID"), "{error}");
+    }
+
+    #[test]
+    fn absent_type_two_keys_are_written_zero_length_and_present_ones_copied() {
+        // PS3.3 F.5: a Type 2 key shall be present, with zero length when unknown.
+        let mut file = instance("P1", "1.2.3", "1.2.4", CT, "1.2.5");
+        file.dataset.remove(&Tag::PATIENT_NAME);
+        file.dataset.remove(&Tag::STUDY_DESCRIPTION);
+        file.dataset.remove(&Tag::ACCESSION_NUMBER);
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&file, "IMG0001").unwrap();
+        assert!(
+            dir.records()[0]
+                .dataset
+                .get_element(Tag::PATIENT_NAME)
+                .unwrap()
+                .is_empty(),
+            "PatientName is Type 2 in the PATIENT record"
+        );
+        assert!(
+            dir.records()[1]
+                .dataset
+                .get_element(Tag::STUDY_DESCRIPTION)
+                .unwrap()
+                .is_empty(),
+            "StudyDescription is Type 2 in the STUDY record"
+        );
+        assert!(
+            dir.records()[1]
+                .dataset
+                .get_element(Tag::ACCESSION_NUMBER)
+                .unwrap()
+                .is_empty(),
+            "AccessionNumber is Type 2 in the STUDY record"
+        );
+        // The zero-length Type 2 values survive a DICOMDIR round trip.
+        let bytes = dir.to_bytes().unwrap();
+        let reopened = DicomDirectory::from_bytes(&bytes).unwrap();
+        assert!(reopened.records()[0]
+            .dataset
+            .get_element(Tag::PATIENT_NAME)
+            .unwrap()
+            .is_empty());
+        assert!(reopened.records()[1]
+            .dataset
+            .get_element(Tag::STUDY_DESCRIPTION)
+            .unwrap()
+            .is_empty());
+        assert!(reopened.records()[1]
+            .dataset
+            .get_element(Tag::ACCESSION_NUMBER)
+            .unwrap()
+            .is_empty());
+
+        let mut file = instance("P1", "1.2.3", "1.2.4", CT, "1.2.5");
+        file.dataset
+            .insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^Jane");
+        file.dataset
+            .insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "Chest");
+        file.dataset
+            .insert_str(Tag::ACCESSION_NUMBER, Vr::Sh, "ACC1");
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&file, "IMG0001").unwrap();
+        assert_eq!(
+            dir.records()[0]
+                .dataset
+                .try_get_str(Tag::PATIENT_NAME)
+                .as_deref(),
+            Some("Doe^Jane")
+        );
+        assert_eq!(
+            dir.records()[1]
+                .dataset
+                .try_get_str(Tag::STUDY_DESCRIPTION)
+                .as_deref(),
+            Some("Chest")
+        );
+        assert_eq!(
+            dir.records()[1]
+                .dataset
+                .try_get_str(Tag::ACCESSION_NUMBER)
+                .as_deref(),
+            Some("ACC1")
+        );
+    }
+
+    #[test]
+    fn sr_records_require_and_copy_their_type_one_keys() {
+        // PS3.3 F.5.25 Table F.5-25.
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&sr_instance("P1", "1.2.3", "1.2.4", "1.2.5"), "SR0001")
+            .unwrap();
+        let leaf = dir.records().last().unwrap();
+        assert_eq!(leaf.record_type(), RecordType::SrDocument);
+        for (tag, name, expected) in [
+            (Tag::INSTANCE_NUMBER, "InstanceNumber", "7"),
+            (Tag::COMPLETION_FLAG, "CompletionFlag", "COMPLETE"),
+            (Tag::VERIFICATION_FLAG, "VerificationFlag", "UNVERIFIED"),
+            (Tag::CONTENT_DATE, "ContentDate", "20260101"),
+            (Tag::CONTENT_TIME, "ContentTime", "120000"),
+        ] {
+            assert_eq!(
+                leaf.dataset.try_get_str(tag).as_deref(),
+                Some(expected),
+                "{name} copied into the SR DOCUMENT record"
+            );
+        }
+        let concept = leaf
+            .dataset
+            .try_get_sequence(Tag::CONCEPT_NAME_CODE_SEQUENCE)
+            .expect("ConceptNameCodeSequence copied");
+        assert_eq!(
+            concept.items()[0].try_get_str(Tag::CODE_VALUE).as_deref(),
+            Some("12345")
+        );
+
+        for (tag, name) in [
+            (Tag::INSTANCE_NUMBER, "InstanceNumber"),
+            (Tag::COMPLETION_FLAG, "CompletionFlag"),
+            (Tag::VERIFICATION_FLAG, "VerificationFlag"),
+            (Tag::CONTENT_DATE, "ContentDate"),
+            (Tag::CONTENT_TIME, "ContentTime"),
+            (Tag::CONCEPT_NAME_CODE_SEQUENCE, "ConceptNameCodeSequence"),
+        ] {
+            let mut dir = DicomDirectory::new("MYFS");
+            let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+            file.dataset.remove(&tag);
+            let error = dir.add_file(&file, "SR0001").expect_err(name);
+            assert!(error.to_string().contains(name), "{name}: {error}");
+            assert!(
+                dir.records().is_empty(),
+                "missing {name} must not leave partial records"
+            );
+        }
+    }
+
+    #[test]
+    fn a_verified_sr_requires_and_copies_verification_datetime() {
+        // PS3.3 F.5.25: VerificationDateTime is Type 1C, required when
+        // VerificationFlag is VERIFIED.
+        let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        file.dataset
+            .insert_str(Tag::VERIFICATION_FLAG, Vr::Cs, "VERIFIED");
+        let mut dir = DicomDirectory::new("MYFS");
+        let error = dir
+            .add_file(&file, "SR0001")
+            .expect_err("VERIFIED requires VerificationDateTime");
+        assert!(
+            error.to_string().contains("VerificationDateTime"),
+            "{error}"
+        );
+        assert!(dir.records().is_empty());
+
+        file.dataset
+            .insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, "20260101120000");
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&file, "SR0001").unwrap();
+        let leaf = dir.records().last().unwrap();
+        assert_eq!(
+            leaf.dataset
+                .try_get_str(Tag::VERIFICATION_DATE_TIME)
+                .as_deref(),
+            Some("20260101120000")
+        );
+    }
+
+    #[test]
+    fn sr_content_sequence_keeps_only_has_concept_mod_items() {
+        // PS3.3 F.5.25: the record's ContentSequence carries all, and only, the
+        // root Content Items joined by HAS CONCEPT MOD.
+        let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        let mut modifier = Dataset::new();
+        modifier.insert_str(Tag::RELATIONSHIP_TYPE, Vr::Cs, "HAS CONCEPT MOD");
+        modifier.insert_str(Tag::VALUE_TYPE, Vr::Cs, "CODE");
+        let mut child = Dataset::new();
+        child.insert_str(Tag::RELATIONSHIP_TYPE, Vr::Cs, "CONTAINS");
+        child.insert_str(Tag::VALUE_TYPE, Vr::Cs, "TEXT");
+        let sequence = file.dataset.insert_sequence(Tag::CONTENT_SEQUENCE);
+        sequence.push(modifier);
+        sequence.push(child);
+
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&file, "SR0001").unwrap();
+        let leaf = dir.records().last().unwrap();
+        let copied = leaf
+            .dataset
+            .try_get_sequence(Tag::CONTENT_SEQUENCE)
+            .expect("ContentSequence copied when the root has modifiers");
+        assert_eq!(copied.items().len(), 1);
+        assert_eq!(
+            copied.items()[0]
+                .try_get_str(Tag::RELATIONSHIP_TYPE)
+                .as_deref(),
+            Some("HAS CONCEPT MOD")
+        );
+
+        // Without HAS CONCEPT MOD children the record carries no ContentSequence.
+        let file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&file, "SR0001").unwrap();
+        assert!(dir
+            .records()
+            .last()
+            .unwrap()
+            .dataset
+            .try_get_sequence(Tag::CONTENT_SEQUENCE)
+            .is_none());
+    }
+
+    #[test]
+    fn sr_concept_name_code_sequence_must_contain_exactly_one_item() {
+        let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        let mut extra = Dataset::new();
+        extra.insert_str(Tag::CODE_VALUE, Vr::Sh, "999");
+        file.dataset
+            .sequence_mut(Tag::CONCEPT_NAME_CODE_SEQUENCE)
+            .unwrap()
+            .push(extra);
+        let mut dir = DicomDirectory::new("MYFS");
+        let error = dir
+            .add_file(&file, "SR0001")
+            .expect_err("the key is a single-item sequence");
+        assert!(
+            error.to_string().contains("ConceptNameCodeSequence"),
+            "{error}"
+        );
+        assert!(dir.records().is_empty());
+    }
+
+    #[test]
+    fn key_object_selection_records_use_f5_26_keys() {
+        // PS3.3 F.5.26 Table F.5-26: KEY OBJECT DOC requires InstanceNumber,
+        // ContentDate, ContentTime and a single-item ConceptNameCodeSequence;
+        // CompletionFlag/VerificationFlag/VerificationDateTime are not its
+        // keys, and ContentSequence carries only the root HAS CONCEPT MOD items.
+        let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        file.dataset.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE,
+        );
+        file.dataset.remove(&Tag::COMPLETION_FLAG);
+        file.dataset.remove(&Tag::VERIFICATION_FLAG);
+        let mut modifier = Dataset::new();
+        modifier.insert_str(Tag::RELATIONSHIP_TYPE, Vr::Cs, "HAS CONCEPT MOD");
+        modifier.insert_str(Tag::VALUE_TYPE, Vr::Cs, "CODE");
+        let mut child = Dataset::new();
+        child.insert_str(Tag::RELATIONSHIP_TYPE, Vr::Cs, "CONTAINS");
+        child.insert_str(Tag::VALUE_TYPE, Vr::Cs, "TEXT");
+        {
+            let sequence = file.dataset.insert_sequence(Tag::CONTENT_SEQUENCE);
+            sequence.push(modifier);
+            sequence.push(child);
+        }
+
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&file, "KO0001").unwrap();
+        let leaf = dir.records().last().unwrap();
+        assert_eq!(leaf.record_type(), RecordType::KeyObject);
+        assert_eq!(leaf.record_type().as_str(), "KEY OBJECT DOC");
+        assert_eq!(
+            leaf.dataset.try_get_str(Tag::INSTANCE_NUMBER).as_deref(),
+            Some("7")
+        );
+        assert_eq!(
+            leaf.dataset.try_get_str(Tag::CONTENT_DATE).as_deref(),
+            Some("20260101")
+        );
+        assert_eq!(
+            leaf.dataset.try_get_str(Tag::CONTENT_TIME).as_deref(),
+            Some("120000")
+        );
+        assert!(leaf.dataset.item(&Tag::COMPLETION_FLAG).is_none());
+        let copied = leaf
+            .dataset
+            .try_get_sequence(Tag::CONTENT_SEQUENCE)
+            .expect("root HAS CONCEPT MOD items copied");
+        assert_eq!(copied.items().len(), 1);
+        assert_eq!(
+            copied.items()[0]
+                .try_get_str(Tag::RELATIONSHIP_TYPE)
+                .as_deref(),
+            Some("HAS CONCEPT MOD")
+        );
+
+        for (tag, name) in [
+            (Tag::INSTANCE_NUMBER, "InstanceNumber"),
+            (Tag::CONTENT_DATE, "ContentDate"),
+            (Tag::CONTENT_TIME, "ContentTime"),
+            (Tag::CONCEPT_NAME_CODE_SEQUENCE, "ConceptNameCodeSequence"),
+        ] {
+            let mut dir = DicomDirectory::new("MYFS");
+            let mut file = sr_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+            file.dataset.insert_str(
+                Tag::SOP_CLASS_UID,
+                Vr::Ui,
+                crate::uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE,
+            );
+            file.dataset.remove(&tag);
+            let error = dir.add_file(&file, "KO0001").expect_err(name);
+            assert!(error.to_string().contains(name), "{name}: {error}");
+            assert!(dir.records().is_empty(), "missing {name} leaves no records");
+        }
+    }
+
+    #[test]
+    fn presentation_records_require_type_one_keys_and_write_type_two_keys() {
+        // PS3.3 F.5.23 Table F.5-23, Content Identification Macro Table 10-12.
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(
+            &presentation_instance("P1", "1.2.3", "1.2.4", "1.2.5"),
+            "PR0001",
+        )
+        .unwrap();
+        let leaf = dir.records().last().unwrap();
+        assert_eq!(leaf.record_type(), RecordType::Presentation);
+        for (tag, expected) in [
+            (Tag::PRESENTATION_CREATION_DATE, "20260101"),
+            (Tag::PRESENTATION_CREATION_TIME, "120000"),
+            (Tag::INSTANCE_NUMBER, "3"),
+            (Tag::CONTENT_LABEL, "PRES"),
+        ] {
+            assert_eq!(
+                leaf.dataset.try_get_str(tag).as_deref(),
+                Some(expected),
+                "Type 1 key copied into the PRESENTATION record"
+            );
+        }
+        assert!(
+            leaf.dataset
+                .get_element(Tag::CONTENT_DESCRIPTION)
+                .unwrap()
+                .is_empty(),
+            "ContentDescription is Type 2 and must be present zero-length"
+        );
+
+        // A present Type 2 value is copied.
+        let mut file = presentation_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        file.dataset
+            .insert_str(Tag::CONTENT_DESCRIPTION, Vr::Lo, "Softcopy presentation");
+        let mut dir = DicomDirectory::new("MYFS");
+        dir.add_file(&file, "PR0001").unwrap();
+        assert_eq!(
+            dir.records()
+                .last()
+                .unwrap()
+                .dataset
+                .try_get_str(Tag::CONTENT_DESCRIPTION)
+                .as_deref(),
+            Some("Softcopy presentation")
+        );
+
+        for (tag, name) in [
+            (Tag::PRESENTATION_CREATION_DATE, "PresentationCreationDate"),
+            (Tag::PRESENTATION_CREATION_TIME, "PresentationCreationTime"),
+            (Tag::INSTANCE_NUMBER, "InstanceNumber"),
+            (Tag::CONTENT_LABEL, "ContentLabel"),
+        ] {
+            let mut dir = DicomDirectory::new("MYFS");
+            let mut file = presentation_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+            file.dataset.remove(&tag);
+            let error = dir.add_file(&file, "PR0001").expect_err(name);
+            assert!(error.to_string().contains(name), "{name}: {error}");
+            assert!(
+                dir.records().is_empty(),
+                "missing {name} must not leave partial records"
+            );
+        }
     }
 
     #[test]
@@ -3607,5 +4376,47 @@ mod tests {
             "the inherited charset still decodes the name"
         );
         assert_eq!(reopened.roots(), [0], "the tree still stitches");
+    }
+
+    #[test]
+    fn record_elements_with_sv_and_uv_long_length_headers_keep_offsets_valid() {
+        // PS3.5 Table 7.1-1: SV/UV use the reserved + 4-byte length form, like
+        // OV/UN and the other long VRs. Missing them from the layout scan made
+        // a directory with such a record fail to re-save with a layout error.
+        for vr in [Vr::Sv, Vr::Uv, Vr::Ov, Vr::Un] {
+            let mut dir = DicomDirectory::new("MYFS");
+            dir.add_file(&instance("P1", "1.2.3", "1.2.4", CT, "1.2.5"), "IMG0001")
+                .unwrap();
+            dir.to_bytes().unwrap();
+            let mut ds = dir.file().dataset.clone();
+            let mut items = ds
+                .try_get_sequence(tags::DIR_RECORD_SEQUENCE)
+                .unwrap()
+                .items()
+                .to_vec();
+            items[0].insert_or_update(crate::model::item::DicomItem::Element(
+                crate::model::element::DicomElement::new_bytes(
+                    Tag::new(0x0008, 0x0428),
+                    vr,
+                    std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(vec![1u8; 8])),
+                ),
+            ));
+            ds.remove(&tags::DIR_RECORD_SEQUENCE);
+            {
+                let seq = ds.insert_sequence(tags::DIR_RECORD_SEQUENCE);
+                for item in items {
+                    seq.push(item);
+                }
+            }
+            let mut file = DicomFile::from_dataset(ds);
+            file.file_meta = dir.file().file_meta.clone();
+            file.format = FileFormat::Dicom3;
+            let bytes = file.to_bytes(&WriteOptions::default()).unwrap();
+            let mut reopened = DicomDirectory::from_bytes(&bytes).unwrap();
+            assert_eq!(reopened.records().len(), 4, "{vr:?}");
+            reopened
+                .to_bytes()
+                .unwrap_or_else(|e| panic!("{vr:?}: {e}"));
+        }
     }
 }

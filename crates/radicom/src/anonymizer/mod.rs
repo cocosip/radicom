@@ -6,6 +6,16 @@
 //! `ReplacedUIDs`), so the same old UID maps to the same new one across every
 //! dataset and file anonymized by that instance; a file's media-storage SOP
 //! instance UID is kept in sync with the dataset's SOP instance UID.
+//!
+//! # Option C (Clean) semantics
+//!
+//! The PS3.15 *C* action (Clean Descriptors, Clean Structured Content, Clean
+//! Graphics) is implemented conservatively, matching fo-dicom's `BlankItem`:
+//! a scalar is blanked to a VR-appropriate dummy/zero-length value, a sequence
+//! is emptied, and a UID is replaced. It does **not** perform semantic cleaning
+//! that keeps the original content — no meaningful text, structure or graphics
+//! survive. The `Clean*` options therefore do not weaken privacy compared with
+//! removal/blanking.
 
 use crate::anonymizer::profile::{Action, SecurityProfile};
 use crate::error::{DataError, Error};
@@ -126,7 +136,12 @@ impl Anonymizer {
     /// not add the Basic Profile baseline, so if the caller selected no baseline
     /// column nothing removed the patient identity and the declarations stay
     /// unwritten. Only the Basic Profile column makes that claim true.
+    ///
+    /// Enabling both [`AnonOption::RetainLongFullDates`] and
+    /// [`AnonOption::RetainLongModifDates`] is a typed [`Error::Data`]: PS3.15
+    /// E.3.6 makes the two options mutually exclusive.
     pub fn anonymize_in_place(&self, dataset: &mut Dataset) -> Result<(), Error> {
+        self.validate_options()?;
         if self.options.is_empty() {
             return Ok(());
         }
@@ -135,6 +150,23 @@ impl Anonymizer {
         // (`replaced_uids_arc`) still aliases it; then it detaches a fresh map,
         // so a held snapshot never shows later replacements.
         self.walk(dataset, Arc::make_mut(&mut replaced), 0)?;
+        // PS3.15 E.3.6: the longitudinal temporal information option in effect
+        // must be declared. Full Dates keeps dates untouched, Modified Dates
+        // shifts them in `blank`; the declaration is written whenever the
+        // option is in effect so an options-only run is still honest.
+        if self.options.contains(AnonOption::RetainLongFullDates) {
+            dataset.insert_str(
+                Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED,
+                Vr::Cs,
+                "UNMODIFIED",
+            );
+        } else if self.options.contains(AnonOption::RetainLongModifDates) {
+            dataset.insert_str(
+                Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED,
+                Vr::Cs,
+                "MODIFIED",
+            );
+        }
         if !self.options.contains(AnonOption::BasicProfile) {
             return Ok(());
         }
@@ -147,6 +179,19 @@ impl Anonymizer {
             Vr::Lo,
             "RADICOM Basic Profile",
         );
+        Ok(())
+    }
+
+    /// PS3.15 E.3.6: Full Dates and Modified Dates are mutually exclusive.
+    /// Reject a set enabling both instead of letting one CSV column win.
+    fn validate_options(&self) -> Result<(), Error> {
+        if self.options.contains(AnonOption::RetainLongFullDates)
+            && self.options.contains(AnonOption::RetainLongModifDates)
+        {
+            return Err(Error::Data(DataError::Other {
+                message: "RetainLongFullDates and RetainLongModifDates are mutually exclusive (PS3.15 E.3.6)".into(),
+            }));
+        }
         Ok(())
     }
 
@@ -232,9 +277,10 @@ impl Anonymizer {
             let action = self.profile.action_for_tag_options(&tag, self.options);
 
             // sequences, exactly like fo-dicom `AnonymizeInPlace`: recurse only
-            // for a null or K action (K means "cleaned for sequences"); D/Z/U/C
-            // replace the whole sequence with an empty one (`BlankItem`), and X
-            // removes it. Recursing a D sequence (e.g. ContentSequence) would
+            // for a null or K action; D/Z/U/C replace the whole sequence with
+            // an empty one (`BlankItem` — C is conservative removal, not
+            // semantic cleaning), and X removes it. Recursing a D sequence
+            // (e.g. ContentSequence) would
             // keep the children the profile means to delete — an SR free-text
             // PHI leak. The sequence is moved out and back rather than cloned,
             // so only the traversal is paid for.
@@ -1180,14 +1226,15 @@ mod tests {
         assert_eq!(
             ds.try_get_str(Tag::new(0x5011, 0x1234)).as_deref(),
             Some("ANONYMOUS"),
-            "a CleanGraph-tagged private element is cleaned, not left intact"
+            "a CleanGraph-tagged private element is conservatively blanked, not left intact"
         );
     }
 
     #[test]
     fn modified_dates_shift_consistently_instead_of_blanking() {
         // PS3.15 E.3.6: RetainLongModifDates must move a date by a constant offset
-        // so intervals survive. The old Clean path wrote 19000101, destroying them.
+        // so intervals survive. The old non-shifting blank path wrote 19000101,
+        // destroying them.
         let options =
             AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::RetainLongModifDates);
         let anon = Anonymizer::with_profile(SecurityProfile::basic(), options);
@@ -1203,6 +1250,13 @@ mod tests {
         let late_date = late.try_get_str(Tag::STUDY_DATE).unwrap();
         assert_ne!(early_date, "20240101", "the date is modified");
         assert_ne!(late_date, "20240301", "the date is modified");
+        assert_eq!(
+            early
+                .try_get_str(Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED)
+                .as_deref(),
+            Some("MODIFIED"),
+            "PS3.15 E.3.6: modified dates are declared"
+        );
         assert_eq!(
             test_day_number(&late_date) - test_day_number(&early_date),
             60,
@@ -1576,7 +1630,7 @@ mod tests {
         assert_eq!(
             ds.try_get_str(Tag::STUDY_DESCRIPTION).as_deref(),
             Some("ANONYMOUS"),
-            "CleanDesc cleans StudyDescription"
+            "CleanDesc conservatively blanks StudyDescription to the dummy"
         );
         assert_eq!(
             ds.try_get_str(Tag::PATIENT_NAME).as_deref(),
@@ -1600,6 +1654,178 @@ mod tests {
         assert!(
             ds.try_get_str(Tag::STUDY_DESCRIPTION).is_none(),
             "the Basic column removes StudyDescription"
+        );
+    }
+
+    #[test]
+    fn full_dates_are_kept_and_declared_unmodified() {
+        // PS3.15 E.3.6: With Full Dates (CSV column 6 = K) dates and times are
+        // retained and (0028,0303) is added as UNMODIFIED.
+        let options =
+            AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::RetainLongFullDates);
+        let anon = Anonymizer::with_profile(SecurityProfile::basic(), options);
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^John");
+        ds.insert_str(Tag::STUDY_DATE, Vr::Da, "20240101");
+        ds.insert_str(Tag::STUDY_TIME, Vr::Tm, "120000.500000");
+        ds.insert_str(
+            Tag::ACQUISITION_DATE_TIME,
+            Vr::Dt,
+            "20240101120000.123456-0500",
+        );
+        anon.anonymize_in_place(&mut ds).unwrap();
+
+        assert_eq!(
+            ds.try_get_str(Tag::STUDY_DATE).as_deref(),
+            Some("20240101"),
+            "Full Dates keeps dates"
+        );
+        assert_eq!(
+            ds.try_get_str(Tag::STUDY_TIME).as_deref(),
+            Some("120000.500000")
+        );
+        assert_eq!(
+            ds.try_get_str(Tag::ACQUISITION_DATE_TIME).as_deref(),
+            Some("20240101120000.123456-0500")
+        );
+        assert_eq!(
+            ds.try_get_str(Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED)
+                .as_deref(),
+            Some("UNMODIFIED"),
+            "PS3.15 E.3.6: full dates are declared UNMODIFIED"
+        );
+        assert_eq!(
+            ds.try_get_str(Tag::PATIENT_NAME).as_deref(),
+            Some(""),
+            "the Basic Profile still runs alongside the option"
+        );
+    }
+
+    #[test]
+    fn modified_dates_are_declared_modified_in_a_file() {
+        // The file variant calls the dataset variant, so it gets the same
+        // (0028,0303)=MODIFIED declaration.
+        let options =
+            AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::RetainLongModifDates);
+        let anon = Anonymizer::with_profile(SecurityProfile::basic(), options);
+        let mut file = DicomFile::from_dataset(dataset());
+        file.dataset.insert_str(Tag::STUDY_DATE, Vr::Da, "20240101");
+        anon.anonymize_file_in_place(&mut file).unwrap();
+        assert_ne!(
+            file.dataset.try_get_str(Tag::STUDY_DATE).as_deref(),
+            Some("20240101"),
+            "Modified Dates shifts the date"
+        );
+        assert_eq!(
+            file.dataset
+                .try_get_str(Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED)
+                .as_deref(),
+            Some("MODIFIED")
+        );
+
+        // An options-only run still declares honestly: the option is in effect
+        // and the date really was shifted.
+        let mut only = Dataset::new();
+        only.insert_str(Tag::STUDY_DATE, Vr::Da, "20240101");
+        Anonymizer::with_options(AnonOptions::bit(AnonOption::RetainLongModifDates))
+            .anonymize_in_place(&mut only)
+            .unwrap();
+        assert_ne!(
+            only.try_get_str(Tag::STUDY_DATE).as_deref(),
+            Some("20240101")
+        );
+        assert_eq!(
+            only.try_get_str(Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED)
+                .as_deref(),
+            Some("MODIFIED")
+        );
+        assert!(
+            only.item(&Tag::PATIENT_IDENTITY_REMOVED).is_none(),
+            "the options-only run does not claim the identity was removed"
+        );
+    }
+
+    #[test]
+    fn mutually_exclusive_date_options_are_rejected() {
+        // PS3.15 E.3.6: the Full Dates and Modified Dates options are mutually
+        // exclusive; a set enabling both is a typed error, not a silent pick.
+        let options = AnonOptions::BASIC_PROFILE
+            | AnonOptions::bit(AnonOption::RetainLongFullDates)
+            | AnonOptions::bit(AnonOption::RetainLongModifDates);
+        let anon = Anonymizer::with_profile(SecurityProfile::basic(), options);
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^John");
+        ds.insert_str(Tag::STUDY_DATE, Vr::Da, "20240101");
+
+        let error = anon.anonymize_in_place(&mut ds).unwrap_err();
+        assert!(
+            matches!(&error, Error::Data(_)),
+            "typed error, got {error:?}"
+        );
+        assert!(error.to_string().contains("mutually exclusive"), "{error}");
+        assert_eq!(
+            ds.try_get_str(Tag::PATIENT_NAME).as_deref(),
+            Some("Doe^John"),
+            "the dataset is untouched when the options are rejected"
+        );
+        assert_eq!(ds.try_get_str(Tag::STUDY_DATE).as_deref(), Some("20240101"));
+        assert!(ds
+            .item(&Tag::LONGITUDINAL_TEMPORAL_INFORMATION_MODIFIED)
+            .is_none());
+
+        // The file variant rejects before touching the dataset or file meta.
+        let mut file = DicomFile::from_dataset(ds.clone());
+        file.file_meta
+            .insert_str(Tag::SOURCE_APPLICATION_ENTITY_TITLE, Vr::Ae, "SCU");
+        let error = anon.anonymize_file_in_place(&mut file).unwrap_err();
+        assert!(matches!(&error, Error::Data(_)));
+        assert_eq!(
+            file.file_meta
+                .try_get_str(Tag::SOURCE_APPLICATION_ENTITY_TITLE)
+                .as_deref(),
+            Some("SCU")
+        );
+        assert_eq!(
+            file.dataset.try_get_str(Tag::PATIENT_NAME).as_deref(),
+            Some("Doe^John")
+        );
+        // The cloning variants propagate the same error.
+        assert!(anon.anonymize(&ds).is_err());
+        assert!(anon.anonymize_file(&file).is_err());
+    }
+
+    #[test]
+    fn clean_options_are_conservative_blanking_not_semantic_cleaning() {
+        // M5: C is conservative removal/blanking (fo-dicom parity). The Clean*
+        // options must not preserve the original descriptive content.
+        let options = AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::CleanDesc);
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::STUDY_DESCRIPTION, Vr::Lo, "Chest CT of Jane Doe");
+        Anonymizer::with_profile(SecurityProfile::basic(), options)
+            .anonymize_in_place(&mut ds)
+            .unwrap();
+        assert_eq!(
+            ds.try_get_str(Tag::STUDY_DESCRIPTION).as_deref(),
+            Some("ANONYMOUS"),
+            "CleanDesc blanks the description instead of semantically cleaning it"
+        );
+
+        // CleanStructdCont: C on ContentSequence empties it, exactly like D.
+        let options = AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::CleanStructdCont);
+        let mut ds = Dataset::new();
+        let mut item = Dataset::new();
+        item.insert_str(Tag::VALUE_TYPE, Vr::Cs, "TEXT");
+        item.insert_str(Tag::TEXT_VALUE, Vr::Ut, "Jane Doe was seen");
+        ds.insert_sequence(Tag::CONTENT_SEQUENCE).push(item);
+        Anonymizer::with_profile(SecurityProfile::basic(), options)
+            .anonymize_in_place(&mut ds)
+            .unwrap();
+        let content = ds
+            .try_get_sequence(Tag::CONTENT_SEQUENCE)
+            .expect("the sequence stays");
+        assert!(
+            content.items().is_empty(),
+            "C empties the structured-content sequence; nothing is preserved"
         );
     }
 }

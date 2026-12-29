@@ -167,7 +167,11 @@ macro_rules! pixel_read_methods {
         pub fn number_of_frames(&self) -> u32 {
             self.dataset
                 .try_get_str_ref(NUMBER_OF_FRAMES)
-                .and_then(|s| s.trim().parse().ok())
+                .and_then(|s| {
+                    s.trim_matches(|c: char| c.is_whitespace() || c == '\0')
+                        .parse()
+                        .ok()
+                })
                 .unwrap_or(1)
                 .max(1)
         }
@@ -747,6 +751,11 @@ impl<'a> PixelData<'a> {
             PixelDataKind::Encapsulated
         } else if matches!(bits, 16 | 32 | 64) {
             PixelDataKind::OtherWord
+        } else if !syntax.is_explicit_vr() {
+            // PS3.5 §8.2: native Pixel Data is OB only when the transfer syntax
+            // carries an explicit VR and Bits Allocated <= 8. Under Implicit VR
+            // the element must be OW even for 8-bit samples.
+            PixelDataKind::OtherWord
         } else {
             PixelDataKind::OtherByte
         };
@@ -918,6 +927,11 @@ impl<'a> PixelData<'a> {
     /// byte with its neighbours. Only that shared boundary byte is rebuilt; the
     /// frames already stored stay zero-copy parts of the composite value.
     fn append_native_bits(&mut self, src: &[u8], index: u32, vr: Vr) -> Result<(), Error> {
+        // The SOP class decides whether bit 0 of a byte is the first or the
+        // eighth sample (fo-dicom reverses Multi-frame Single Bit Secondary
+        // Capture). Reading uses the same rule in `native_frame`; writing must
+        // agree with it or frames are corrupted on append/transcode.
+        let msb_first = is_multi_frame_single_bit(self.dataset);
         let frame_bits = (self.width() as usize)
             .checked_mul(self.height() as usize)
             .and_then(|pixels| pixels.checked_mul(self.samples_per_pixel() as usize))
@@ -962,10 +976,19 @@ impl<'a> PixelData<'a> {
             let mut merged = vec![0u8; merged_len];
             merged[0] = boundary;
             for bit_index in 0..frame_bits {
-                let bit = (src.get(bit_index / 8).copied().unwrap_or(0) >> (bit_index % 8)) & 1;
+                let byte = src.get(bit_index / 8).copied().unwrap_or(0);
+                let bit = if msb_first {
+                    (byte >> (7 - (bit_index % 8))) & 1
+                } else {
+                    (byte >> (bit_index % 8)) & 1
+                };
                 if bit == 1 {
                     let position = shift + bit_index;
-                    merged[position / 8] |= 1u8 << (position % 8);
+                    if msb_first {
+                        merged[position / 8] |= 1u8 << (7 - (position % 8));
+                    } else {
+                        merged[position / 8] |= 1u8 << (position % 8);
+                    }
                 }
             }
             parts.push(Arc::new(MemoryBuffer::from(merged)));
@@ -2554,6 +2577,7 @@ mod tests {
 #[cfg(test)]
 mod review_fix_tests {
     use super::*;
+    use crate::model::transfer_syntax::syntaxes;
 
     /// REGRESSION: after `clear()` the pixel element is present but empty;
     /// `stored_frame_count` must report 0 frames, so the first `add_frame`
@@ -2590,5 +2614,79 @@ mod review_fix_tests {
             ds.item(&PIXEL_DATA),
             Some(crate::model::item::DicomItem::Fragments(_))
         ));
+    }
+
+    /// Multi-frame Single Bit Secondary Capture is MSB-first. Appending frames
+    /// and reading them back must agree on that order (it was LSB-first on
+    /// write while the reader was MSB-first, corrupting frames on transcode).
+    #[test]
+    fn multi_frame_single_bit_append_round_trips_msb_first_frames() {
+        let mut ds = Dataset::new();
+        ds.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::MULTI_FRAME_SINGLE_BIT_SECONDARY_CAPTURE_IMAGE_STORAGE,
+        );
+        ds.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3.4.5");
+        ds.insert_value(Tag::ROWS, 1u16);
+        ds.insert_value(Tag::COLUMNS, 4u16);
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        ds.insert_value(Tag::BITS_ALLOCATED, 1u16);
+        ds.insert_value(Tag::BITS_STORED, 1u16);
+        ds.insert_value(Tag::HIGH_BIT, 0u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        ds.set_transfer_syntax(syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone());
+        {
+            let mut pixel = PixelData::create_new(&mut ds).unwrap();
+            pixel.add_frame([0b1010_0000u8]).unwrap();
+            pixel.add_frame([0b1100_0000u8]).unwrap();
+            pixel.add_frame([0b0110_0000u8]).unwrap();
+        }
+        let stored = ds
+            .get_element(Tag::PIXEL_DATA)
+            .unwrap()
+            .value()
+            .as_buffer()
+            .unwrap()
+            .data()
+            .unwrap()
+            .to_vec();
+        assert_eq!(stored, vec![0b1010_1100, 0b0110_0000]);
+        let pixel = PixelDataRef::from_dataset(&ds).unwrap();
+        let frames: Vec<Vec<u8>> = (0..3)
+            .map(|index| pixel.get_frame(index).unwrap().data().unwrap().to_vec())
+            .collect();
+        assert_eq!(
+            frames,
+            vec![
+                vec![0b1010_0000u8],
+                vec![0b1100_0000u8],
+                vec![0b0110_0000u8]
+            ]
+        );
+    }
+
+    /// PS3.5 §8.2: native Pixel Data in an Implicit VR syntax must be OW even
+    /// when Bits Allocated is 8; OB is only available with an explicit VR.
+    #[test]
+    fn implicit_vr_8_bit_pixel_data_is_created_as_ow() {
+        for (syntax, expected) in [
+            (syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone(), Vr::Ow),
+            (syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(), Vr::Ob),
+        ] {
+            let mut ds = Dataset::new();
+            ds.insert_value(Tag::ROWS, 1u16);
+            ds.insert_value(Tag::COLUMNS, 2u16);
+            ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+            ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
+            ds.insert_value(Tag::BITS_STORED, 8u16);
+            ds.insert_value(Tag::HIGH_BIT, 7u16);
+            ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+            ds.set_transfer_syntax(syntax);
+            let mut pixel = PixelData::create_new(&mut ds).unwrap();
+            pixel.add_frame([1u8, 2]).unwrap();
+            assert_eq!(ds.item(&PIXEL_DATA).unwrap().vr(), expected);
+        }
     }
 }

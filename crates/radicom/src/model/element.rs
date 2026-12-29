@@ -1295,6 +1295,16 @@ pub trait IntoElement {
     }
     /// Builds the element for `tag` with the already-chosen `vr`.
     fn into_element(self, tag: Tag, vr: Vr) -> DicomElement;
+
+    /// Fallible variant of [`Self::into_element`] used by the validated insert
+    /// channels. Integer implementations reject values that do not fit the
+    /// chosen binary VR instead of silently wrapping them.
+    fn try_into_element(self, tag: Tag, vr: Vr) -> Result<DicomElement, Error>
+    where
+        Self: Sized,
+    {
+        Ok(self.into_element(tag, vr))
+    }
 }
 
 fn join_multi(parts: &[String]) -> String {
@@ -1363,6 +1373,33 @@ macro_rules! impl_into_int_string {
             }
             fn is_negative_integer(&self) -> bool {
                 (*self as i128) < 0
+            }
+            fn try_into_element(self, tag: Tag, vr: Vr) -> Result<DicomElement, Error> {
+                let value = self as i128;
+                let fits = match vr {
+                    Vr::Ss => (i128::from(i16::MIN)..=i128::from(i16::MAX)).contains(&value),
+                    Vr::Us => (0..=i128::from(u16::MAX)).contains(&value),
+                    Vr::Sl => (i128::from(i32::MIN)..=i128::from(i32::MAX)).contains(&value),
+                    Vr::Ul => (0..=i128::from(u32::MAX)).contains(&value),
+                    Vr::Sv => (i128::from(i64::MIN)..=i128::from(i64::MAX)).contains(&value),
+                    Vr::Uv => (0..=i128::from(u64::MAX)).contains(&value),
+                    // Word/long/very-long binary VRs hold raw words; accept
+                    // both signed and unsigned representations of that width.
+                    Vr::Ow => (i128::from(i16::MIN)..=i128::from(u16::MAX)).contains(&value),
+                    Vr::Ol => (i128::from(i32::MIN)..=i128::from(u32::MAX)).contains(&value),
+                    Vr::Ov => (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(&value),
+                    _ => true,
+                };
+                if !fits {
+                    return Err(Error::Data(DataError::Other {
+                        message: format!(
+                            "integer value {value} does not fit VR {} for tag {}",
+                            vr.code(),
+                            tag
+                        ),
+                    }));
+                }
+                Ok(self.into_element(tag, vr))
             }
             fn into_element(self, tag: Tag, vr: Vr) -> DicomElement {
                 match vr {

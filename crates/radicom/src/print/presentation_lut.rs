@@ -2,38 +2,42 @@
 //!
 //! The Print Presentation LUT Module lets a Film Box carry either a
 //! Presentation LUT Sequence `(2050,0010)` (a descriptor `(0028,3002)` plus data
-//! `(0028,3006)`) or a Presentation LUT Shape `(2050,0020)` whose value is
-//! `IDENTITY`, `LIN OD` or `INVERSE`.
+//! `(0028,3006)`) or a Presentation LUT Shape `(2050,0020)`. PS3.3 C.11.4
+//! defines only two hardcopy print values for the shape: `IDENTITY` and
+//! `LIN OD`; `INVERSE` is a softcopy value (C.11.6) and is rejected here.
 //!
 //! This module models and validates both; it does not render. `print::render`
-//! applies the shape (`IDENTITY` unchanged, `INVERSE` inverted) and, when a
-//! sequence is present, maps each output byte through the table. `LIN OD` is
-//! modelled and validated but not applied (it needs the printer's optical-density
-//! response, which this renderer does not have).
+//! applies `IDENTITY` unchanged and, when a sequence is present, maps each
+//! output byte through the table. `LIN OD` is modelled and validated but not
+//! applied (it needs the printer's optical-density response, which this
+//! renderer does not have).
 
 use crate::error::{DataError, Error};
 use crate::model::dataset::Dataset;
 use crate::model::item::DicomItem;
 use crate::model::tag::Tag;
 
-/// Presentation LUT Shape `(2050,0020)` values (PS3.3 C.11.4).
+/// Print Presentation LUT Shape `(2050,0020)` values (PS3.3 C.11.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresentationLutShape {
     /// `IDENTITY`: values are used unchanged.
     Identity,
     /// `LIN OD`: linear optical density (film response).
     LinOd,
-    /// `INVERSE`: values are inverted before display.
-    Inverse,
 }
 
 impl PresentationLutShape {
     /// Parses the CS value; trims and uppercases, rejects anything else.
+    ///
+    /// `INVERSE` is not a hardcopy print value (PS3.3 C.11.4 enumerates only
+    /// `IDENTITY` and `LIN OD`), so it is rejected with a typed error.
     pub fn parse(text: &str) -> Result<Self, Error> {
         match text.trim().to_ascii_uppercase().as_str() {
             "IDENTITY" => Ok(PresentationLutShape::Identity),
             "LIN OD" => Ok(PresentationLutShape::LinOd),
-            "INVERSE" => Ok(PresentationLutShape::Inverse),
+            "INVERSE" => Err(data_error(
+                "Presentation LUT Shape \"INVERSE\" is not a print value (PS3.3 C.11.4 allows IDENTITY and LIN OD; INVERSE is softcopy C.11.6)",
+            )),
             other => Err(data_error(format!(
                 "unknown Presentation LUT Shape \"{other}\""
             ))),
@@ -45,7 +49,6 @@ impl PresentationLutShape {
         match self {
             PresentationLutShape::Identity => "IDENTITY",
             PresentationLutShape::LinOd => "LIN OD",
-            PresentationLutShape::Inverse => "INVERSE",
         }
     }
 }
@@ -280,11 +283,10 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn each_presentation_lut_shape_parses_from_a_film_box() {
+    fn hardcopy_presentation_lut_shapes_parse_from_a_film_box() {
         for (text, expected) in [
             ("IDENTITY", PresentationLutShape::Identity),
             ("LIN OD", PresentationLutShape::LinOd),
-            ("INVERSE", PresentationLutShape::Inverse),
         ] {
             let mut film = Dataset::new();
             film.insert_str(Tag::PRESENTATION_LUT_SHAPE, Vr::Cs, text);
@@ -294,6 +296,17 @@ mod tests {
         }
         // canonical spelling round-trips, and an unknown value is an error
         assert_eq!(PresentationLutShape::LinOd.as_str(), "LIN OD");
+        assert_eq!(PresentationLutShape::Identity.as_str(), "IDENTITY");
+
+        // PS3.3 C.11.4 enumerates only IDENTITY and LIN OD for print; INVERSE
+        // is the softcopy shape (C.11.6) and must not be accepted here.
+        let mut inverse = Dataset::new();
+        inverse.insert_str(Tag::PRESENTATION_LUT_SHAPE, Vr::Cs, "INVERSE");
+        let error = FilmBox::from_dataset(inverse)
+            .presentation_lut()
+            .expect_err("INVERSE is not a print LUT shape");
+        assert!(error.to_string().contains("INVERSE"), "{error}");
+
         let mut bad = Dataset::new();
         bad.insert_str(Tag::PRESENTATION_LUT_SHAPE, Vr::Cs, "NOPE");
         assert!(FilmBox::from_dataset(bad).presentation_lut().is_err());

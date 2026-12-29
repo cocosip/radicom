@@ -53,6 +53,20 @@ pub mod tags {
     pub const REFERENCED_SOP_CLASS_UID: Tag = Tag::REFERENCED_SOP_CLASS_UID;
     /// (0008,1155) ReferencedSOPInstanceUID.
     pub const REFERENCED_SOP_INSTANCE_UID: Tag = Tag::REFERENCED_SOP_INSTANCE_UID;
+    /// (0008,1160) Referenced Frame Number (IS, 1-n) of an image reference.
+    pub const REFERENCED_FRAME_NUMBER: Tag = Tag::REFERENCED_FRAME_NUMBER;
+    /// (0062,000B) Referenced Segment Number (US, 1-n) of an image reference.
+    pub const REFERENCED_SEGMENT_NUMBER: Tag = Tag::REFERENCED_SEGMENT_NUMBER;
+    /// (0048,0301) Pixel Origin Interpretation (CS, FRAME/VOLUME) of SCOORD.
+    pub const PIXEL_ORIGIN_INTERPRETATION: Tag = Tag::PIXEL_ORIGIN_INTERPRETATION;
+    /// (0040,A801) Tabulated Values Sequence of a TABLE content item.
+    pub const TABULATED_VALUES_SEQUENCE: Tag = Tag::TABULATED_VALUES_SEQUENCE;
+    /// (0040,A802) Number of Table Rows (UL) of a TABLE content item.
+    pub const NUMBER_OF_TABLE_ROWS: Tag = Tag::NUMBER_OF_TABLE_ROWS;
+    /// (0040,A803) Number of Table Columns (UL) of a TABLE content item.
+    pub const NUMBER_OF_TABLE_COLUMNS: Tag = Tag::NUMBER_OF_TABLE_COLUMNS;
+    /// (0040,A808) Cell Values Sequence of a TABLE content item.
+    pub const CELL_VALUES_SEQUENCE: Tag = Tag::CELL_VALUES_SEQUENCE;
     /// (0040,A050) ContinuityOfContent of a CONTAINER item.
     pub const CONTINUITY_OF_CONTENT: Tag = Tag::CONTINUITY_OF_CONTENT;
     /// (0070,0022) GraphicData: the 2D pairs or 3D triplets of a SCOORD item.
@@ -80,7 +94,7 @@ pub mod tags {
     pub const REFERENCED_CONTENT_ITEM_IDENTIFIER: Tag = Tag::REFERENCED_CONTENT_ITEM_IDENTIFIER;
 }
 
-/// The 15 SR value types (PS3.3 C.18.1).
+/// The 16 SR value types (PS3.3 C.17.3.3, Table C.17-5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     /// CONTAINER: a node whose children are further content items.
@@ -113,6 +127,8 @@ pub enum ValueType {
     Scoord3D,
     /// TCOORD: temporal coordinates of a time-based object.
     Tcoord,
+    /// TABLE: a two-dimensional array of tabulated values (C.18.10).
+    Table,
 }
 
 impl ValueType {
@@ -134,6 +150,7 @@ impl ValueType {
             ValueType::Scoord => "SCOORD",
             ValueType::Scoord3D => "SCOORD3D",
             ValueType::Tcoord => "TCOORD",
+            ValueType::Table => "TABLE",
         }
     }
 
@@ -155,6 +172,7 @@ impl ValueType {
             "SCOORD" => ValueType::Scoord,
             "SCOORD3D" => ValueType::Scoord3D,
             "TCOORD" => ValueType::Tcoord,
+            "TABLE" => ValueType::Table,
             _ => return None,
         })
     }
@@ -315,6 +333,36 @@ impl GraphicType3D {
     }
 }
 
+/// Pixel Origin Interpretation (0048,0301) of a SCOORD item (PS3.3
+/// Table C.18.6-1): whether the Graphic Data values are relative to the
+/// individual frame pixel origin or to the total pixel matrix (tiled volume).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelOriginInterpretation {
+    /// FRAME: relative to the individual Frame pixel origin.
+    Frame,
+    /// VOLUME: relative to the Total Pixel Matrix origin.
+    Volume,
+}
+
+impl PixelOriginInterpretation {
+    /// The DICOM CS text of this value (for example `FRAME`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PixelOriginInterpretation::Frame => "FRAME",
+            PixelOriginInterpretation::Volume => "VOLUME",
+        }
+    }
+
+    /// Parses a Pixel Origin Interpretation CS text; `None` when unknown.
+    pub fn parse(text: &str) -> Option<PixelOriginInterpretation> {
+        Some(match text.trim() {
+            "FRAME" => PixelOriginInterpretation::Frame,
+            "VOLUME" => PixelOriginInterpretation::Volume,
+            _ => return None,
+        })
+    }
+}
+
 /// The temporal extent of a TCOORD item (PS3.3 C.18.7.1.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemporalRangeType {
@@ -415,6 +463,8 @@ pub struct SpatialCoordinates {
     pub graphic_type: GraphicType,
     /// GraphicData (column,row) pairs, in image pixel coordinates.
     pub points: Vec<(f64, f64)>,
+    /// (0048,0301) Pixel Origin Interpretation, Type 1C for tiled images.
+    pub pixel_origin_interpretation: Option<PixelOriginInterpretation>,
 }
 
 impl SpatialCoordinates {
@@ -435,7 +485,17 @@ impl SpatialCoordinates {
         Ok(SpatialCoordinates {
             graphic_type,
             points: points.to_vec(),
+            pixel_origin_interpretation: None,
         })
+    }
+
+    /// Sets the optional Pixel Origin Interpretation (0048,0301).
+    pub fn with_pixel_origin_interpretation(
+        mut self,
+        interpretation: PixelOriginInterpretation,
+    ) -> Self {
+        self.pixel_origin_interpretation = Some(interpretation);
+        self
     }
 }
 
@@ -599,6 +659,124 @@ pub enum ContentValue {
     Scoord3D(SpatialCoordinates3D),
     /// TCOORD: temporal coordinates.
     Tcoord(TemporalCoordinates),
+    /// TABLE: the tabulated values sequence item (PS3.3 C.18.10).
+    Table(TableValue),
+}
+
+/// A TABLE value: the single item of the Tabulated Values Sequence
+/// (PS3.3 Table C.18.10-1).
+///
+/// The item is kept whole so the optional Table Row/Column Definition
+/// Sequences and every cell attribute round-trip unchanged. It carries
+/// NumberOfTableRows (0040,A802), NumberOfTableColumns (0040,A803) and the
+/// Type 1 Cell Values Sequence (0040,A808).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableValue {
+    tabulated: Dataset,
+}
+
+impl TableValue {
+    /// Builds a TABLE value from its dimensions and populated cells.
+    ///
+    /// Rows and columns must be positive and at least one cell item is
+    /// required (Cell Values Sequence is Type 1 with one or more items).
+    pub fn new(rows: u32, columns: u32, cell_values: Vec<Dataset>) -> Result<Self, Error> {
+        let mut tabulated = Dataset::new();
+        tabulated.insert_value_with_vr(tags::NUMBER_OF_TABLE_ROWS, Vr::Ul, rows);
+        tabulated.insert_value_with_vr(tags::NUMBER_OF_TABLE_COLUMNS, Vr::Ul, columns);
+        let sequence = tabulated.insert_sequence(tags::CELL_VALUES_SEQUENCE);
+        for cell in cell_values {
+            sequence.push(cell);
+        }
+        let value = TableValue { tabulated };
+        value.validate()?;
+        Ok(value)
+    }
+
+    /// The number of rows in the table (0040,A802).
+    pub fn rows(&self) -> u32 {
+        // `new` and `read_from` validate the Type 1 value, so the fallback is
+        // unreachable for a constructed value.
+        self.tabulated
+            .get_at::<u32>(tags::NUMBER_OF_TABLE_ROWS, 0)
+            .unwrap_or_default()
+    }
+
+    /// The number of columns in the table (0040,A803).
+    pub fn columns(&self) -> u32 {
+        self.tabulated
+            .get_at::<u32>(tags::NUMBER_OF_TABLE_COLUMNS, 0)
+            .unwrap_or_default()
+    }
+
+    /// The Cell Values Sequence (0040,A808) items.
+    pub fn cell_values(&self) -> &[Dataset] {
+        self.tabulated
+            .try_get_sequence(tags::CELL_VALUES_SEQUENCE)
+            .map(|sequence| sequence.items())
+            .unwrap_or_default()
+    }
+
+    /// The backing Tabulated Values Sequence item, for definitions and cell
+    /// attributes beyond the typed accessors.
+    pub fn dataset(&self) -> &Dataset {
+        &self.tabulated
+    }
+
+    /// Reads a TABLE value from one Tabulated Values Sequence item.
+    pub fn read_from(tabulated: &Dataset) -> Result<Self, Error> {
+        let value = TableValue {
+            tabulated: tabulated.clone(),
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
+    /// Checks the Type 1 attributes of Table C.18.10-1.
+    fn validate(&self) -> Result<(), Error> {
+        self.dimension(tags::NUMBER_OF_TABLE_ROWS, "NumberOfTableRows")?;
+        self.dimension(tags::NUMBER_OF_TABLE_COLUMNS, "NumberOfTableColumns")?;
+        let cells = self
+            .tabulated
+            .try_get_sequence(tags::CELL_VALUES_SEQUENCE)
+            .ok_or_else(|| {
+                Error::Data(DataError::Other {
+                    message: "TABLE value lacks CellValuesSequence".into(),
+                })
+            })?;
+        if cells.items().is_empty() {
+            return Err(Error::Data(DataError::Other {
+                message: "TABLE CellValuesSequence must hold at least one item".into(),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Validates one Type 1 table dimension (UL, single value, at least 1).
+    fn dimension(&self, tag: crate::model::tag::Tag, name: &str) -> Result<u32, Error> {
+        let element = self.tabulated.get_element(&tag).map_err(|_| {
+            Error::Data(DataError::Other {
+                message: format!("TABLE value lacks {name}"),
+            })
+        })?;
+        if element.vr() != Vr::Ul {
+            return Err(Error::Data(DataError::Other {
+                message: format!("TABLE {name} must be UL"),
+            }));
+        }
+        if self.tabulated.value_count(&tag)? != 1 {
+            return Err(Error::Data(DataError::Other {
+                message: format!("TABLE {name} must have a single value"),
+            }));
+        }
+        let value = self.tabulated.get_at::<u32>(&tag, 0)?;
+        if value == 0 {
+            return Err(Error::Data(DataError::Other {
+                message: format!("TABLE {name} must be at least 1"),
+            }));
+        }
+        Ok(value)
+    }
 }
 
 /// A NUM measured value: a numeric value plus its measurement units.
@@ -676,12 +854,21 @@ fn no_ds_form(value: f64, why: &str) -> Error {
 }
 
 /// A reference to a SOP instance (COMPOSITE / IMAGE content items).
+///
+/// The Image Reference Macro (PS3.3 C.18.4) additionally carries Referenced
+/// Frame Number (0008,1160, IS, 1-n) and Referenced Segment Number (0062,000B,
+/// US, 1-n), both Type 1C. They are empty when absent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReferencedSop {
     /// ReferencedSOPClassUID of the referenced instance.
     pub class_uid: String,
     /// ReferencedSOPInstanceUID of the referenced instance.
     pub instance_uid: String,
+    /// (0008,1160) 1-based frame numbers the reference applies to; empty when
+    /// the reference applies to the whole instance (or is not a frame limit).
+    pub referenced_frame_numbers: Vec<u32>,
+    /// (0062,000B) segment numbers the reference applies to; empty when absent.
+    pub referenced_segment_numbers: Vec<u16>,
 }
 
 impl ReferencedSop {
@@ -690,11 +877,27 @@ impl ReferencedSop {
         ReferencedSop {
             class_uid: class_uid.into(),
             instance_uid: instance_uid.into(),
+            referenced_frame_numbers: Vec::new(),
+            referenced_segment_numbers: Vec::new(),
         }
     }
 
+    /// Sets the Referenced Frame Number list (0008,1160). Frame numbers are
+    /// 1-based; a zero is rejected when the reference is validated or read.
+    pub fn with_referenced_frame_numbers(mut self, frames: impl Into<Vec<u32>>) -> Self {
+        self.referenced_frame_numbers = frames.into();
+        self
+    }
+
+    /// Sets the Referenced Segment Number list (0062,000B).
+    pub fn with_referenced_segment_numbers(mut self, segments: impl Into<Vec<u16>>) -> Self {
+        self.referenced_segment_numbers = segments.into();
+        self
+    }
+
     /// Writes ReferencedSOPClassUID / ReferencedSOPInstanceUID into `dataset`
-    /// (an item of a ReferencedSOPSequence).
+    /// (an item of a ReferencedSOPSequence), plus the frame/segment numbers
+    /// when present.
     pub fn write_into(&self, dataset: &mut Dataset) {
         dataset.insert_str(
             tags::REFERENCED_SOP_CLASS_UID,
@@ -706,6 +909,23 @@ impl ReferencedSop {
             Vr::Ui,
             self.instance_uid.as_str(),
         );
+        if !self.referenced_frame_numbers.is_empty() {
+            let text = self
+                .referenced_frame_numbers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join("\\");
+            dataset.insert_str(tags::REFERENCED_FRAME_NUMBER, Vr::Is, text);
+        }
+        if !self.referenced_segment_numbers.is_empty() {
+            let bytes = self
+                .referenced_segment_numbers
+                .iter()
+                .flat_map(|segment| segment.to_ne_bytes())
+                .collect::<Vec<_>>();
+            insert_bytes(dataset, tags::REFERENCED_SEGMENT_NUMBER, Vr::Us, bytes);
+        }
     }
 
     /// Reads a reference from a ReferencedSOPSequence item.
@@ -724,11 +944,69 @@ impl ReferencedSop {
                     message: "reference lacks ReferencedSOPInstanceUID".into(),
                 })
             })?;
+        let referenced_frame_numbers = if dataset.contains(&tags::REFERENCED_FRAME_NUMBER) {
+            let element = dataset.get_element(tags::REFERENCED_FRAME_NUMBER)?;
+            if element.vr() != Vr::Is {
+                return Err(Error::Data(DataError::Other {
+                    message: "Referenced Frame Number (0008,1160) must be IS".into(),
+                }));
+            }
+            let text = dataset
+                .try_get_str(tags::REFERENCED_FRAME_NUMBER)
+                .ok_or_else(|| {
+                    Error::Data(DataError::Other {
+                        message: "Referenced Frame Number has no value".into(),
+                    })
+                })?;
+            parse_frame_numbers(&text)?
+        } else {
+            Vec::new()
+        };
+        let referenced_segment_numbers = if dataset.contains(&tags::REFERENCED_SEGMENT_NUMBER) {
+            let element = dataset.get_element(tags::REFERENCED_SEGMENT_NUMBER)?;
+            if element.vr() != Vr::Us {
+                return Err(Error::Data(DataError::Other {
+                    message: "Referenced Segment Number (0062,000B) must be US".into(),
+                }));
+            }
+            let count = dataset.value_count(tags::REFERENCED_SEGMENT_NUMBER)?;
+            if count == 0 {
+                return Err(Error::Data(DataError::Other {
+                    message: "Referenced Segment Number has no value".into(),
+                }));
+            }
+            (0..count)
+                .map(|index| dataset.get_at::<u16>(tags::REFERENCED_SEGMENT_NUMBER, index))
+                .collect::<Result<Vec<u16>, Error>>()?
+        } else {
+            Vec::new()
+        };
         Ok(ReferencedSop {
             class_uid: class_uid.trim().to_string(),
             instance_uid: instance_uid.trim().to_string(),
+            referenced_frame_numbers,
+            referenced_segment_numbers,
         })
     }
+}
+
+/// Parses a `\`-separated list of 1-based frame numbers (IS, VM 1-n).
+fn parse_frame_numbers(text: &str) -> Result<Vec<u32>, Error> {
+    let mut frames = Vec::new();
+    for part in text.split('\\') {
+        let frame = part
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|frame| *frame >= 1)
+            .ok_or_else(|| {
+                Error::Data(DataError::Other {
+                    message: format!("invalid Referenced Frame Number `{part}`"),
+                })
+            })?;
+        frames.push(frame);
+    }
+    Ok(frames)
 }
 
 /// A waveform reference and its channel selection (empty means all channels).
@@ -897,6 +1175,13 @@ impl ContentItem {
             bytes.extend_from_slice(&(*row as f32).to_ne_bytes());
         }
         insert_bytes(&mut item.dataset, tags::GRAPHIC_DATA, Vr::Fl, bytes);
+        if let Some(interpretation) = value.pixel_origin_interpretation {
+            item.dataset.insert_str(
+                tags::PIXEL_ORIGIN_INTERPRETATION,
+                Vr::Cs,
+                interpretation.as_str(),
+            );
+        }
         item
     }
 
@@ -922,6 +1207,16 @@ impl ContentItem {
             bytes.extend_from_slice(&(*z as f32).to_ne_bytes());
         }
         insert_bytes(&mut item.dataset, tags::GRAPHIC_DATA, Vr::Fl, bytes);
+        item
+    }
+
+    /// A TABLE value: the single Tabulated Values Sequence item
+    /// (PS3.3 C.18.10).
+    pub fn table(concept_name: CodeItem, relationship: Relationship, value: TableValue) -> Self {
+        let mut item = Self::base(concept_name, ValueType::Table, Some(relationship));
+        item.dataset
+            .insert_sequence(tags::TABULATED_VALUES_SEQUENCE)
+            .push(value.tabulated);
         item
     }
 
@@ -1098,6 +1393,17 @@ impl ContentItem {
         tcoord_value_of(&self.dataset)
     }
 
+    /// The TABLE value of a TABLE item (PS3.3 C.18.10).
+    pub fn table_value(&self) -> Option<TableValue> {
+        let sequence = self
+            .dataset
+            .try_get_sequence(tags::TABULATED_VALUES_SEQUENCE)?;
+        if sequence.items().len() != 1 {
+            return None;
+        }
+        TableValue::read_from(&sequence.items()[0]).ok()
+    }
+
     /// Channel selections grouped by their referenced SOP, preserving their identity.
     /// `None` means a malformed reference or channel list.
     pub fn waveform_references(&self) -> Option<Vec<WaveformReference>> {
@@ -1150,6 +1456,7 @@ impl ContentItem {
             ValueType::Scoord => ContentValue::Scoord(self.scoord_value()?),
             ValueType::Scoord3D => ContentValue::Scoord3D(self.scoord3d_value()?),
             ValueType::Tcoord => ContentValue::Tcoord(self.tcoord_value()?),
+            ValueType::Table => ContentValue::Table(self.table_value()?),
         })
     }
 
@@ -1276,6 +1583,7 @@ pub(crate) fn has_value_of(dataset: &Dataset, value_type: ValueType) -> bool {
             .count();
             has(tags::TEMPORAL_RANGE_TYPE) && lists == 1
         }
+        ValueType::Table => has_items(tags::TABULATED_VALUES_SEQUENCE),
     }
 }
 
@@ -1306,7 +1614,41 @@ pub(crate) fn scoord_value_of(dataset: &Dataset) -> Option<SpatialCoordinates> {
             .iter()
             .map(|pair| (pair[0], pair[1]))
             .collect(),
+        pixel_origin_interpretation: pixel_origin_interpretation_of(dataset).ok()?,
     })
+}
+
+/// Reads and validates Pixel Origin Interpretation (0048,0301): CS, VM 1,
+/// enumerated FRAME or VOLUME (PS3.3 Table C.18.6-1). `Ok(None)` when absent;
+/// an invalid value or VR is an error.
+pub(crate) fn pixel_origin_interpretation_of(
+    dataset: &Dataset,
+) -> Result<Option<PixelOriginInterpretation>, Error> {
+    if !dataset.contains(&tags::PIXEL_ORIGIN_INTERPRETATION) {
+        return Ok(None);
+    }
+    let element = dataset.get_element(tags::PIXEL_ORIGIN_INTERPRETATION)?;
+    if element.vr() != Vr::Cs {
+        return Err(Error::Data(DataError::Other {
+            message: "Pixel Origin Interpretation (0048,0301) must be CS".into(),
+        }));
+    }
+    let text = dataset
+        .try_get_str(tags::PIXEL_ORIGIN_INTERPRETATION)
+        .ok_or_else(|| {
+            Error::Data(DataError::Other {
+                message: "Pixel Origin Interpretation has no value".into(),
+            })
+        })?;
+    PixelOriginInterpretation::parse(&text)
+        .map(Some)
+        .ok_or_else(|| {
+            Error::Data(DataError::Other {
+                message: format!(
+                    "Pixel Origin Interpretation `{text}` is neither FRAME nor VOLUME"
+                ),
+            })
+        })
 }
 
 /// The SCOORD3D value of a SCOORD3D dataset (PS3.3 C.18.9).
@@ -1445,6 +1787,7 @@ pub fn content_item_from_dataset(dataset: Dataset) -> Result<ContentItem, Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::tag::Tag;
 
     #[test]
     fn a_coordinate_beyond_f32_has_no_fl_form() {
@@ -1611,6 +1954,7 @@ mod tests {
             ValueType::Scoord,
             ValueType::Scoord3D,
             ValueType::Tcoord,
+            ValueType::Table,
         ] {
             assert_eq!(ValueType::parse(value_type.as_str()), Some(value_type));
         }
@@ -2139,6 +2483,10 @@ mod tests {
             TemporalRange::SamplePositions(vec![7]),
         )
         .unwrap();
+        let mut cell = Dataset::new();
+        cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
+        cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1.5\\2.5");
+        let table = TableValue::new(2, 2, vec![cell]).unwrap();
 
         let items = vec![
             (
@@ -2228,10 +2576,14 @@ mod tests {
                 ContentItem::tcoord(name, Relationship::Contains, tcoord.clone()),
                 ContentValue::Tcoord(tcoord),
             ),
+            (
+                ContentItem::table(concept(), Relationship::Contains, table.clone()),
+                ContentValue::Table(table),
+            ),
         ];
 
-        // all 15 value types, each one readable through `value()`
-        assert_eq!(items.len(), 15);
+        // all 16 value types, each one readable through `value()`
+        assert_eq!(items.len(), 16);
         for (item, expected) in &items {
             assert_eq!(
                 item.value().as_ref(),
@@ -2240,5 +2592,233 @@ mod tests {
                 item.value_type()
             );
         }
+    }
+
+    #[test]
+    fn a_table_item_carries_its_tabulated_values() {
+        let mut cell = Dataset::new();
+        cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
+        cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1.5\\2.5");
+        let value = TableValue::new(2, 3, vec![cell.clone()]).unwrap();
+        assert_eq!(value.rows(), 2);
+        assert_eq!(value.columns(), 3);
+        assert_eq!(value.cell_values(), &[cell.clone()]);
+
+        let item = ContentItem::table(concept(), Relationship::Contains, value.clone());
+        assert_eq!(item.value_type(), Some(ValueType::Table));
+        let sequence = item
+            .dataset()
+            .try_get_sequence(tags::TABULATED_VALUES_SEQUENCE)
+            .unwrap();
+        assert_eq!(sequence.items().len(), 1, "C.18.10: a single item only");
+        assert_eq!(
+            sequence.items()[0]
+                .get_element(tags::NUMBER_OF_TABLE_ROWS)
+                .unwrap()
+                .vr(),
+            Vr::Ul
+        );
+        assert_eq!(item.table_value(), Some(value.clone()));
+        assert_eq!(
+            item.value(),
+            Some(ContentValue::Table(value)),
+            "the typed reader exposes TABLE"
+        );
+
+        // A table needs a positive size and at least one cell item.
+        assert!(TableValue::new(0, 1, vec![cell.clone()]).is_err());
+        assert!(TableValue::new(1, 0, vec![cell.clone()]).is_err());
+        assert!(TableValue::new(1, 1, Vec::new()).is_err());
+    }
+
+    #[test]
+    fn a_malformed_table_value_is_rejected_on_read() {
+        let mut cell = Dataset::new();
+        cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
+        cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1");
+        let value = TableValue::new(1, 1, vec![cell]).unwrap();
+
+        // Missing Type 1 NumberOfTableRows.
+        let mut missing_rows = value.dataset().clone();
+        missing_rows.remove(tags::NUMBER_OF_TABLE_ROWS);
+        assert!(TableValue::read_from(&missing_rows).is_err());
+
+        // NumberOfTableRows with the wrong VR (US instead of UL).
+        let mut wrong_vr = value.dataset().clone();
+        wrong_vr.insert_value_with_vr(tags::NUMBER_OF_TABLE_ROWS, Vr::Us, 1u16);
+        assert!(TableValue::read_from(&wrong_vr).is_err());
+
+        // Zero rows is not a table.
+        let mut zero_rows = value.dataset().clone();
+        zero_rows.insert_value_with_vr(tags::NUMBER_OF_TABLE_ROWS, Vr::Ul, 0u32);
+        assert!(TableValue::read_from(&zero_rows).is_err());
+
+        // Missing or empty Cell Values Sequence.
+        let mut no_cells = value.dataset().clone();
+        no_cells.remove(tags::CELL_VALUES_SEQUENCE);
+        assert!(TableValue::read_from(&no_cells).is_err());
+        let mut empty_cells = value.dataset().clone();
+        empty_cells.insert_sequence(tags::CELL_VALUES_SEQUENCE);
+        assert!(TableValue::read_from(&empty_cells).is_err());
+
+        // A TABLE content item with more than one tabulated item is unreadable.
+        let mut two_items =
+            ContentItem::table(concept(), Relationship::Contains, value.clone()).into_dataset();
+        two_items
+            .sequence_mut(tags::TABULATED_VALUES_SEQUENCE)
+            .unwrap()
+            .push(Dataset::new());
+        assert!(ContentItem::from_dataset(two_items).table_value().is_none());
+    }
+
+    #[test]
+    fn referenced_frame_and_segment_numbers_round_trip() {
+        let reference = ReferencedSop::new("1.2.840.10008.5.1.4.1.1.2", "1.2.3.4")
+            .with_referenced_frame_numbers(vec![1, 3, 7])
+            .with_referenced_segment_numbers(vec![2, 5]);
+        let mut dataset = Dataset::new();
+        reference.write_into(&mut dataset);
+        assert_eq!(
+            dataset
+                .get_element(tags::REFERENCED_FRAME_NUMBER)
+                .unwrap()
+                .vr(),
+            Vr::Is
+        );
+        assert_eq!(
+            dataset
+                .try_get_str(tags::REFERENCED_FRAME_NUMBER)
+                .as_deref(),
+            Some("1\\3\\7")
+        );
+        assert_eq!(
+            dataset
+                .get_element(tags::REFERENCED_SEGMENT_NUMBER)
+                .unwrap()
+                .vr(),
+            Vr::Us
+        );
+        assert_eq!(
+            dataset
+                .value_count(tags::REFERENCED_SEGMENT_NUMBER)
+                .unwrap(),
+            2
+        );
+        assert_eq!(
+            dataset
+                .get_at::<u16>(tags::REFERENCED_SEGMENT_NUMBER, 1)
+                .unwrap(),
+            5
+        );
+        assert_eq!(ReferencedSop::read_from(&dataset).unwrap(), reference);
+
+        // The numbers survive the content-item builders and accessors.
+        let item = ContentItem::referenced_sop(
+            concept(),
+            Relationship::Contains,
+            ValueType::Image,
+            reference.clone(),
+        );
+        assert_eq!(item.referenced_sops(), vec![reference.clone()]);
+        assert_eq!(
+            item.value(),
+            Some(ContentValue::References(vec![reference]))
+        );
+
+        // Absent numbers write no tags (backward-compatible default).
+        let plain = ReferencedSop::new("1.2.3", "1.2.4");
+        let mut plain_dataset = Dataset::new();
+        plain.write_into(&mut plain_dataset);
+        assert!(!plain_dataset.contains(&tags::REFERENCED_FRAME_NUMBER));
+        assert!(!plain_dataset.contains(&tags::REFERENCED_SEGMENT_NUMBER));
+        assert_eq!(ReferencedSop::read_from(&plain_dataset).unwrap(), plain);
+    }
+
+    #[test]
+    fn invalid_reference_numbers_are_rejected_on_read() {
+        let mut base = Dataset::new();
+        ReferencedSop::new("1.2.3", "1.2.4").write_into(&mut base);
+
+        // Frames are 1-based: frame 0 is invalid.
+        let mut zero = base.clone();
+        zero.insert_str(tags::REFERENCED_FRAME_NUMBER, Vr::Is, "0");
+        assert!(ReferencedSop::read_from(&zero).is_err());
+
+        let mut non_numeric = base.clone();
+        non_numeric.insert_str(tags::REFERENCED_FRAME_NUMBER, Vr::Is, "1\\x");
+        assert!(ReferencedSop::read_from(&non_numeric).is_err());
+
+        // Wrong VRs are rejected rather than silently read.
+        let mut wrong_frame_vr = base.clone();
+        wrong_frame_vr.insert_str(tags::REFERENCED_FRAME_NUMBER, Vr::Lo, "1");
+        assert!(ReferencedSop::read_from(&wrong_frame_vr).is_err());
+
+        let mut wrong_segment_vr = base.clone();
+        wrong_segment_vr.insert_str(tags::REFERENCED_SEGMENT_NUMBER, Vr::Is, "2");
+        assert!(ReferencedSop::read_from(&wrong_segment_vr).is_err());
+
+        // An empty segment list violates VM 1-n.
+        let mut empty_segments = base;
+        insert_bytes(
+            &mut empty_segments,
+            tags::REFERENCED_SEGMENT_NUMBER,
+            Vr::Us,
+            Vec::new(),
+        );
+        assert!(ReferencedSop::read_from(&empty_segments).is_err());
+    }
+
+    #[test]
+    fn pixel_origin_interpretation_round_trips_for_scoord() {
+        let points2d = [(1.0, 2.0)];
+        let scoord = SpatialCoordinates::new(GraphicType::Point, &points2d)
+            .unwrap()
+            .with_pixel_origin_interpretation(PixelOriginInterpretation::Volume);
+        assert_eq!(
+            scoord.pixel_origin_interpretation,
+            Some(PixelOriginInterpretation::Volume)
+        );
+        let item = ContentItem::scoord(concept(), Relationship::Contains, scoord.clone());
+        assert_eq!(
+            item.dataset()
+                .try_get_str(tags::PIXEL_ORIGIN_INTERPRETATION)
+                .as_deref(),
+            Some("VOLUME")
+        );
+        assert_eq!(
+            item.dataset()
+                .get_element(tags::PIXEL_ORIGIN_INTERPRETATION)
+                .unwrap()
+                .vr(),
+            Vr::Cs
+        );
+        assert_eq!(item.scoord_value(), Some(scoord));
+
+        // Absent means absent: no tag is written by the old constructors.
+        let plain = SpatialCoordinates::new(GraphicType::Point, &points2d).unwrap();
+        assert_eq!(plain.pixel_origin_interpretation, None);
+        let item = ContentItem::scoord(concept(), Relationship::Contains, plain);
+        assert!(!item.dataset().contains(&tags::PIXEL_ORIGIN_INTERPRETATION));
+
+        // An invalid enumerated value is rejected, not read as absent.
+        let mut bad = item.into_dataset();
+        bad.insert_str(tags::PIXEL_ORIGIN_INTERPRETATION, Vr::Cs, "BOGUS");
+        assert!(ContentItem::from_dataset(bad.clone())
+            .scoord_value()
+            .is_none());
+        assert!(pixel_origin_interpretation_of(&bad).is_err());
+
+        // A wrong VR is rejected too.
+        let mut bad_vr = ContentItem::scoord(
+            concept(),
+            Relationship::Contains,
+            SpatialCoordinates::new(GraphicType::Point, &points2d).unwrap(),
+        )
+        .into_dataset();
+        bad_vr.insert_str(tags::PIXEL_ORIGIN_INTERPRETATION, Vr::Lo, "FRAME");
+        assert!(ContentItem::from_dataset(bad_vr.clone())
+            .scoord_value()
+            .is_none());
+        assert!(pixel_origin_interpretation_of(&bad_vr).is_err());
     }
 }

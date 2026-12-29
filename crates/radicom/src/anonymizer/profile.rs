@@ -40,11 +40,17 @@ pub enum AnonOption {
     RetainLongFullDates = 6,
     /// Retain Long Modified Dates Option: keep full dates on modified attributes.
     RetainLongModifDates = 7,
-    /// Clean Descriptors Option: clean descriptive attributes instead of removing them.
+    /// Clean Descriptors Option: PS3.15 C action. Implemented conservatively as
+    /// blanking/removal to a safe dummy (fo-dicom `BlankItem` parity), **not**
+    /// as semantic cleaning that would keep the descriptive content.
     CleanDesc = 8,
-    /// Clean Structured Content Option: clean structured content instead of removing it.
+    /// Clean Structured Content Option: PS3.15 C action. Implemented
+    /// conservatively by emptying the structured-content sequences (fo-dicom
+    /// `BlankItem` parity), **not** as semantic cleaning of their content.
     CleanStructdCont = 9,
-    /// Clean Graphics Option: clean embedded graphics instead of removing them.
+    /// Clean Graphics Option: PS3.15 C action. Implemented conservatively by
+    /// removing/blanking embedded graphics (fo-dicom `BlankItem` parity), **not**
+    /// as semantic cleaning that would keep the graphics.
     CleanGraph = 10,
 }
 
@@ -76,7 +82,9 @@ impl AnonOption {
 /// is non-empty (fo-dicom `SecurityProfile.LoadProfile`). Selecting a single
 /// non-Basic [`AnonOption`] through [`From<AnonOption>`] therefore yields
 /// `BasicProfile | that option`, so a caller cannot accidentally disable the
-/// baseline de-identification. Options combine with `|`:
+/// baseline de-identification. The `Clean*` options do not preserve or
+/// semantically clean content: `C` is applied conservatively as removal/blanking
+/// (see [`Action::Clean`]). Options combine with `|`:
 ///
 /// ```
 /// use radicom::anonymizer::profile::{AnonOption, AnonOptions, SecurityProfile};
@@ -163,7 +171,10 @@ pub enum Action {
     Remove,
     /// K: keep untouched.
     Keep,
-    /// C: clean to a safe equivalent.
+    /// C: conservative removal/blanking for the Clean* options (fo-dicom
+    /// `BlankItem` parity). A scalar becomes a VR-appropriate dummy, a sequence
+    /// is emptied and a UID is replaced; no original content is kept. This is
+    /// **not** semantic cleaning.
     Clean,
     /// U: replace with an internally consistent UID.
     Uid,

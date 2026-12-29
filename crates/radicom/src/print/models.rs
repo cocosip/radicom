@@ -439,8 +439,9 @@ impl FilmBox {
 
     /// Sets `(2010,0080)` Smoothing Type (Table C.13-3). The standard leaves the
     /// values to the Conformance Statement; the renderer recognises `SMOOTH`,
-    /// `MEDIUM` and `SHARP` and prints anything else unfiltered. An image box
-    /// value overrides this one (Table C.13-5).
+    /// `MEDIUM` and `SHARP` and prints anything else unfiltered. Smoothing is
+    /// applied only when the effective Magnification Type is `CUBIC` (Table
+    /// C.13-3); an image box value overrides this one (Table C.13-5).
     pub fn set_smoothing_type(&mut self, value: impl Into<String>) {
         self.dataset.insert_str(tags::SMOOTHING_TYPE, Vr::Cs, value);
     }
@@ -547,8 +548,11 @@ impl FilmBox {
     /// Lays out this film's image cells, inset by `margin` mm.
     ///
     /// Returns an empty vector when the display format or film size is missing
-    /// or unparseable, rather than guessing a grid. The grid is laid out on the
-    /// orientation-adjusted film size, so LANDSCAPE rotates the cells too.
+    /// or unparseable, rather than guessing a grid. `SLIDE`, `SUPERSLIDE` and
+    /// `CUSTOM` have no built-in grid (slide placement is configuration
+    /// dependent, PS3.3 C.13.3.2) and also return an empty vector. The grid is
+    /// laid out on the orientation-adjusted film size, so LANDSCAPE rotates the
+    /// cells too.
     pub fn layout(&self, margin: f64) -> Vec<LayoutCell> {
         match (self.image_display_format(), self.effective_film_size()) {
             (Some(format), Some(size)) => format.layout(size, margin),
@@ -829,7 +833,8 @@ impl ImageBox {
     }
 
     /// Sets `(2010,0080)` on this image box, overriding the film box value
-    /// (Table C.13-5). See [`FilmBox::set_smoothing_type`] for the values.
+    /// (Table C.13-5). See [`FilmBox::set_smoothing_type`] for the values and
+    /// the `CUBIC` magnification precondition.
     pub fn set_smoothing_type(&mut self, value: impl Into<String>) {
         self.dataset.insert_str(tags::SMOOTHING_TYPE, Vr::Cs, value);
     }

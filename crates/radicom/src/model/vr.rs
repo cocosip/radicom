@@ -357,32 +357,50 @@ pub(crate) fn format_ds(value: f64) -> String {
     if !value.is_finite() {
         return "0".to_string();
     }
-    let mut fixed = format!("{value:.6}");
-    if fixed.contains('.') {
-        while fixed.ends_with('0') {
-            fixed.pop();
-        }
-        if fixed.ends_with('.') {
-            fixed.pop();
-        }
+    // Rust's Display for f64 is the shortest round-tripping decimal form. Use
+    // it whenever it fits the 16-character DS limit instead of rounding to six
+    // fractional digits (which lost value, e.g. 0.00001234 -> "0.000012").
+    let shortest = format!("{value}");
+    if shortest.len() <= 16 && !shortest.contains(['e', 'E']) {
+        return shortest;
     }
-    // A fixed form that collapsed a tiny non-zero value to "0" is not usable.
-    let collapsed = value != 0.0
-        && fixed
-            .parse::<f64>()
-            .map(|parsed| parsed == 0.0)
-            .unwrap_or(false);
-    if !collapsed && fixed.len() <= 16 {
-        return fixed;
-    }
-    // Too long, or the fixed form collapsed a tiny non-zero value to "0".
-    for precision in (0..=6).rev() {
+    // Fixed form is too long (or too tiny). Scientific notation is allowed by
+    // DS; keep as many significant digits as fit in 16 characters.
+    for precision in (0..=15).rev() {
         let exponent = format!("{:.prec$E}", value, prec = precision);
-        if exponent.len() <= 16 {
-            return exponent;
+        let normalized = normalize_scientific(&exponent);
+        if normalized.len() <= 16 {
+            return normalized;
         }
     }
     "0".to_string()
+}
+
+/// Trims trailing zeros in the mantissa and exponent leading zeros from an
+/// uppercase scientific notation string (`1.500E-07` -> `1.5E-7`).
+pub(crate) fn normalize_scientific(text: &str) -> String {
+    let Some((mantissa, exponent)) = text.split_once('E') else {
+        return text.to_string();
+    };
+    let mut mantissa = mantissa.to_string();
+    if mantissa.contains('.') {
+        while mantissa.ends_with('0') {
+            mantissa.pop();
+        }
+        if mantissa.ends_with('.') {
+            mantissa.pop();
+        }
+    }
+    let (sign, digits) = if let Some(rest) = exponent.strip_prefix('-') {
+        ("-", rest)
+    } else if let Some(rest) = exponent.strip_prefix('+') {
+        ("", rest)
+    } else {
+        ("", exponent)
+    };
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    format!("{mantissa}E{sign}{digits}")
 }
 
 #[cfg(test)]
@@ -560,12 +578,18 @@ mod coverage_tests {
     fn format_ds_non_finite_and_tiny_values() {
         assert_eq!(format_ds(f64::NAN), "0");
         assert_eq!(format_ds(f64::INFINITY), "0");
-        // a tiny non-zero value collapses in fixed notation; scientific is used
+        // The shortest round-tripping decimal wins while it fits; tiny values
+        // keep their magnitude instead of collapsing to six-digit rounding.
         let tiny = format_ds(1e-10);
         assert!(tiny.len() <= 16, "DS must fit 16 chars: {tiny}");
+        assert_eq!(tiny.parse::<f64>().unwrap(), 1e-10, "round-trips: {tiny}");
+        // Fixed notation cannot fit a very small magnitude; scientific stays.
+        let scientific = format_ds(1e-20);
+        assert!(scientific.len() <= 16, "DS must fit 16 chars: {scientific}");
+        assert_eq!(scientific.parse::<f64>().unwrap(), 1e-20);
         assert!(
-            tiny.contains('E') || tiny.contains('e'),
-            "scientific: {tiny}"
+            scientific.contains('E') || scientific.contains('e'),
+            "scientific: {scientific}"
         );
     }
 }

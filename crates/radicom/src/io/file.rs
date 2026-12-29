@@ -477,20 +477,29 @@ impl DicomFile {
                 options.temp_dir.as_deref(),
             )? {
                 crate::io::reader::InflatedBody::Memory(plain) => {
-                    let (dataset, _) = parse_inflated(plain, &syntax, options, None, false)?;
+                    let (dataset, outcome) = parse_inflated(plain, &syntax, options, None, true)?;
+                    if outcome != crate::io::reader::ReadOutcome::Success {
+                        return Err(truncated_body(outcome));
+                    }
                     Ok((dataset, None))
                 }
                 crate::io::reader::InflatedBody::Spilled(spill) => {
                     let spill_path = spill.path().to_path_buf();
                     let handle = std::fs::File::open(&spill_path)
                         .map_err(|e| file_err(&spill_path, "open", e))?;
-                    let (dataset, _) =
-                        parse_windowed_body(handle, 0, &syntax, options, None, &spill_path, false)?;
+                    let (dataset, outcome) =
+                        parse_windowed_body(handle, 0, &syntax, options, None, &spill_path, true)?;
+                    if outcome != crate::io::reader::ReadOutcome::Success {
+                        return Err(truncated_body(outcome));
+                    }
                     Ok((dataset, Some(spill)))
                 }
             };
         }
-        let (dataset, _) = parse_windowed_body(file, 0, &syntax, options, None, label, false)?;
+        let (dataset, outcome) = parse_windowed_body(file, 0, &syntax, options, None, label, true)?;
+        if outcome != crate::io::reader::ReadOutcome::Success {
+            return Err(truncated_body(outcome));
+        }
         Ok((dataset, None))
     }
 
@@ -902,6 +911,13 @@ fn deflate_budget(options: &ReadOptions, compressed_len: u64) -> u64 {
     } else {
         options.deflated_memory_limit
     }
+}
+
+/// Typed error for a dataset body that ended before its elements were complete.
+fn truncated_body(outcome: crate::io::reader::ReadOutcome) -> Error {
+    Error::Reader(crate::error::ReaderError::Other(format!(
+        "truncated dataset body ({outcome:?})"
+    )))
 }
 
 /// Parses the dataset body at `offset` of `file` with lazy value windows.
@@ -1346,14 +1362,60 @@ fn first_elements_fit(dataset: &[u8], syntax: &TransferSyntax, total_len: u64) -
         return false;
     };
     let Some(end) = first else {
-        return true; // undefined length: nothing to skip to
+        // An undefined-length element must be followed by an item delimiter
+        // in this byte order. Without this check a big-endian SQ header is
+        // accepted as little-endian (its 0xFFFFFFFF length is ambiguous) and
+        // the item tag is then misread as a regular element.
+        let Some(body) = element_body_start(dataset, 0, syntax) else {
+            return false;
+        };
+        return item_delimiter_at(dataset, body, syntax);
     };
     // Compare in `u64`: narrowing `total_len` to `usize` truncates on a 32-bit
     // target and would make a wrong syntax look plausible (CORE-22).
     if end as u64 >= total_len || end.saturating_add(8) > dataset.len() {
         return true; // nothing follows, or the probe stops before it
     }
-    element_end(dataset, end, syntax, total_len).is_some()
+    match element_end(dataset, end, syntax, total_len) {
+        None => false,
+        Some(None) => {
+            let Some(body) = element_body_start(dataset, end, syntax) else {
+                return false;
+            };
+            item_delimiter_at(dataset, body, syntax)
+        }
+        Some(Some(_)) => true,
+    }
+}
+
+/// Offset of the value field of the element at `at`, or `None` when the header
+/// does not fit.
+fn element_body_start(dataset: &[u8], at: usize, syntax: &TransferSyntax) -> Option<usize> {
+    if dataset.len() < at + 8 {
+        return None;
+    }
+    if syntax.is_explicit_vr() {
+        let vr = Vr::try_parse(&[dataset[at + 4], dataset[at + 5]])?;
+        if vr.is_16bit_length() {
+            Some(at + 8)
+        } else {
+            (dataset.len() >= at + 12).then_some(at + 12)
+        }
+    } else {
+        Some(at + 8)
+    }
+}
+
+/// True when `(FFFE,E000)` or `(FFFE,E0DD)` appears at `at` in the syntax's
+/// byte order.
+fn item_delimiter_at(dataset: &[u8], at: usize, syntax: &TransferSyntax) -> bool {
+    let Some(bytes) = dataset.get(at..at + 4) else {
+        return false;
+    };
+    let endian = syntax.endian();
+    let group = read_u16(bytes, 0, endian);
+    let element = read_u16(bytes, 2, endian);
+    group == 0xFFFE && matches!(element, 0xE000 | 0xE0DD)
 }
 
 /// End offset of the element whose header starts at `at`, `Some(None)` for an
@@ -2514,6 +2576,92 @@ mod tests {
         let back = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
         assert_eq!(back.get_str(Tag::PATIENT_ID), "PID-1");
         assert_eq!(back.dataset.transfer_syntax().uid(), "1.2.840.10008.1.2.2");
+    }
+
+    #[test]
+    fn big_endian_dataset_starting_with_an_undefined_sequence_is_detected() {
+        // The 0xFFFFFFFF length matches both byte orders, so the item delimiter
+        // that follows must be read in the candidate syntax's order. Before
+        // this check the big-endian file was misdetected as little-endian and
+        // its sequence item tag parsed as an ordinary element.
+        let mut dataset = Dataset::new();
+        let mut item = Dataset::new();
+        item.insert_str(Tag::PATIENT_ID, Vr::Lo, "P2");
+        dataset.insert_sequence(Tag::new(0x0008, 0x1110)).push(item);
+        dataset.insert_str(Tag::PATIENT_ID, Vr::Lo, "P1");
+        let mut bytes = Vec::new();
+        DicomWriter::new(WriteOptions::default())
+            .write_dataset(&dataset, &syntaxes::EXPLICIT_VR_BIG_ENDIAN, &mut bytes)
+            .unwrap();
+        let back = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(back.dataset.transfer_syntax().uid(), "1.2.840.10008.1.2.2");
+        assert_eq!(back.get_str(Tag::PATIENT_ID), "P1");
+        assert_eq!(back.dataset.len(), 2, "sequence and PatientID");
+    }
+
+    #[test]
+    fn part_10_truncated_inside_an_undefined_sequence_is_partial() {
+        let mut dataset = Dataset::new();
+        dataset.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, crate::uids::CT_IMAGE_STORAGE);
+        dataset.insert_str(Tag::SOP_INSTANCE_UID, Vr::Ui, "1.2.3");
+        let mut item = Dataset::new();
+        item.insert_str(Tag::PATIENT_ID, Vr::Lo, "P2");
+        dataset.insert_sequence(Tag::new(0x0008, 0x1110)).push(item);
+        dataset.insert_str(Tag::PATIENT_ID, Vr::Lo, "P1");
+        let file = DicomFile::from_dataset(dataset);
+        let bytes = file.to_bytes(&WriteOptions::default()).unwrap();
+        // Cut at the item delimiter: everything before it is present, the
+        // delimiter and sequence delimiter that closed the item are not.
+        let cut = bytes
+            .windows(4)
+            .position(|w| w == [0xFE, 0xFF, 0x0D, 0xE0])
+            .expect("the undefined-length item delimiter is present");
+        let truncated = &bytes[..cut];
+        let back = DicomFile::from_bytes(truncated, &ReadOptions::default()).unwrap();
+        assert!(
+            back.is_partial,
+            "a missing item delimiter marks the file partial"
+        );
+        assert!(back
+            .dataset
+            .try_get_sequence(Tag::new(0x0008, 0x1110))
+            .is_some());
+    }
+
+    #[test]
+    fn a_trailing_partial_header_marks_a_file_partial_and_fails_a_bare_body() {
+        // from_bytes parses with partial_on_eof: garbage that starts an element
+        // header cannot be a complete dataset, so the file is marked partial
+        // (T8 still preserves the elements before it).
+        let mut dataset = Dataset::new();
+        dataset.insert_str(Tag::PATIENT_ID, Vr::Lo, "P1");
+        let mut body = Vec::new();
+        DicomWriter::new(WriteOptions::default())
+            .write_dataset(&dataset, &syntaxes::EXPLICIT_VR_LITTLE_ENDIAN, &mut body)
+            .unwrap();
+        body.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let file = DicomFile::from_bytes(&body, &ReadOptions::default()).unwrap();
+        assert!(
+            file.is_partial,
+            "a partial trailing header marks the file partial"
+        );
+        assert_eq!(file.get_str(Tag::PATIENT_ID), "P1");
+
+        // open_dataset_body promises a typed error for a truncated body, not a
+        // silently shortened dataset.
+        let path = temp_file("trailing-header");
+        std::fs::write(&path, &body).unwrap();
+        let error = DicomFile::open_dataset_body(
+            &path,
+            syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+            &ReadOptions::default(),
+        )
+        .expect_err("a trailing partial header is a truncated bare body");
+        assert!(
+            error.to_string().contains("truncated dataset body"),
+            "{error}"
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

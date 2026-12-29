@@ -12,10 +12,10 @@ use crate::model::tag::Tag;
 use crate::model::vr::Vr;
 use crate::sr::code_item::CodeItem;
 use crate::sr::content_item::{
-    children_of, concept_name_of, has_value_of, relationship_of, scoord3d_value_of,
-    scoord_value_of, tags, tcoord_value_of, value_type_of, waveform_references_of, ContentItem,
-    MeasuredValue, ReferencedSop, SpatialCoordinates, SpatialCoordinates3D, TemporalCoordinates,
-    ValueType,
+    children_of, concept_name_of, has_value_of, pixel_origin_interpretation_of, relationship_of,
+    scoord3d_value_of, scoord_value_of, tags, tcoord_value_of, value_type_of,
+    waveform_references_of, ContentItem, MeasuredValue, ReferencedSop, SpatialCoordinates,
+    SpatialCoordinates3D, TableValue, TemporalCoordinates, ValueType,
 };
 use std::path::Path;
 
@@ -165,6 +165,8 @@ impl StructuredReport {
             tags::REFERENCED_TIME_OFFSETS,
             tags::REFERENCED_DATE_TIME,
             tags::NUMERIC_VALUE_QUALIFIER_CODE_SEQUENCE,
+            tags::PIXEL_ORIGIN_INTERPRETATION,
+            tags::TABULATED_VALUES_SEQUENCE,
         ] {
             self.file.dataset.remove(&tag);
         }
@@ -479,6 +481,7 @@ fn concept_name_required(value_type: ValueType) -> bool {
             | ValueType::Time
             | ValueType::UidRef
             | ValueType::PersonName
+            | ValueType::Table
     )
 }
 
@@ -629,6 +632,12 @@ fn validate_item(item: &Dataset, root: &Dataset, path: &[u32], depth: u32) -> Re
                 tcoord_value_of(dataset).ok_or_else(|| invalid("malformed TCOORD".into()))?;
             TemporalCoordinates::new(value.range_type, value.range)?;
         }
+        ValueType::Table => {
+            // Table C.18.10-1: exactly one Tabulated Values Sequence item,
+            // carrying the Type 1 row/column counts and Cell Values Sequence.
+            let sequence = required_sequence(dataset, tags::TABULATED_VALUES_SEQUENCE, 1, Some(1))?;
+            TableValue::read_from(&sequence.items()[0])?;
+        }
         _ => {}
     }
     // C.18.6.1.2 / C.18.9.1.2: the GraphicType fixes how many coordinates the
@@ -638,6 +647,7 @@ fn validate_item(item: &Dataset, root: &Dataset, path: &[u32], depth: u32) -> Re
         ValueType::Scoord => {
             required_text(dataset, tags::GRAPHIC_TYPE, Vr::Cs)?;
             required_numeric(dataset, tags::GRAPHIC_DATA, Vr::Fl)?;
+            pixel_origin_interpretation_of(dataset)?;
             let value = scoord_value_of(dataset)
                 .ok_or_else(|| invalid("a SCOORD item has malformed GraphicData".into()))?;
             SpatialCoordinates::new(value.graphic_type, &value.points)?;
@@ -692,8 +702,9 @@ mod tests {
     use super::*;
     use crate::sr::code_item::CodeItem;
     use crate::sr::content_item::{
-        ContentValue, GraphicType, GraphicType3D, ReferencedSop, Relationship, SpatialCoordinates,
-        SpatialCoordinates3D, TemporalCoordinates, TemporalRange, TemporalRangeType,
+        ContentValue, GraphicType, GraphicType3D, PixelOriginInterpretation, ReferencedSop,
+        Relationship, SpatialCoordinates, SpatialCoordinates3D, TableValue, TemporalCoordinates,
+        TemporalRange, TemporalRangeType,
     };
 
     #[test]
@@ -1001,6 +1012,15 @@ mod tests {
             .dataset
             .insert_sequence(tags::CONCEPT_CODE_SEQUENCE)
             .push(Dataset::new());
+        report
+            .file
+            .dataset
+            .insert_str(tags::PIXEL_ORIGIN_INTERPRETATION, Vr::Cs, "FRAME");
+        report
+            .file
+            .dataset
+            .insert_sequence(tags::TABULATED_VALUES_SEQUENCE)
+            .push(Dataset::new());
 
         report.set_root(container());
 
@@ -1017,6 +1037,8 @@ mod tests {
             tags::GRAPHIC_TYPE,
             tags::GRAPHIC_DATA,
             tags::CONCEPT_CODE_SEQUENCE,
+            tags::PIXEL_ORIGIN_INTERPRETATION,
+            tags::TABULATED_VALUES_SEQUENCE,
         ] {
             assert!(
                 report.file.dataset.item(&tag).is_none(),
@@ -1380,5 +1402,209 @@ mod tests {
             items.iter().all(|item| item.relationship().is_some()),
             "every top-level item carries a RelationshipType"
         );
+    }
+
+    fn table_value() -> TableValue {
+        let mut cell = Dataset::new();
+        cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
+        cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1.5\\2.5");
+        TableValue::new(2, 2, vec![cell]).unwrap()
+    }
+
+    #[test]
+    fn table_items_validate_and_round_trip() {
+        let name = CodeItem::new("126000", "DCM").with_meaning("Table");
+        let mut root = container();
+        root.add_child(ContentItem::table(
+            name.clone(),
+            Relationship::Contains,
+            table_value(),
+        ));
+        let report = report_with(root);
+        report.validate().unwrap();
+
+        let mut bytes = Vec::new();
+        report.write_to(&mut bytes).unwrap();
+        let reopened = StructuredReport::from_bytes(&bytes).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(
+            reopened.content_items()[0].table_value(),
+            Some(table_value())
+        );
+
+        // Missing Type 1 NumberOfTableRows inside the tabulated item.
+        let mut child =
+            ContentItem::table(name.clone(), Relationship::Contains, table_value()).into_dataset();
+        child
+            .sequence_mut(tags::TABULATED_VALUES_SEQUENCE)
+            .unwrap()
+            .items_mut()[0]
+            .remove(tags::NUMBER_OF_TABLE_ROWS);
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+
+        // Wrong VR for Type 1 NumberOfTableColumns.
+        let mut child =
+            ContentItem::table(name.clone(), Relationship::Contains, table_value()).into_dataset();
+        child
+            .sequence_mut(tags::TABULATED_VALUES_SEQUENCE)
+            .unwrap()
+            .items_mut()[0]
+            .insert_value_with_vr(tags::NUMBER_OF_TABLE_COLUMNS, Vr::Us, 2u16);
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+
+        // Missing Type 1 CellValuesSequence.
+        let mut child =
+            ContentItem::table(name.clone(), Relationship::Contains, table_value()).into_dataset();
+        child
+            .sequence_mut(tags::TABULATED_VALUES_SEQUENCE)
+            .unwrap()
+            .items_mut()[0]
+            .remove(tags::CELL_VALUES_SEQUENCE);
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+
+        // More than one Tabulated Values Sequence item (C.18.10 allows one).
+        let mut child =
+            ContentItem::table(name.clone(), Relationship::Contains, table_value()).into_dataset();
+        child
+            .sequence_mut(tags::TABULATED_VALUES_SEQUENCE)
+            .unwrap()
+            .push(Dataset::new());
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+
+        // TABLE requires a ConceptNameCodeSequence (C.17-5).
+        let mut child =
+            ContentItem::table(name, Relationship::Contains, table_value()).into_dataset();
+        child.remove(tags::CONCEPT_NAME);
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+    }
+
+    #[test]
+    fn referenced_frame_and_segment_numbers_validate() {
+        let name = CodeItem::new("121071", "DCM").with_meaning("Finding");
+        let reference = ReferencedSop::new("1.2.840.10008.5.1.4.1.1.2", "1.2.3")
+            .with_referenced_frame_numbers(vec![1, 2]);
+        let image = || {
+            ContentItem::referenced_sop(
+                name.clone(),
+                Relationship::Contains,
+                ValueType::Image,
+                reference.clone(),
+            )
+        };
+        let mut root = container();
+        root.add_child(image());
+        report_with(root).validate().unwrap();
+
+        // Frame 0 is invalid (frames are 1-based).
+        let mut child = image().into_dataset();
+        child
+            .sequence_mut(tags::REFERENCED_SOP_SEQUENCE)
+            .unwrap()
+            .items_mut()[0]
+            .insert_str(tags::REFERENCED_FRAME_NUMBER, Vr::Is, "0");
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+
+        // Frame and segment attributes must carry their VRs (IS / US).
+        let mut child = image().into_dataset();
+        child
+            .sequence_mut(tags::REFERENCED_SOP_SEQUENCE)
+            .unwrap()
+            .items_mut()[0]
+            .insert_str(tags::REFERENCED_FRAME_NUMBER, Vr::Lo, "1");
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+
+        let mut child = image().into_dataset();
+        child
+            .sequence_mut(tags::REFERENCED_SOP_SEQUENCE)
+            .unwrap()
+            .items_mut()[0]
+            .insert_str(tags::REFERENCED_SEGMENT_NUMBER, Vr::Is, "2");
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        assert!(report_with(root).validate().is_err());
+
+        // Valid segment numbers pass, and the whole reference round-trips.
+        let with_segments = reference
+            .clone()
+            .with_referenced_segment_numbers(vec![2, 4]);
+        let mut root = container();
+        root.add_child(ContentItem::referenced_sop(
+            name,
+            Relationship::Contains,
+            ValueType::Image,
+            with_segments.clone(),
+        ));
+        let report = report_with(root);
+        report.validate().unwrap();
+        let mut bytes = Vec::new();
+        report.write_to(&mut bytes).unwrap();
+        let reopened = StructuredReport::from_bytes(&bytes).unwrap();
+        reopened.validate().unwrap();
+        assert_eq!(
+            reopened.content_items()[0].referenced_sops(),
+            vec![with_segments]
+        );
+    }
+
+    #[test]
+    fn pixel_origin_interpretation_validates_and_round_trips() {
+        let name = CodeItem::new("121071", "DCM").with_meaning("Finding");
+        let scoord2d = SpatialCoordinates::new(GraphicType::Point, &[(1.0, 1.0)])
+            .unwrap()
+            .with_pixel_origin_interpretation(PixelOriginInterpretation::Frame);
+        let scoord3d = SpatialCoordinates3D::new(
+            GraphicType3D::Point,
+            &[(0.0, 0.0, 0.0)],
+            "1.2.840.10008.1.2.3",
+        )
+        .unwrap();
+
+        let mut root = container();
+        root.add_child(ContentItem::scoord(
+            name.clone(),
+            Relationship::Contains,
+            scoord2d.clone(),
+        ));
+        root.add_child(ContentItem::scoord3d(
+            name.clone(),
+            Relationship::Contains,
+            scoord3d.clone(),
+        ));
+        let report = report_with(root);
+        report.validate().unwrap();
+        let mut bytes = Vec::new();
+        report.write_to(&mut bytes).unwrap();
+        let reopened = StructuredReport::from_bytes(&bytes).unwrap();
+        reopened.validate().unwrap();
+        let items = reopened.content_items();
+        assert_eq!(items[0].scoord_value(), Some(scoord2d));
+        assert_eq!(items[1].scoord3d_value(), Some(scoord3d));
+
+        // An invalid enumerated value fails validation with a typed error.
+        let mut child = ContentItem::scoord(
+            name.clone(),
+            Relationship::Contains,
+            SpatialCoordinates::new(GraphicType::Point, &[(1.0, 1.0)]).unwrap(),
+        )
+        .into_dataset();
+        child.insert_str(tags::PIXEL_ORIGIN_INTERPRETATION, Vr::Cs, "BOGUS");
+        let mut root = container();
+        root.add_child(ContentItem::from_dataset(child));
+        let error = report_with(root).validate().unwrap_err().to_string();
+        assert!(error.contains("Pixel Origin Interpretation"), "{error}");
     }
 }

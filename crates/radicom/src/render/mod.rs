@@ -423,12 +423,7 @@ impl GrayscaleRenderOptions {
         // Fall back to a per-frame (0028,9132) VOI LUT when no top-level
         // (0028,3010) table was supplied (enhanced multi-frame, PR-NV-1).
         let voi_lut = voi_lut.or_else(|| functional_voi_lut(&functional));
-        let rescale_intercept = first_number(dataset, Tag::RESCALE_INTERCEPT)
-            .or_else(|| first_number_from_element(functional.element(Tag::RESCALE_INTERCEPT)?))
-            .unwrap_or(0.0);
-        let rescale_slope = first_number(dataset, Tag::RESCALE_SLOPE)
-            .or_else(|| first_number_from_element(functional.element(Tag::RESCALE_SLOPE)?))
-            .unwrap_or(1.0);
+        let (rescale_slope, rescale_intercept) = frame_rescale(dataset, frame);
 
         // A VOI LUT Sequence takes precedence over WindowCenter/Width (docs):
         // when its first item is usable, no window is required. The provenance
@@ -440,7 +435,9 @@ impl GrayscaleRenderOptions {
             (Some(window), WindowSource::Dataset)
         } else if let Some(window) = window_from_functional(&functional) {
             (Some(window), WindowSource::FunctionalGroup)
-        } else if let Some(window) = window_from_pixel_value_range(dataset) {
+        } else if let Some(window) =
+            window_from_pixel_value_range(dataset, rescale_slope, rescale_intercept)
+        {
             (Some(window), WindowSource::ImagePixelValue)
         } else {
             (None, WindowSource::Auto)
@@ -542,7 +539,7 @@ impl GrayscaleRenderOptions {
         // the same modality stage before deriving center/width (PR-03; matches
         // fo-dicom `FromHistogram`, which scales WindowStart/End by slope).
         let mut base = GrayscaleRenderOptions::from_window_level(0.0, 1.0);
-        base.apply_dataset_modality_and_invert(dataset);
+        base.apply_dataset_modality_and_invert_for_frame(dataset, frame);
         let (min, max) = match &base.modality_lut {
             Some(lut) => (lut.map(start), lut.map(end)),
             None => (
@@ -561,7 +558,7 @@ impl GrayscaleRenderOptions {
     /// are mapped through the modality LUT first.
     pub fn from_min_max(dataset: &Dataset, frame: u32) -> Result<Self, Error> {
         let mut base = GrayscaleRenderOptions::from_window_level(0.0, 1.0);
-        base.apply_dataset_modality_and_invert(dataset);
+        base.apply_dataset_modality_and_invert_for_frame(dataset, frame);
 
         let (buffer, depth, width, height) = frame_sample_buffer(dataset, frame)?;
         let raw = buffer.data()?;
@@ -578,6 +575,7 @@ impl GrayscaleRenderOptions {
     /// automatic window never materializes a lazy frame.
     pub(crate) fn from_min_max_reader(
         dataset: &Dataset,
+        frame: u32,
         reader: &FrameReader,
     ) -> Result<Self, Error> {
         if reader.layout().samples != 1 {
@@ -586,7 +584,7 @@ impl GrayscaleRenderOptions {
             ));
         }
         let mut base = GrayscaleRenderOptions::from_window_level(0.0, 1.0);
-        base.apply_dataset_modality_and_invert(dataset);
+        base.apply_dataset_modality_and_invert_for_frame(dataset, frame);
         let pad = padding_range(dataset);
         let depth = reader.layout().depth;
         let mut range = None;
@@ -651,6 +649,16 @@ impl GrayscaleRenderOptions {
     /// `(0028,0107)` (REND-04 `from_image_pixel_value_tags`, docs priority 3).
     /// Errors when either tag is absent.
     pub fn from_image_pixel_value_tags(dataset: &Dataset) -> Result<Self, Error> {
+        Self::from_image_pixel_value_tags_for_frame(dataset, 0)
+    }
+
+    /// Frame-specific variant of [`Self::from_image_pixel_value_tags`]: the
+    /// rescale slope/intercept comes from the frame's functional group when the
+    /// top level omits it.
+    pub fn from_image_pixel_value_tags_for_frame(
+        dataset: &Dataset,
+        frame: u32,
+    ) -> Result<Self, Error> {
         let (smallest, largest) = match (
             first_number(dataset, Tag::SMALLEST_IMAGE_PIXEL_VALUE),
             first_number(dataset, Tag::LARGEST_IMAGE_PIXEL_VALUE),
@@ -668,8 +676,7 @@ impl GrayscaleRenderOptions {
         let (low, high) = match parse_modality_lut(dataset) {
             Some(lut) => (lut.map(smallest), lut.map(largest)),
             None => {
-                let slope = first_number(dataset, Tag::RESCALE_SLOPE).unwrap_or(1.0);
-                let intercept = first_number(dataset, Tag::RESCALE_INTERCEPT).unwrap_or(0.0);
+                let (slope, intercept) = frame_rescale(dataset, frame);
                 (smallest * slope + intercept, largest * slope + intercept)
             }
         };
@@ -677,7 +684,7 @@ impl GrayscaleRenderOptions {
             (low + high) / 2.0,
             (high - low).abs().max(1.0),
         );
-        base.apply_dataset_modality_and_invert(dataset);
+        base.apply_dataset_modality_and_invert_for_frame(dataset, frame);
         Ok(base)
     }
 
@@ -732,10 +739,18 @@ impl GrayscaleRenderOptions {
     /// Applies the rescale/modality-LUT and inversion rules shared by the
     /// dataset-driven factories (docs).
     fn apply_dataset_modality_and_invert(&mut self, dataset: &Dataset) {
+        self.apply_dataset_modality_and_invert_for_frame(dataset, 0);
+    }
+
+    /// Frame-aware form: rescale slope/intercept fall back to the frame's
+    /// Pixel Value Transformation Sequence (0028,9145) when absent at the top
+    /// level, matching fo-dicom's flattened functional groups.
+    fn apply_dataset_modality_and_invert_for_frame(&mut self, dataset: &Dataset, frame: u32) {
         // Numeric-first like the rest of the factory chain (docs): a rescale
         // stored in a binary attribute must not be read as lossy text.
-        self.rescale_slope = first_number(dataset, Tag::RESCALE_SLOPE).unwrap_or(1.0);
-        self.rescale_intercept = first_number(dataset, Tag::RESCALE_INTERCEPT).unwrap_or(0.0);
+        let (slope, intercept) = frame_rescale(dataset, frame);
+        self.rescale_slope = slope;
+        self.rescale_intercept = intercept;
         self.modality_lut = parse_modality_lut(dataset);
         if self.modality_lut.is_some() {
             self.rescale_slope = 1.0;
@@ -1025,9 +1040,35 @@ fn window_from_window_level(dataset: &Dataset) -> Option<(f64, f64)> {
     Some((center, width))
 }
 
+/// Resolves the rescale slope/intercept for `frame`: top-level attributes win,
+/// else the frame's Pixel Value Transformation Sequence `(0028,9145)`.
+fn frame_rescale(dataset: &Dataset, frame: u32) -> (f64, f64) {
+    let functional = FunctionalGroupValues::new(dataset, frame);
+    let slope = first_number(dataset, Tag::RESCALE_SLOPE)
+        .or_else(|| {
+            functional
+                .element(Tag::RESCALE_SLOPE)
+                .and_then(first_number_from_element)
+        })
+        .unwrap_or(1.0);
+    let intercept = first_number(dataset, Tag::RESCALE_INTERCEPT)
+        .or_else(|| {
+            functional
+                .element(Tag::RESCALE_INTERCEPT)
+                .and_then(first_number_from_element)
+        })
+        .unwrap_or(0.0);
+    (slope, intercept)
+}
+
 /// Resolves Smallest/LargestImagePixelValue into a min/max window (docs
-/// priority 3).
-fn window_from_pixel_value_range(dataset: &Dataset) -> Option<(f64, f64)> {
+/// priority 3), converting the stored-value bounds with the frame's resolved
+/// rescale (or a Modality LUT when present).
+fn window_from_pixel_value_range(
+    dataset: &Dataset,
+    rescale_slope: f64,
+    rescale_intercept: f64,
+) -> Option<(f64, f64)> {
     let smallest = first_number(dataset, Tag::SMALLEST_IMAGE_PIXEL_VALUE)?;
     let largest = first_number(dataset, Tag::LARGEST_IMAGE_PIXEL_VALUE)?;
     // A degenerate or inverted range is not a window; fall through to FromMinMax
@@ -1040,11 +1081,10 @@ fn window_from_pixel_value_range(dataset: &Dataset) -> Option<(f64, f64)> {
     // route the bounds through it exactly like `from_min_max`/`from_bit_range`.
     let (low, high) = match parse_modality_lut(dataset) {
         Some(lut) => (lut.map(smallest), lut.map(largest)),
-        None => {
-            let slope = first_number(dataset, Tag::RESCALE_SLOPE).unwrap_or(1.0);
-            let intercept = first_number(dataset, Tag::RESCALE_INTERCEPT).unwrap_or(0.0);
-            (smallest * slope + intercept, largest * slope + intercept)
-        }
+        None => (
+            smallest * rescale_slope + rescale_intercept,
+            largest * rescale_slope + rescale_intercept,
+        ),
     };
     if low >= high {
         return None;
@@ -1068,7 +1108,11 @@ pub(crate) fn first_number_from_element(element: &DicomElement) -> Option<f64> {
         return Some(v);
     }
     let text = element_text(element)?;
-    text.split('\\').next()?.trim().parse::<f64>().ok()
+    text.split('\\')
+        .next()?
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+        .parse::<f64>()
+        .ok()
 }
 
 fn element_text(element: &DicomElement) -> Option<&str> {
@@ -1719,12 +1763,11 @@ fn render_grayscale_with_threshold(
     );
     let count = width as usize * height as usize;
     let resolve_window = |options: &mut GrayscaleRenderOptions, range| {
-        // The pixel range is scaled by the top-level modality metadata, as in
-        // `from_min_max`. The display still uses the frame's rescale settings.
-        let mut top_level = GrayscaleRenderOptions::from_window_level(0.0, 1.0);
-        top_level.apply_dataset_modality_and_invert(dataset);
+        // Scale the pixel range with the options the render actually uses
+        // (including a frame-specific functional-group rescale), matching
+        // `from_min_max` and `from_min_max_reader`.
         (options.window_center, options.window_width) =
-            top_level.window_from_sample_range(range, &depth)?;
+            options.window_from_sample_range(range, &depth)?;
         Ok::<_, Error>(())
     };
 
@@ -1737,18 +1780,18 @@ fn render_grayscale_with_threshold(
         resolve_window(&mut options, range)?;
     }
 
-    // 1-bit (bilevel) frames are packed continuously, LSB first (PS3.5 §8.1.1).
-    // They are display-black/white, not windowed data.
+    // 1-bit frames are packed continuously; the SOP class decides the bit
+    // order. Samples are stored values 0/1 and go through the same window or
+    // VOI LUT stage as other monochrome data (with no window metadata the
+    // automatic 0..1 window still produces black/white).
     if bits == 1 {
         adjust_options(&mut options);
         // Multi-frame Single Bit Secondary Capture packs MSB first (fo-dicom
         // `Render/PixelData.cs:116-131` calls ReverseBits for this SOP class).
         let samples = single_bit_samples(raw, count, is_multi_frame_single_bit(dataset));
-        let invert = options.invert;
         let mut bytes = Vec::with_capacity(count * 4);
         for v in samples {
-            let white = (v != 0) ^ invert;
-            let gray = if white { 255u8 } else { 0u8 };
+            let gray = options.map(f64::from(v));
             bytes.extend_from_slice(&[gray, gray, gray, 0xFF]);
         }
         return Ok((RawImage::new(width, height, bytes), options));
@@ -1991,7 +2034,7 @@ pub fn render_frame(dataset: &Dataset, frame: u32) -> Result<RawImage, Error> {
     }
     let decoded = DecodedFrame::decode(dataset, frame)?;
     let mut params = RenderParams::from_dataset_unresolved(dataset, frame)?;
-    engine::resolve_auto_window(&mut params, dataset, decoded.reader())?;
+    engine::resolve_auto_window(&mut params, dataset, frame, decoded.reader())?;
     render_to_image(decoded.reader(), decoded.info(), &params)
 }
 
@@ -2053,7 +2096,7 @@ fn render_overlays_on(
 ) -> Result<RawImage, Error> {
     let decoded = DecodedFrame::decode(render_dataset, render_frame)?;
     let mut params = RenderParams::from_dataset_unresolved(render_dataset, render_frame)?;
-    engine::resolve_auto_window(&mut params, render_dataset, decoded.reader())?;
+    engine::resolve_auto_window(&mut params, render_dataset, render_frame, decoded.reader())?;
     params.overlays = engine::load_overlays(
         overlay_dataset,
         &OverlayData::from_dataset(overlay_dataset),
@@ -2156,7 +2199,9 @@ pub struct DicomImage {
     width: u32,
     height: u32,
     number_of_frames: u32,
-    samples_per_pixel: u16,
+    /// True only for MONOCHROME1/MONOCHROME2; a single sample per pixel is
+    /// not enough (PALETTE COLOR is colour data).
+    grayscale: bool,
     /// LUT tables parsed once at construction and reused for every frame.
     voi_lut: Option<Arc<VoiLut>>,
     modality_lut: Option<Arc<ModalityLut>>,
@@ -2268,13 +2313,19 @@ impl DicomImage {
             // what must not happen at construction (B1).
             crate::pixel::codec::codec_registry().get_codec(&owned.transfer_syntax())?;
         }
-        let (width, height, number_of_frames, samples_per_pixel) = {
+        let (width, height, number_of_frames, grayscale) = {
             let pixel = PixelDataRef::from_dataset(&owned)?;
+            let photometric = pixel
+                .photometric_interpretation()
+                .unwrap_or_else(|| PhotometricInterpretation::infer_from_dataset(&owned));
             (
                 pixel.width(),
                 pixel.height(),
                 pixel.number_of_frames(),
-                pixel.samples_per_pixel(),
+                matches!(
+                    photometric,
+                    PhotometricInterpretation::Monochrome1 | PhotometricInterpretation::Monochrome2
+                ),
             )
         };
         // The palette LUT and overlay planes are resolved once per image, like
@@ -2305,7 +2356,7 @@ impl DicomImage {
             width,
             height,
             number_of_frames,
-            samples_per_pixel,
+            grayscale,
         })
     }
 
@@ -2341,9 +2392,10 @@ impl DicomImage {
         self.number_of_frames
     }
 
-    /// True for a single-sample (grayscale) image.
+    /// True for a monochrome image (MONOCHROME1/MONOCHROME2). PALETTE COLOR
+    /// has one sample per pixel but is colour data and returns false.
     pub fn is_grayscale(&self) -> bool {
-        self.samples_per_pixel == 1
+        self.grayscale
     }
 
     /// The frame the default `render` draws.
@@ -2526,8 +2578,7 @@ impl DicomImage {
     }
 
     fn render_frame_with_info(&self, frame: u32) -> Result<RenderedImage, Error> {
-        let (image, options) = self.render_frame_details(frame)?;
-        let mut info = ImageInfo::from_dataset(&self.dataset, frame)?;
+        let (image, options, mut info) = self.render_frame_details(frame)?;
         if let Some(options) = &options {
             info.apply_effective_options(options, self.window_override.is_some());
         }
@@ -2695,14 +2746,14 @@ impl DicomImage {
     fn render_frame_details(
         &self,
         frame: u32,
-    ) -> Result<(RawImage, Option<GrayscaleRenderOptions>), Error> {
+    ) -> Result<(RawImage, Option<GrayscaleRenderOptions>, ImageInfo), Error> {
         let (data, decoded_frame, overlay_frame) = self.frame_source(frame)?;
         let dataset = data.as_dataset();
         let decoded = DecodedFrame::decode(dataset, decoded_frame)?;
         let (params, options) =
             self.render_params(dataset, decoded.reader(), decoded_frame, overlay_frame)?;
         let image = render_to_image(decoded.reader(), decoded.info(), &params)?;
-        Ok((image, options))
+        Ok((image, options, decoded.info().clone()))
     }
 
     /// The dataset and frame index a render or decode starts from, plus the
@@ -3023,7 +3074,7 @@ impl DicomImage {
         if self.show_overlays {
             params.overlays = engine::load_overlays(&self.dataset, &self.overlays, overlay_frame);
         }
-        engine::resolve_auto_window(&mut params, dataset, reader)?;
+        engine::resolve_auto_window(&mut params, dataset, frame, reader)?;
         let options = grayscale.then(|| params.grayscale.clone());
         Ok((params, options))
     }
@@ -5349,7 +5400,7 @@ mod tests {
         let mut ds = gray_image(1, 1, 8, &[0], None, None);
         ds.insert_value(Tag::SMALLEST_IMAGE_PIXEL_VALUE, 200u16);
         ds.insert_value(Tag::LARGEST_IMAGE_PIXEL_VALUE, 100u16);
-        assert!(super::window_from_pixel_value_range(&ds).is_none());
+        assert!(super::window_from_pixel_value_range(&ds, 1.0, 0.0).is_none());
 
         // A slope ≠ 1 scales both bounds into the map() domain.
         let mut ds = gray_image(1, 1, 16, &[0], None, None);
@@ -5357,7 +5408,7 @@ mod tests {
         ds.insert_value(Tag::LARGEST_IMAGE_PIXEL_VALUE, 200u16);
         ds.insert_str(Tag::RESCALE_SLOPE, Vr::Ds, "3");
         ds.insert_str(Tag::RESCALE_INTERCEPT, Vr::Ds, "-10");
-        let (center, width) = super::window_from_pixel_value_range(&ds).unwrap();
+        let (center, width) = super::window_from_pixel_value_range(&ds, 3.0, -10.0).unwrap();
         // stored [100,200] → physical [290,590]: centre 440, width 300
         assert_eq!(center, 440.0);
         assert_eq!(width, 300.0);
@@ -9105,7 +9156,7 @@ mod tests {
         ds.insert_str(Tag::RESCALE_SLOPE, Vr::Ds, "2");
         let expected = GrayscaleRenderOptions::from_min_max(&ds, 0).unwrap();
         let decoded = DecodedFrame::decode(&ds, 0).unwrap();
-        let actual = GrayscaleRenderOptions::from_min_max_reader(&ds, decoded.reader()).unwrap();
+        let actual = GrayscaleRenderOptions::from_min_max_reader(&ds, 0, decoded.reader()).unwrap();
         assert_eq!(
             (actual.window_center, actual.window_width),
             (expected.window_center, expected.window_width)
@@ -9533,5 +9584,148 @@ mod tests {
         assert_eq!(target.rows.len(), 2);
         assert_eq!(target.rows[0], vec![10, 10, 10, 255, 20, 20, 20, 255]);
         assert!(target.finished);
+    }
+
+    #[test]
+    fn functional_group_rescale_scales_the_automatic_window() {
+        // 0..4095 stored with a functional-group intercept of -1024 must give
+        // a window in physical units (centre 1023.5, width 4095), not the
+        // unscaled stored-value window.
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::ROWS, 1u16);
+        ds.insert_value(Tag::COLUMNS, 2u16);
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        ds.insert_value(Tag::BITS_ALLOCATED, 16u16);
+        ds.insert_value(Tag::BITS_STORED, 12u16);
+        ds.insert_value(Tag::HIGH_BIT, 11u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        ds.insert_value(Tag::SMALLEST_IMAGE_PIXEL_VALUE, 0u16);
+        ds.insert_value(Tag::LARGEST_IMAGE_PIXEL_VALUE, 4095u16);
+        let mut pvt = Dataset::new();
+        pvt.insert_str(Tag::RESCALE_SLOPE, Vr::Ds, "1");
+        pvt.insert_str(Tag::RESCALE_INTERCEPT, Vr::Ds, "-1024");
+        let mut shared = Dataset::new();
+        shared
+            .insert_sequence(Tag::PIXEL_VALUE_TRANSFORMATION_SEQUENCE)
+            .push(pvt);
+        ds.insert_sequence(Tag::SHARED_FUNCTIONAL_GROUPS_SEQUENCE)
+            .push(shared);
+        ds.set_transfer_syntax(
+            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+        );
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0u16.to_ne_bytes());
+        bytes.extend_from_slice(&4095u16.to_ne_bytes());
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ow,
+                std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(bytes)),
+            ),
+        ));
+
+        let options = GrayscaleRenderOptions::from_dataset_frame(&ds, 0).unwrap();
+        assert_eq!(options.window_center, 1023.5);
+        assert_eq!(options.window_width, 4095.0);
+        let rendered = DicomImage::from_dataset(&ds)
+            .unwrap()
+            .render_with_info()
+            .unwrap();
+        assert_eq!(rendered.info.window, Some((1023.5, 4095.0)));
+        assert_eq!(
+            rendered.image.as_bytes(),
+            &[0, 0, 0, 255, 255, 255, 255, 255]
+        );
+    }
+
+    #[test]
+    fn one_bit_grayscale_honours_an_explicit_window() {
+        // Two 1-bit pixels at stored values 0 and 1, with Window C=0.5 W=2:
+        // the window maps them to 127 and 255 instead of the old fixed 0/255.
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::ROWS, 1u16);
+        ds.insert_value(Tag::COLUMNS, 2u16);
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        ds.insert_value(Tag::BITS_ALLOCATED, 1u16);
+        ds.insert_value(Tag::BITS_STORED, 1u16);
+        ds.insert_value(Tag::HIGH_BIT, 0u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        ds.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "0.5");
+        ds.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "2");
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ob,
+                std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(vec![0b10u8])),
+            ),
+        ));
+        ds.set_transfer_syntax(
+            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+        );
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        assert_eq!(
+            image.render().unwrap().as_bytes(),
+            &[127, 127, 127, 255, 255, 255, 255, 255]
+        );
+        assert_eq!(
+            image.render16(RowFormat::Gray16).unwrap().bytes,
+            vec![0xFF, 0x7F, 0xFF, 0xFF]
+        );
+    }
+
+    #[test]
+    fn palette_color_image_is_not_reported_as_grayscale() {
+        assert!(!DicomImage::from_dataset(&palette_image())
+            .unwrap()
+            .is_grayscale());
+        assert!(
+            DicomImage::from_dataset(&gray_image(1, 1, 8, &[0], None, None))
+                .unwrap()
+                .is_grayscale()
+        );
+    }
+
+    #[test]
+    fn pixel_aspect_ratio_scales_the_display_height() {
+        let mut ds = gray_image(2, 3, 8, &[0; 6], Some(127.5), Some(255.0));
+        ds.insert_str(Tag::PIXEL_ASPECT_RATIO, Vr::Is, "2\\1");
+        let image = DicomImage::from_dataset(&ds).unwrap();
+        assert_eq!(image.info().unwrap().pixel_aspect_ratio, Some(2.0));
+        let rendered = image.render().unwrap();
+        assert_eq!(
+            (rendered.width(), rendered.height()),
+            (2, 6),
+            "vertical/horizontal ratio 2 doubles the displayed height"
+        );
+    }
+
+    #[test]
+    fn nul_padded_is_and_ds_values_are_read_tolerantly() {
+        let mut ds = gray_image(2, 1, 8, &[10, 200], None, None);
+        ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, "2\0");
+        ds.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128\0");
+        ds.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256\0");
+        ds.insert_or_update(crate::model::item::DicomItem::Element(
+            crate::model::element::DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ob,
+                std::sync::Arc::new(crate::model::buffer::MemoryBuffer::from(vec![
+                    10u8, 200, 20, 30,
+                ])),
+            ),
+        ));
+        let pixel = PixelDataRef::from_dataset(&ds).unwrap();
+        assert_eq!(pixel.number_of_frames(), 2);
+        assert_eq!(
+            pixel.get_frame(1).unwrap().data().unwrap().as_ref(),
+            &[20u8, 30]
+        );
+        let options = GrayscaleRenderOptions::from_dataset_frame(&ds, 0).unwrap();
+        assert_eq!(
+            (options.window_center, options.window_width),
+            (128.0, 256.0)
+        );
     }
 }

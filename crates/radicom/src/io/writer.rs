@@ -4,7 +4,7 @@
 //! an explicit-length sequence can never disagree with its own byte count.
 
 use crate::encoding::charset::{
-    charset_encoding, encode_multi_charset_with_strict, is_strict_ascii_term,
+    charset_encoding, encode_multi_charset_declared, is_jis_x_0201_term, is_strict_ascii_term,
     iso2022_designator_for_term,
 };
 use crate::error::{DataError, Error};
@@ -54,6 +54,9 @@ struct Charsets {
     /// True when the first term is ISO_IR 6 / ISO 2022 IR 6, whose wire form is
     /// strict 7-bit ASCII even though encoding_rs maps `ASCII` to windows-1252.
     strict_ascii: bool,
+    /// True when a declared term is ISO_IR 13 / ISO 2022 IR 13, whose wire form
+    /// is JIS X 0201 only. A parse-time Shift_JIS fallback leaves this false.
+    strict_jis0201: bool,
 }
 
 impl Charsets {
@@ -65,6 +68,7 @@ impl Charsets {
                 alternates: c.alternates.clone(),
                 first_designator: c.first_designator,
                 strict_ascii: c.strict_ascii,
+                strict_jis0201: c.strict_jis0201,
             })
         };
         // Only a text encoding of (0008,0005) declares a charset; a
@@ -89,6 +93,7 @@ impl Charsets {
                     alternates: rest.to_vec(),
                     first_designator: None,
                     strict_ascii: false,
+                    strict_jis0201: false,
                 });
             }
             return inherit();
@@ -104,14 +109,20 @@ impl Charsets {
         } else {
             charset_encoding(first)
         };
+        let mut strict_jis0201 = is_jis_x_0201_term(first);
+        let alternates = terms
+            .filter(|term| !term.is_empty())
+            .map(|term| {
+                strict_jis0201 |= is_jis_x_0201_term(term);
+                charset_encoding(term)
+            })
+            .collect();
         Some(Charsets {
             first: first_encoding,
-            alternates: terms
-                .filter(|term| !term.is_empty())
-                .map(charset_encoding)
-                .collect(),
+            alternates,
             first_designator: iso2022_designator_for_term(first),
             strict_ascii: first.is_empty() || is_strict_ascii_term(first),
+            strict_jis0201,
         })
     }
 }
@@ -224,7 +235,12 @@ impl DicomWriter {
         for item_ds in seq.items() {
             let elements = self.measure_dataset(item_ds, syntax, charset)?;
             let payload: u64 = elements.iter().map(|element| element.total).sum();
-            u32_length(seq.tag(), payload)?;
+            // An undefined-length item has no 32-bit length field on the
+            // wire, so it is not limited to 4 GiB (PS3.5 §7.5). Only validate
+            // the payload when the item length is actually written.
+            if self.options.explicit_length_sequence_items {
+                u32_length(seq.tag(), payload)?;
+            }
             items.push(MeasuredItem { payload, elements });
         }
         let defined = self.sequence_has_defined_length(seq, syntax);
@@ -748,13 +764,14 @@ fn encode_value<'a>(
                         && c.first_designator.is_none()
                         && !c.strict_ascii)) =>
         {
-            std::borrow::Cow::Owned(encode_multi_charset_with_strict(
+            std::borrow::Cow::Owned(encode_multi_charset_declared(
                 text,
                 c.first,
                 &c.alternates,
                 e.vr() == Vr::Pn,
                 c.first_designator,
                 c.strict_ascii,
+                c.strict_jis0201,
             ))
         }
         Some(_) => {

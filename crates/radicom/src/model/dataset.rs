@@ -394,9 +394,18 @@ impl Dataset {
     /// Does not validate (M3): the value is stored as given and a validation
     /// failure is only logged. Use [`Self::try_insert_value`] for the channel
     /// that returns [`Error::Validation`].
+    ///
+    /// # Panics
+    /// Panics when an integer value does not fit the dictionary's binary VR
+    /// (for example `insert_value(Tag::ROWS, 70000u32)`); use
+    /// [`Self::try_insert_value`] to handle that as an error. The previous
+    /// behavior silently wrapped the value into the target width.
     pub fn insert_value<V: IntoElement>(&mut self, tag: Tag, value: V) -> &mut Self {
         let vr = self.resolve_vr(&tag, value.preferred_vr(), value.is_negative_integer());
-        self.insert_or_update(value.into_element(tag, vr))
+        match value.try_into_element(tag.clone(), vr) {
+            Ok(element) => self.insert_or_update(element),
+            Err(error) => panic!("{error}"),
+        }
     }
 
     /// Validated [`Self::insert_value`] (M3): an invalid value returns
@@ -408,7 +417,8 @@ impl Dataset {
         value: V,
     ) -> Result<&mut Self, Error> {
         let vr = self.resolve_vr(&tag, value.preferred_vr(), value.is_negative_integer());
-        self.try_insert_or_update(value.into_element(tag, vr))
+        let element = value.try_into_element(tag, vr)?;
+        self.try_insert_or_update(element)
     }
 
     /// Typed insert that forces `vr`, bypassing dictionary resolution
@@ -420,7 +430,10 @@ impl Dataset {
         vr: Vr,
         value: V,
     ) -> &mut Self {
-        self.insert_or_update(value.into_element(tag, vr))
+        match value.try_into_element(tag.clone(), vr) {
+            Ok(element) => self.insert_or_update(element),
+            Err(error) => panic!("{error}"),
+        }
     }
 
     /// Validated [`Self::insert_value_with_vr`] (M3): an invalid value returns
@@ -431,7 +444,8 @@ impl Dataset {
         vr: Vr,
         value: V,
     ) -> Result<&mut Self, Error> {
-        self.try_insert_or_update(value.into_element(tag, vr))
+        let element = value.try_into_element(tag, vr)?;
+        self.try_insert_or_update(element)
     }
 
     /// Typed insert erroring on duplicate tags (Add semantics).
@@ -1233,6 +1247,35 @@ mod tests {
         lenient.insert_value_with_vr(Tag::ACCESSION_NUMBER, Vr::Ae, "SEVENTEEN_CHARS_X");
         assert!(lenient.contains(&Tag::ACCESSION_NUMBER));
         assert!(lenient.validate().is_err());
+    }
+
+    #[test]
+    fn integer_values_outside_the_binary_vr_range_are_rejected() {
+        // ROWS is US: 70000 used to wrap to 4464 and -1 to 65535.
+        let mut ds = Dataset::new();
+        assert!(ds.try_insert_value(Tag::ROWS, 70000u32).is_err());
+        assert!(ds.try_insert_value(Tag::ROWS, -1i32).is_err());
+        assert!(!ds.contains(&Tag::ROWS), "rejected writes leave no element");
+        ds.try_insert_value(Tag::ROWS, 65535u32).unwrap();
+        ds.try_insert_value(Tag::ROWS, 0u32).unwrap();
+
+        let mut signed = Dataset::new();
+        signed
+            .try_insert_value_with_vr(Tag::ROWS, Vr::Ss, -32768i32)
+            .unwrap();
+        assert!(signed
+            .try_insert_value_with_vr(Tag::ROWS, Vr::Ss, 32768i32)
+            .is_err());
+        assert!(signed
+            .try_insert_value_with_vr(Tag::ROWS, Vr::Us, -1i32)
+            .is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit VR US")]
+    fn insert_value_panics_when_the_integer_does_not_fit_its_vr() {
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::ROWS, 70000u32);
     }
 
     #[test]

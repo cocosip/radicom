@@ -141,7 +141,8 @@ impl std::fmt::Display for PersonName {
 /// Parses a DS value: invariant float with fo-dicom's comma-decimal
 /// tolerance (`"1,5"` → 1.5).
 pub fn parse_ds(s: &str) -> Result<f64, crate::error::Error> {
-    let trimmed = s.trim();
+    // Tolerant read path: writers commonly pad trailing value bytes with NUL.
+    let trimmed = s.trim_matches(|c: char| c.is_whitespace() || c == '\0');
     if let Ok(value) = trimmed.parse::<f64>() {
         return Ok(value);
     }
@@ -163,7 +164,8 @@ pub fn format_ds(v: f64) -> String {
 /// Parses an IS value: i32 with fo-dicom's lenient decimal-fraction
 /// truncation (`"3.0"` → 3).
 pub fn parse_is(s: &str) -> Result<i32, crate::error::Error> {
-    let t = s.trim();
+    // Tolerant read path: accept trailing NUL padding like parse_ds.
+    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\0');
     let invalid = || {
         crate::error::Error::Data(crate::error::DataError::Other {
             message: format!("invalid IS value \"{s}\""),

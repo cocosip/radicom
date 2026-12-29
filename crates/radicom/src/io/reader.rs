@@ -322,10 +322,13 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             [only] => *only,
             many => {
                 if *tag == Tag::PIXEL_DATA
-                    && (self.encapsulated || self.bits_allocated.is_some_and(|bits| bits <= 8))
+                    && (self.encapsulated
+                        || (self.explicit_vr && self.bits_allocated.is_some_and(|bits| bits <= 8)))
                 {
-                    // PS3.5 §8.2: encapsulated pixel data is OB; native pixel
-                    // data is OB up to 8 bits and OW above.
+                    // PS3.5 §8.2: encapsulated pixel data is OB. Native pixel
+                    // data may be OB only when it holds at most 8 bits and the
+                    // transfer syntax carries an explicit VR; under Implicit VR
+                    // native Pixel Data is always OW.
                     Vr::Ob
                 } else if many.contains(&Vr::Ob) && many.contains(&Vr::Ow) {
                     Vr::Ow
@@ -631,9 +634,16 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             }
         }
         let tag_pos = self.position()?;
-        // T6/T8: truncation ends the level instead of erroring
+        // T6/T8: at the top level truncation ends the dataset instead of
+        // erroring. Inside a sequence or item it means a missing delimiter (or
+        // a truncated value): the file is partial, not complete.
         if self.source.require(4).is_err() {
-            return Ok(Step::End(LevelEnd::Eof));
+            if mode == Mode::Top
+                && (self.source.is_eof().unwrap_or(false) || !self.options.partial_on_eof)
+            {
+                return Ok(Step::End(LevelEnd::Eof));
+            }
+            return self.truncated_step(tag_pos, 4);
         }
         let (group, element) = self.read_tag(tag_pos)?;
 
@@ -710,14 +720,24 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
 
         let (raw_vr, explicit) = match self.parse_vr(&tag, tag_pos) {
             Ok(v) => v,
-            Err(Error::Reader(ReaderError::Eof { .. })) => return Ok(Step::End(LevelEnd::Eof)),
+            Err(Error::Reader(ReaderError::Eof { position, needed })) => {
+                if mode == Mode::Top && !self.options.partial_on_eof {
+                    return Ok(Step::End(LevelEnd::Eof));
+                }
+                return self.truncated_step(position, needed);
+            }
             Err(e) => return Err(e),
         };
         // The length field is laid out per the VR that was *written*: T9
         // rewrites UN to UL only after this, since UN uses the long form.
         let length = match self.parse_length(raw_vr, explicit, tag_pos) {
             Ok(l) => l,
-            Err(Error::Reader(ReaderError::Eof { .. })) => return Ok(Step::End(LevelEnd::Eof)),
+            Err(Error::Reader(ReaderError::Eof { position, needed })) => {
+                if mode == Mode::Top && !self.options.partial_on_eof {
+                    return Ok(Step::End(LevelEnd::Eof));
+                }
+                return self.truncated_step(position, needed);
+            }
             Err(e) => return Err(e),
         };
         // The value begins *after* the length field, not after the VR. Using the
@@ -1220,7 +1240,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                         Some(len) => Mode::Limited { limit: len as u64 },
                         None => Mode::SequenceDelimiter,
                     };
-                    let end = self.parse_level(observer, None, inner, pos)?;
+                    let end = self.parse_level(observer, stop, inner, pos)?;
                     self.depth -= 1;
                     self.explicit_vr = saved_explicit;
                     self.set_byte_order(saved_be);
@@ -1231,7 +1251,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                     previous = Some(raw);
                 }
                 Step::Item { raw, pos, defined } => {
-                    let end = self.parse_item(observer, pos, defined)?;
+                    let end = self.parse_item(observer, stop, pos, defined)?;
                     // T7: the enclosing SQ may end where an item was expected
                     if matches!(end, LevelEnd::SequenceEnd | LevelEnd::Eof) {
                         break 'level end;
@@ -1246,13 +1266,20 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                     let unknown = Tag::ITEM;
                     observer.on_begin_sequence(&self.ctx(pos), &unknown, None)?;
                     self.enter()?;
-                    let end = self.parse_item(observer, pos, defined)?;
+                    let end = self.parse_item(observer, stop, pos, defined)?;
                     let end = match (end, defined) {
                         (LevelEnd::Eof, _) | (_, Some(_)) => end,
                         // further sibling items and the sequence delimiter
                         // belong to this anonymous sequence
                         (_, None) => {
-                            self.parse_level(observer, None, Mode::SequenceDelimiter, pos)?
+                            // T5: a bare orphan item at EOF needs no synthetic
+                            // sequence delimiter; only keep reading when bytes
+                            // remain for sibling items.
+                            if self.source.require(4).is_err() {
+                                LevelEnd::ItemEnd
+                            } else {
+                                self.parse_level(observer, stop, Mode::SequenceDelimiter, pos)?
+                            }
                         }
                     };
                     self.depth -= 1;
@@ -1269,19 +1296,35 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         // resume there, not inside the item's bytes. (A truncated long-form
         // header that read *past* the end is clamped back to it at the overrun
         // guard above, so this forward seek only has to handle short bodies.)
-        if let Mode::Limited { limit } = mode {
-            let target = level_start.saturating_add(limit);
-            if self.position()? < target {
-                self.source.goto(target).map_err(|e| io_err(e, target))?;
+        if !self.stopped {
+            if let Mode::Limited { limit } = mode {
+                let target = level_start.saturating_add(limit);
+                if self.position()? < target {
+                    self.source.goto(target).map_err(|e| io_err(e, target))?;
+                }
             }
         }
         Ok(end)
+    }
+
+    /// Handles a source that ends while an element header (tag, VR or length)
+    /// is still incomplete, or while a sequence/item delimiter is expected.
+    /// T8 only tolerates garbage *after* a complete dataset: a partial trailing
+    /// header is a truncated file, so the parse is marked partial or errors
+    /// when partial parsing was not requested.
+    fn truncated_step(&mut self, position: u64, needed: u64) -> Result<Step, Error> {
+        self.suspended = true;
+        if !self.options.partial_on_eof {
+            return Err(Error::Reader(ReaderError::Eof { position, needed }));
+        }
+        Ok(Step::End(LevelEnd::Eof))
     }
 
     /// One sequence item body (`FFFE,E000` and its length already read).
     fn parse_item(
         &mut self,
         observer: &mut impl ParseObserver,
+        stop: Option<&dyn Fn(&ParseState) -> bool>,
         pos: u64,
         defined: Option<u32>,
     ) -> Result<LevelEnd, Error> {
@@ -1294,7 +1337,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             Some(len) => Mode::Limited { limit: len as u64 },
             None => Mode::ItemDelimiter,
         };
-        let end = self.parse_level(observer, None, inner, pos)?;
+        let end = self.parse_level(observer, stop, inner, pos)?;
         // PS3.5 §7.8.1: a private creator reservation is scoped to one Item; it
         // does not leak back into the parent and siblings do not inherit it.
         self.restore_private_creators(journal_len);
@@ -1935,8 +1978,9 @@ mod tests {
             "unsigned Pixel Representation selects US"
         );
 
-        // Implicit native Pixel Data: 8-bit is OB, 16-bit is OW.
-        for (bits, expected) in [(8u16, Vr::Ob), (16u16, Vr::Ow)] {
+        // Implicit native Pixel Data is always OW (PS3.5 §8.2: OB requires an
+        // explicit VR; only encapsulated Pixel Data is OB regardless of bits).
+        for (bits, expected) in [(8u16, Vr::Ow), (16u16, Vr::Ow)] {
             let mut bytes = implicit_element(0x0028, 0x0100, &bits.to_le_bytes());
             bytes.extend_from_slice(&implicit_element(0x7FE0, 0x0010, &[0u8; 4]));
             let ds = read_implicit(&bytes).unwrap();
@@ -2637,5 +2681,69 @@ mod coverage_tests {
             inflate_stream(&mut source, 0),
             Err(Error::Reader(ReaderError::Other(_)))
         ));
+    }
+
+    #[test]
+    fn truncated_undefined_sequence_reports_a_partial_parse() {
+        use crate::io::dataset_builder::DatasetBuilder;
+        let mut bytes = Vec::new();
+        // (0008,1140) SQ, undefined length
+        bytes.extend_from_slice(&[0x08, 0x00, 0x40, 0x11, b'S', b'Q', 0, 0]);
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // undefined-length item
+        bytes.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (0008,1150) UI "1.2.3"; the item and sequence delimiters are missing
+        bytes.extend_from_slice(&[0x08, 0x00, 0x50, 0x11, b'U', b'I', 5, 0]);
+        bytes.extend_from_slice(b"1.2.3");
+
+        let syntax = crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let run = |partial_on_eof: bool| {
+            let mut source = ByteSourceReader::new(Cursor::new(bytes.clone()), syntax.endian());
+            let mut builder = DatasetBuilder::with_transfer_syntax(syntax.clone());
+            DicomReader {
+                partial_on_eof,
+                ..DicomReader::default()
+            }
+            .read(&mut source, &syntax, &mut builder, None)
+        };
+        assert!(matches!(run(true), Ok(ReadOutcome::Suspended)));
+        assert!(
+            matches!(run(false), Err(Error::Reader(ReaderError::Eof { .. }))),
+            "without partial parsing a missing delimiter is an EOF error"
+        );
+    }
+
+    #[test]
+    fn stop_predicate_also_matches_elements_inside_sequences() {
+        use crate::io::dataset_builder::DatasetBuilder;
+        let mut bytes = Vec::new();
+        // (0008,1140) SQ undefined length, one undefined-length item
+        bytes.extend_from_slice(&[0x08, 0x00, 0x40, 0x11, b'S', b'Q', 0, 0]);
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        bytes.extend_from_slice(&[0xFE, 0xFF, 0x00, 0xE0]);
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // (0010,0010) PN "AB"
+        bytes.extend_from_slice(&[0x10, 0x00, 0x10, 0x00, b'P', b'N', 2, 0, b'A', b'B']);
+        let target = bytes.len();
+        // (0020,000D) UI "1.2.3"
+        bytes.extend_from_slice(&[0x20, 0x00, 0x0D, 0x00, b'U', b'I', 5, 0]);
+        bytes.extend_from_slice(b"1.2.3");
+        bytes.extend_from_slice(&[0xFE, 0xFF, 0x0D, 0xE0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0xFE, 0xFF, 0xDD, 0xE0, 0, 0, 0, 0]);
+
+        let syntax = crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut source = ByteSourceReader::new(Cursor::new(bytes), syntax.endian());
+        let mut builder = DatasetBuilder::with_transfer_syntax(syntax.clone());
+        let stop = |state: &ParseState| state.tag == (0x0020, 0x000D);
+        let outcome = DicomReader::default()
+            .read(&mut source, &syntax, &mut builder, Some(&stop))
+            .unwrap();
+        assert!(matches!(outcome, ReadOutcome::Stopped));
+        assert_eq!(
+            source.position().unwrap(),
+            target as u64,
+            "the source is rewound to the nested element that matched"
+        );
     }
 }

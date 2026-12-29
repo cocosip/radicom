@@ -7,6 +7,14 @@
 //! Known limit: ISO 2022 IR 159 (JIS X 0212, `ESC $ (D`) has no encoding table
 //! in `encoding_rs`. Its bytes decode to replacement characters (`U+FFFD`)
 //! rather than being silently mis-decoded as ASCII.
+//!
+//! Decoding is deliberately lenient: `ISO_IR 13` / `ISO 2022 IR 13` decode
+//! through `encoding_rs`'s Shift_JIS so real-world files that put JIS X 0208
+//! characters under the IR 13 term still read back, and `ISO_IR 149` (never a
+//! Defined Term: PS3.3 Table C.12-4 only has `ISO 2022 IR 149`) still maps to
+//! EUC-KR for the same reason. Writing is strict instead: ISO-IR 13 output is
+//! limited to JIS X 0201 bytes, and ISO_IR 100 / 148 never emit the Windows
+//! code-page bytes outside ISO-8859-1 / ISO-8859-9.
 
 use crate::error::{DataError, Error};
 use encoding_rs::Encoding;
@@ -29,7 +37,7 @@ static BUILTINS: &[(&str, &str)] = &[
     ("ISO_IR 138", "iso-8859-8"),
     ("ISO_IR 144", "iso-8859-5"),
     ("ISO_IR 148", "iso-8859-9"),
-    ("ISO_IR 149", "EUC-KR"),
+    ("ISO_IR 203", "iso-8859-15"),
     ("ISO_IR 166", "windows-874"),
     ("ISO_IR 192", "UTF-8"),
     ("GBK", "GBK"),
@@ -47,6 +55,7 @@ static BUILTINS: &[(&str, &str)] = &[
     ("ISO 2022 IR 138", "iso-8859-8"),
     ("ISO 2022 IR 144", "iso-8859-5"),
     ("ISO 2022 IR 148", "iso-8859-9"),
+    ("ISO 2022 IR 203", "iso-8859-15"),
     ("ISO 2022 IR 149", "EUC-KR"),
     // JIS X 0212 has no `encoding_rs` table; this base only applies when the
     // term governs untagged bytes (the `ESC $ (D` escape decodes to U+FFFD).
@@ -55,9 +64,14 @@ static BUILTINS: &[(&str, &str)] = &[
     ("ISO 2022 GBK", "GBK"),
 ];
 
+/// Terms accepted only for lenient decoding, never as Defined Terms. `ISO_IR 149`
+/// is not in PS3.3 Table C.12-3/C.12-4 (only the `ISO 2022` form is), but older
+/// files use it, so it keeps the same EUC-KR mapping on read.
+const LENIENT_TERMS: &[(&str, &str)] = &[("ISO_IR 149", "EUC-KR")];
+
 static REGISTRY: Lazy<RwLock<HashMap<String, &'static Encoding>>> = Lazy::new(|| {
     let mut m = HashMap::new();
-    for (term, enc) in BUILTINS {
+    for (term, enc) in BUILTINS.iter().chain(LENIENT_TERMS) {
         if let Some(e) = Encoding::for_label(enc.as_bytes()) {
             m.insert(normalize_term(term), e);
         }
@@ -119,6 +133,15 @@ pub fn register_charset(term: &str, encoding_name: &str) -> Result<(), Error> {
 
 /// Resolves a Specific Character Set term to an encoding; unknown terms fall
 /// back to windows-1252 (encoding_rs's ASCII superset) so decoding never fails.
+///
+/// The returned `encoding_rs` value is the WHATWG encoding, not necessarily the
+/// exact DICOM repertoire: `ISO_IR 100` and `ISO_IR 148` resolve to the
+/// windows-1252 / windows-1254 supersets because `encoding_rs` aliases
+/// ISO-8859-1 and ISO-8859-9 there. Calling `.encode()` directly on the result
+/// can therefore produce bytes outside the declared DICOM term (for example
+/// `€` -> `0x80` for `ISO_IR 100`). Decoding with it is intentionally lenient;
+/// the DICOM writer and [`encode_multi_charset_with`] pin the ISO repertoire
+/// when encoding.
 ///
 /// The fallback is deliberate and is not logged; [`is_known_charset`] lets a
 /// caller that cares detect and report it.
@@ -211,7 +234,8 @@ fn dbcs_pair_len(enc_name: &str, b: u8, next: Option<u8>) -> Option<usize> {
 
 /// Decodes a possibly multi-charset string: splits at ESC (0x1B) boundaries
 /// and maps known ISO 2022 sequences to their encoding; resets to the first
-/// charset at CR/LF/TAB/FF for text VRs and at `^`/`=` for PN.
+/// charset at any control character other than ESC (PS3.5 §6.1.2.5.3), at the
+/// multi-value separator `\`, and at `^`/`=` for PN.
 ///
 /// `first` is the encoding from SpecificCharacterSet; `pn` selects the PN
 /// reset positions.
@@ -355,7 +379,10 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
             i = (i + pair).min(bytes.len());
             continue;
         }
-        let reset = (pn && (b == b'^' || b == b'=')) || matches!(b, b'\r' | b'\n' | b'\t' | 0x0C);
+        // PS3.5 §6.1.2.5.3: the value-1 character set is active before any
+        // control character other than ESC and before the value/PN delimiters.
+        let reset =
+            (b < 0x20 && b != 0x1B) || b == 0x7F || b == b'\\' || (pn && (b == b'^' || b == b'='));
         if reset {
             flush(
                 &mut out,
@@ -475,6 +502,7 @@ fn encoding_for_escape(seq: &[u8]) -> Option<&'static Encoding> {
         b"-H" => "iso-8859-8",          // Hebrew (ISO 2022 IR 138)
         b"-L" => "iso-8859-5",          // Cyrillic (ISO 2022 IR 144)
         b"-M" => "iso-8859-9",          // Latin 5 (ISO 2022 IR 148)
+        b"-b" => "iso-8859-15",         // Latin 9 (ISO 2022 IR 203)
         b"-T" => "windows-874",         // Thai (ISO 2022 IR 166)
         b"$B" | b"$@" => "ISO-2022-JP", // JIS X 0208
         // ISO 2022 IR 159 designates JIS X 0212, which `encoding_rs` has no
@@ -524,17 +552,27 @@ pub fn iso2022_designator_for_term(term: &str) -> Option<&'static [u8]> {
             "ISO2022IR138" => Some(b"\x1B-H"),
             "ISO2022IR144" => Some(b"\x1B-L"),
             "ISO2022IR148" => Some(b"\x1B-M"),
+            "ISO2022IR203" => Some(b"\x1B-b"),
             "ISO2022IR166" => Some(b"\x1B-T"),
             _ => None,
         }
     })
 }
 
+/// True for the `ISO_IR 13` / `ISO 2022 IR 13` Defined Terms (PS3.3 Table
+/// C.12-2/C.12-3). IR 13 is the single-byte JIS X 0201 repertoire; Shift_JIS is
+/// only the lenient decode mapping, so writing these terms must not emit JIS
+/// X 0208 double-byte characters. A parse-time Shift_JIS fallback is not a
+/// declared IR 13 term and keeps double-byte encoding.
+pub(crate) fn is_jis_x_0201_term(term: &str) -> bool {
+    matches!(normalize_term(term).as_str(), "ISOIR13" | "ISO2022IR13")
+}
+
 /// Encodes like [`encode_multi_charset`], additionally emitting
 /// `first_designator` before every non-ASCII run.
 ///
 /// PS3.5 §6.1.2.5.3 requires the designation to be (re)established after each
-/// PN/text delimiter, so this splits at the same reset positions as the
+/// PN/text/control delimiter, so this splits at the same reset positions as the
 /// fallback path and writes the ASCII prefix of a segment before the
 /// designator. `first_designator` comes from the declared
 /// SpecificCharacterSet term ([`iso2022_designator_for_term`]); passing `None`
@@ -546,47 +584,41 @@ pub fn encode_multi_charset_with(
     pn: bool,
     first_designator: Option<&'static [u8]>,
 ) -> Vec<u8> {
-    encode_multi_charset_with_strict(text, first, alternates, pn, first_designator, false)
+    // No declared term is known here, so Shift_JIS is treated as ISO_IR 13.
+    encode_multi_charset_declared(text, first, alternates, pn, first_designator, false, true)
 }
 
-/// [`encode_multi_charset_with`] plus `strict_ascii`: when set, any non-7-bit
-/// byte produced by the *first* encoding is replaced with `?`, matching.NET
-/// `Encoding.ASCII` for an explicit ISO_IR 6 / ISO 2022 IR 6 declaration. The
-/// fallback alternates are untouched, so a JIS/GBK segment still round-trips.
-pub(crate) fn encode_multi_charset_with_strict(
+/// Writer entry point carrying the declared term's strictness.
+///
+/// `strict_ascii` matches.NET `Encoding.ASCII` for an explicit ISO_IR 6 /
+/// ISO 2022 IR 6 declaration: any non-7-bit character produced by the *first*
+/// encoding is replaced with `?`. `strict_jis_x_0201` is true for declared
+/// ISO_IR 13 / ISO 2022 IR 13 terms and false for a parse-time fallback
+/// encoding, which may legitimately carry Shift_JIS double-byte text.
+pub(crate) fn encode_multi_charset_declared(
     text: &str,
     first: &'static Encoding,
     alternates: &[&'static Encoding],
     pn: bool,
     first_designator: Option<&'static [u8]>,
     strict_ascii: bool,
+    strict_jis_x_0201: bool,
 ) -> Vec<u8> {
     let Some(designator) = first_designator else {
-        return encode_multi_charset_plain(text, first, alternates, pn, strict_ascii);
+        return encode_multi_charset_plain(
+            text,
+            first,
+            alternates,
+            pn,
+            strict_ascii,
+            strict_jis_x_0201,
+        );
     };
     if text.is_ascii() {
         return text.as_bytes().to_vec();
     }
 
-    let reset_points: Vec<usize> = if pn {
-        text.char_indices()
-            .filter(|(_, c)| *c == '^' || *c == '=')
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        text.char_indices()
-            .filter(|(_, c)| matches!(c, '\r' | '\n' | '\t' | '\u{0C}'))
-            .map(|(i, _)| i)
-            .collect()
-    };
-    let mut segments: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    for p in reset_points {
-        segments.push(&text[start..p]);
-        start = p;
-    }
-    segments.push(&text[start..]);
-
+    let segments = split_at_resets(text, pn);
     let mut bytes = Vec::with_capacity(text.len() + 8);
     // a G0 designation (JIS X 0201) must be undone before ASCII runs
     let g0_designation = designator.starts_with(b"\x1B(");
@@ -606,27 +638,29 @@ pub(crate) fn encode_multi_charset_with_strict(
                     bytes.extend_from_slice(b"\x1B(B");
                 }
                 let rest = &segment[split..];
-                if segment_can_encode(first, rest, strict_ascii) {
+                if segment_can_encode(first, rest, strict_ascii, strict_jis_x_0201) {
                     bytes.extend_from_slice(designator);
                     g0_active = g0_designation;
-                    let (encoded, _, _) = first.encode(rest);
-                    bytes.extend_from_slice(&encoded);
+                    bytes.extend_from_slice(&encode_strict(
+                        first,
+                        rest,
+                        strict_ascii,
+                        strict_jis_x_0201,
+                    ));
                 } else if let Some(enc) = alternates
                     .iter()
                     .copied()
-                    .find(|enc| segment_can_encode(enc, rest, false))
+                    .find(|enc| segment_can_encode(enc, rest, false, strict_jis_x_0201))
                 {
                     if let Some(esc) = escape_for_encoding(enc) {
                         bytes.extend_from_slice(esc);
                         g0_active = esc.starts_with(b"\x1B(");
                     }
-                    let (encoded, _, _) = enc.encode(rest);
-                    bytes.extend_from_slice(&encoded);
+                    bytes.extend_from_slice(&encode_strict(enc, rest, false, strict_jis_x_0201));
                 } else {
                     bytes.extend_from_slice(designator);
                     g0_active = g0_designation;
-                    let (encoded, _, _) = first.encode(rest);
-                    let mut encoded = encoded.into_owned();
+                    let mut encoded = encode_strict(first, rest, strict_ascii, strict_jis_x_0201);
                     // Last resort keeps the strict 7-bit mask of an ISO-IR 6
                     // first term (no candidate could encode the segment).
                     if strict_ascii {
@@ -647,6 +681,7 @@ fn encode_multi_charset_plain(
     alternates: &[&'static Encoding],
     pn: bool,
     strict_ascii: bool,
+    strict_jis_x_0201: bool,
 ) -> Vec<u8> {
     // Pure 7-bit ASCII is invariant in every DICOM repertoire, so it never needs
     // a segment scan or a designation.
@@ -657,34 +692,15 @@ fn encode_multi_charset_plain(
     // first term is ISO-IR 6: a successful windows-1252 encode of a non-ASCII
     // scalar is not a valid default-repertoire encode, so it must fall through
     // to the per-segment fallback instead of masking the result.
-    if !strict_ascii {
-        let (encoded, _, had_errors) = first.encode(text);
-        if !had_errors {
-            return encoded.into_owned();
-        }
+    if !strict_ascii && segment_can_encode(first, text, false, strict_jis_x_0201) {
+        return encode_strict(first, text, false, strict_jis_x_0201);
     }
 
-    // Per-segment fallback: split at VR-appropriate delimiters, pick the
-    // first encoding that encodes the segment strictly, inject its escape.
-    let reset_points: Vec<usize> = if pn {
-        text.char_indices()
-            .filter(|(_, c)| *c == '^' || *c == '=')
-            .map(|(i, _)| i)
-            .collect()
-    } else {
-        text.char_indices()
-            .filter(|(_, c)| matches!(c, '\r' | '\n' | '\t' | '\u{0C}'))
-            .map(|(i, _)| i)
-            .collect()
-    };
-
-    let mut segments: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    for p in reset_points {
-        segments.push(&text[start..p]);
-        start = p;
-    }
-    segments.push(&text[start..]);
+    // Per-segment fallback: split at every PS3.5 §6.1.2.5.3 reset position,
+    // pick the first encoding that encodes the segment strictly, inject its
+    // escape. The delimiter starts the next segment, so it is written in the
+    // value-1 charset before any alternate designation is re-inserted.
+    let segments = split_at_resets(text, pn);
 
     let candidates: Vec<&'static Encoding> = std::iter::once(first)
         .chain(alternates.iter().copied())
@@ -717,7 +733,7 @@ fn encode_multi_charset_plain(
         }
         let mut chosen: Option<usize> = None;
         for (index, enc) in candidates.iter().enumerate() {
-            if segment_can_encode(enc, rest, strict_ascii && index == 0) {
+            if segment_can_encode(enc, rest, strict_ascii && index == 0, strict_jis_x_0201) {
                 chosen = Some(index);
                 break;
             }
@@ -734,20 +750,18 @@ fn encode_multi_charset_plain(
                     }
                 }
                 active = index;
-                let (encoded, _, had_errors) = enc.encode(rest);
-                let mut encoded = encoded.into_owned();
+                let mut encoded =
+                    encode_strict(enc, rest, strict_ascii && index == 0, strict_jis_x_0201);
                 // Only the first (default repertoire) encoding is forced to
                 // strict ASCII; an alternate keeps its own bytes.
                 if strict_ascii && index == 0 {
                     mask_non_ascii(&mut encoded);
                 }
                 bytes.extend_from_slice(&encoded);
-                let _ = had_errors;
             }
             None => {
                 // last resort: first encoding with replacement characters
-                let (encoded, _, _) = first.encode(rest);
-                let mut encoded = encoded.into_owned();
+                let mut encoded = encode_strict(first, rest, strict_ascii, strict_jis_x_0201);
                 if strict_ascii {
                     mask_non_ascii(&mut encoded);
                 }
@@ -758,15 +772,123 @@ fn encode_multi_charset_plain(
     bytes
 }
 
+/// PS3.5 §6.1.2.5.3 reset positions: any control character other than ESC,
+/// the multi-value delimiter `\`, and (for PN) the `^` / `=` component
+/// delimiters. The delimiter itself starts the next segment so it is encoded
+/// in the value-1 repertoire and any alternate designation follows it.
+fn split_at_resets(text: &str, pn: bool) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    for (i, c) in text.char_indices() {
+        let reset =
+            (c.is_control() && c != '\u{1B}') || c == '\\' || (pn && (c == '^' || c == '='));
+        if reset {
+            segments.push(&text[start..i]);
+            start = i;
+        }
+    }
+    segments.push(&text[start..]);
+    segments
+}
+
 /// True when `enc` can encode `segment` without replacement characters.
 /// `ascii_only` forces the strict 7-bit semantics of an ISO-IR 6 first term,
-/// whose `encoding_rs` label resolves to the windows-1252 superset.
-fn segment_can_encode(enc: &'static Encoding, segment: &str, ascii_only: bool) -> bool {
+/// whose `encoding_rs` label resolves to the windows-1252 superset. The two
+/// Windows code pages that `encoding_rs` uses as WHATWG aliases for ISO-8859-1
+/// and ISO-8859-9 are pinned to the declared ISO repertoire on write.
+fn segment_can_encode(
+    enc: &'static Encoding,
+    segment: &str,
+    ascii_only: bool,
+    strict_jis_x_0201: bool,
+) -> bool {
     if ascii_only {
         return segment.is_ascii();
     }
+    if enc == encoding_rs::WINDOWS_1252 {
+        return segment.chars().all(|c| (c as u32) <= 0xFF);
+    }
+    if enc == encoding_rs::WINDOWS_1254 {
+        return segment.chars().all(|c| latin5_byte(c).is_some());
+    }
+    if strict_jis_x_0201 && enc == encoding_rs::SHIFT_JIS {
+        return segment.chars().all(is_jis_x_0201);
+    }
     let (_, _, had_errors) = enc.encode(segment);
     !had_errors
+}
+
+/// Strict encoder matching the declared DICOM repertoire. Characters outside
+/// it become `?`; this is only reached when no alternate can encode the
+/// segment (the last resort), or for an already-validated run.
+fn encode_strict(
+    enc: &'static Encoding,
+    segment: &str,
+    ascii_only: bool,
+    strict_jis_x_0201: bool,
+) -> Vec<u8> {
+    if ascii_only {
+        return segment
+            .chars()
+            .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+            .collect();
+    }
+    if enc == encoding_rs::WINDOWS_1252 {
+        // ISO-8859-1: code points U+0000..=U+00FF map 1:1 to the byte.
+        return segment
+            .chars()
+            .map(|c| u8::try_from(c as u32).unwrap_or(b'?'))
+            .collect();
+    }
+    if enc == encoding_rs::WINDOWS_1254 {
+        return segment
+            .chars()
+            .map(|c| latin5_byte(c).unwrap_or(b'?'))
+            .collect();
+    }
+    if strict_jis_x_0201 && enc == encoding_rs::SHIFT_JIS {
+        return encode_jis_x_0201(segment);
+    }
+    enc.encode(segment).0.into_owned()
+}
+
+/// ISO-8859-9 byte for `c`, or `None` when `c` is a Windows-1254-only or
+/// otherwise out-of-repertoire character. ISO-8859-9 is Latin-1 with six
+/// characters replaced (Ğ İ Ş ğ ı ş).
+fn latin5_byte(c: char) -> Option<u8> {
+    match c {
+        '\u{011E}' => Some(0xD0),
+        '\u{0130}' => Some(0xDD),
+        '\u{015E}' => Some(0xDE),
+        '\u{011F}' => Some(0xF0),
+        '\u{0131}' => Some(0xFD),
+        '\u{015F}' => Some(0xFE),
+        '\u{00D0}' | '\u{00DD}' | '\u{00DE}' | '\u{00F0}' | '\u{00FD}' | '\u{00FE}' => None,
+        _ if (c as u32) <= 0xFF => Some(c as u8),
+        _ => None,
+    }
+}
+
+/// Members of the single-byte JIS X 0201 repertoire: ASCII Roman characters,
+/// the two Roman replacements, and half-width katakana (PS3.3 C.12.2 Note).
+fn is_jis_x_0201(c: char) -> bool {
+    c.is_ascii() || ('\u{FF61}'..='\u{FF9F}').contains(&c) || matches!(c, '\u{00A5}' | '\u{203E}')
+}
+
+/// Encodes only JIS X 0201 characters; anything else (e.g. JIS X 0208 kanji)
+/// becomes `?` instead of Shift_JIS double-byte sequences.
+fn encode_jis_x_0201(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        if is_jis_x_0201(c) {
+            let (encoded, _, _) = encoding_rs::SHIFT_JIS.encode(c.encode_utf8(&mut buf));
+            out.extend_from_slice(&encoded);
+        } else {
+            out.push(b'?');
+        }
+    }
+    out
 }
 
 /// Replaces every non-7-bit byte with `?` (strict ASCII encode semantics).
@@ -797,6 +919,7 @@ fn escape_for_encoding(enc: &'static Encoding) -> Option<&'static [u8]> {
         "ISO-8859-8" => Some(b"\x1B-H"),
         "ISO-8859-5" => Some(b"\x1B-L"),
         "ISO-8859-9" => Some(b"\x1B-M"),
+        "ISO-8859-15" => Some(b"\x1B-b"),
         "windows-874" => Some(b"\x1B-T"),
         // Shift_JIS only reaches this path as the ISO 2022 IR 13 alternative:
         // its non-ASCII half-width bytes are G1 katakana, so the designation is
@@ -1160,7 +1283,8 @@ mod tests {
         // strict mask turning every high byte into '?'.
         let first = charset_encoding("ISO 2022 IR 6");
         let latin = charset_encoding("ISO 2022 IR 100");
-        let bytes = encode_multi_charset_with_strict("Müller", first, &[latin], true, None, true);
+        let bytes =
+            encode_multi_charset_declared("Müller", first, &[latin], true, None, true, false);
         assert!(
             bytes.windows(3).any(|w| w == b"\x1B-A"),
             "ESC - A designates Latin-1: {bytes:02X?}"
@@ -1172,10 +1296,11 @@ mod tests {
             "the fallback encoding round-trips"
         );
         // A pure-ASCII value must not gain an escape sequence.
-        let plain = encode_multi_charset_with_strict("Doe^John", first, &[latin], true, None, true);
+        let plain =
+            encode_multi_charset_declared("Doe^John", first, &[latin], true, None, true, false);
         assert_eq!(plain, b"Doe^John".to_vec());
         // With no alternate that can encode it, the last-resort '?' masking stays.
-        let masked = encode_multi_charset_with_strict("Müller", first, &[], true, None, true);
+        let masked = encode_multi_charset_declared("Müller", first, &[], true, None, true, false);
         assert!(masked.iter().all(|b| *b < 0x80), "{masked:02X?}");
     }
 
@@ -1241,13 +1366,13 @@ mod tests {
         assert!(is_strict_ascii_term("ISO_IR 6"));
         assert!(is_strict_ascii_term("ISO 2022 IR 6"));
         assert!(!is_strict_ascii_term("ISO_IR 100"));
-        let out = encode_multi_charset_with_strict("café", ascii, &[], false, None, true);
+        let out = encode_multi_charset_declared("café", ascii, &[], false, None, true, false);
         assert!(out.iter().all(|b| *b < 0x80), "no >0x7F bytes: {out:02x?}");
         assert_eq!(out, b"caf?");
 
         // ISO_IR 100 (Latin-1) is unaffected and still produces 0xE9 for 'é'.
         let latin = charset_encoding("ISO_IR 100");
-        let out = encode_multi_charset_with_strict("café", latin, &[], false, None, false);
+        let out = encode_multi_charset_declared("café", latin, &[], false, None, false, false);
         assert!(out.contains(&0xE9), "Latin-1 keeps 0xE9: {out:02x?}");
     }
 
@@ -1429,6 +1554,181 @@ mod tests {
         // Shift_JIS shares the 0x5E-trail hazard; verify a normal value survives
         let sjis = charset_encoding("ISO_IR 13");
         assert_eq!(decode_multi_charset(b"Doe^John", sjis, true), "Doe^John");
+    }
+
+    #[test]
+    fn iso_ir_203_is_exact_latin9() {
+        // ISO-8859-15 differs from Latin-1/windows-1252 in eight code points.
+        // encoding_rs 0.8.44 ships an exact ISO-8859-15, not a windows-1252 alias.
+        let latin9 = charset_encoding("ISO_IR 203");
+        assert_eq!(latin9.name(), "ISO-8859-15");
+        let text = "€ŠšŽžŒœŸ";
+        let bytes = encode_multi_charset(text, latin9, &[], false);
+        assert_eq!(
+            bytes,
+            vec![0xA4, 0xA6, 0xA8, 0xB4, 0xB8, 0xBC, 0xBD, 0xBE],
+            "exact Latin-9 byte positions"
+        );
+        assert_eq!(decode_multi_charset(&bytes, latin9, false), text);
+        assert!(is_defined_charset_term("ISO_IR 203"));
+        assert!(is_defined_charset_term("ISO 2022 IR 203"));
+        assert_eq!(
+            iso2022_designator_for_term("ISO 2022 IR 203"),
+            Some(&b"\x1B-b"[..]),
+            "PS3.3 C.12-3: ESC 02/13 06/02"
+        );
+        let as_2022 = encode_multi_charset_with(
+            "€",
+            charset_encoding("ISO 2022 IR 203"),
+            &[],
+            false,
+            iso2022_designator_for_term("ISO 2022 IR 203"),
+        );
+        assert_eq!(as_2022, vec![0x1B, 0x2D, 0x62, 0xA4]);
+        assert_eq!(
+            decode_multi_charset(&as_2022, charset_encoding("ISO_IR 6"), false),
+            "€"
+        );
+        // Switching between the Latin-1 first charset and the Latin-9 alternate.
+        let latin1 = charset_encoding("ISO_IR 100");
+        let bytes = encode_multi_charset("café€", latin1, &[latin9], false);
+        assert_eq!(bytes, vec![b'c', b'a', b'f', 0x1B, 0x2D, 0x62, 0xE9, 0xA4]);
+        assert_eq!(decode_multi_charset(&bytes, latin1, false), "café€");
+    }
+
+    #[test]
+    fn iso_ir_100_and_148_reject_windows_code_page_only_characters() {
+        // ISO_IR 100 is ISO-8859-1, not windows-1252: € must not become 0x80.
+        let latin1 = charset_encoding("ISO_IR 100");
+        assert_eq!(encode_multi_charset("€", latin1, &[], false), b"?");
+        let bytes = encode_multi_charset("café€", latin1, &[], false);
+        assert_eq!(bytes, [b'c', b'a', b'f', 0xE9, b'?']);
+        assert!(!bytes.contains(&0x80), "no windows-1252 byte on the wire");
+        assert_eq!(
+            encode_multi_charset("café", latin1, &[], false),
+            [b'c', b'a', b'f', 0xE9]
+        );
+        // A declared alternate that can represent € is preferred and designated.
+        let latin9 = charset_encoding("ISO 2022 IR 203");
+        assert_eq!(
+            encode_multi_charset("€", latin1, &[latin9], false),
+            vec![0x1B, 0x2D, 0x62, 0xA4]
+        );
+
+        // ISO_IR 148 is ISO-8859-9 (Latin-5), not windows-1254.
+        let latin5 = charset_encoding("ISO_IR 148");
+        assert_eq!(latin5.name(), "windows-1254", "WHATWG alias");
+        assert_eq!(encode_multi_charset("€", latin5, &[], false), b"?");
+        assert_eq!(encode_multi_charset("Ş", latin5, &[], false), [0xDE]);
+        assert_eq!(encode_multi_charset("ğ", latin5, &[], false), [0xF0]);
+        // Ð is Latin-1 only; Latin-5 assigns 0xD0 to Ğ.
+        assert_eq!(encode_multi_charset("Ð", latin5, &[], false), b"?");
+    }
+
+    #[test]
+    fn iso_ir_149_is_not_a_defined_term_but_decodes_leniently() {
+        assert!(!is_defined_charset_term("ISO_IR 149"));
+        assert!(is_defined_charset_term("ISO 2022 IR 149"));
+        // Lenient decode compatibility for legacy files using the undefined term.
+        assert!(is_known_charset("ISO_IR 149"));
+        assert_eq!(charset_encoding("ISO_IR 149").name(), "EUC-KR");
+        assert_eq!(
+            decode_multi_charset(&[0xB0, 0xA1], charset_encoding("ISO_IR 149"), false),
+            "가"
+        );
+    }
+
+    #[test]
+    fn iso_ir_13_write_guard_rejects_double_byte_jis_x_0208() {
+        let ir13 = charset_encoding("ISO_IR 13");
+        // JIS X 0201 only: kanji are rejected instead of becoming Shift_JIS pairs.
+        let bytes = encode_multi_charset("漢字", ir13, &[], false);
+        assert_eq!(bytes, b"??");
+        // ASCII and half-width katakana remain in the repertoire.
+        assert_eq!(encode_multi_charset("Aｱ", ir13, &[], false), [0x41, 0xB1]);
+        assert_eq!(decode_multi_charset(&[0x41, 0xB1], ir13, false), "Aｱ");
+
+        // A declared ISO 2022 IR 13 term uses the same strict run.
+        let katakana = charset_encoding("ISO 2022 IR 13");
+        let designator = iso2022_designator_for_term("ISO 2022 IR 13");
+        let bytes = encode_multi_charset_with("漢字", katakana, &[], false, designator);
+        assert_eq!(bytes, [0x1B, 0x29, 0x49, b'?', b'?']);
+
+        // Kanji can still reach the wire through the JIS X 0208 alternate.
+        let jis = charset_encoding("ISO 2022 IR 87");
+        let bytes = encode_multi_charset_with("漢字", katakana, &[jis], false, designator);
+        assert!(
+            bytes.windows(3).any(|w| w == b"\x1B$B"),
+            "JIS X 0208 is designated: {bytes:02X?}"
+        );
+        assert!(
+            !bytes
+                .windows(2)
+                .any(|w| w == b"\x93\xFA" || w == b"\x8A\xBF" || w == b"\x8E\x9A"),
+            "no Shift_JIS double-byte kanji under IR 13: {bytes:02X?}"
+        );
+        assert_eq!(decode_multi_charset(&bytes, katakana, false), "漢字");
+
+        // A parse-time Shift_JIS fallback is not a declared IR 13 term and keeps
+        // double-byte encoding so legacy files still round-trip (H1).
+        let bytes = encode_multi_charset_declared("日本", ir13, &[], true, None, false, false);
+        assert_eq!(bytes, [0x93, 0xFA, 0x96, 0x7B]);
+    }
+
+    #[test]
+    fn encoder_reinserts_iso2022_designation_after_backslash() {
+        // PS3.5 §6.1.2.5.3: the value-1 charset is active at `\`, and the
+        // alternate's escape sequence is required again before its first use
+        // in the next value.
+        let korean = charset_encoding("ISO 2022 IR 149");
+        let designator = iso2022_designator_for_term("ISO 2022 IR 149").unwrap();
+        let ga_na = korean.encode("가나").0.into_owned();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(designator);
+        expected.extend_from_slice(&ga_na);
+        expected.push(b'\\');
+        expected.extend_from_slice(designator);
+        expected.extend_from_slice(&ga_na);
+        for pn in [false, true] {
+            let bytes = encode_multi_charset_with("가나\\가나", korean, &[], pn, Some(designator));
+            assert_eq!(bytes, expected, "primary-designator path, pn={pn}");
+            assert!(
+                bytes
+                    .windows(5)
+                    .any(|w| w == [0x5C, 0x1B, 0x24, 0x29, 0x43]),
+                "ESC $) C must follow the 05/12 separator: {bytes:02X?}"
+            );
+            assert_eq!(
+                decode_multi_charset(&bytes, charset_encoding("ISO_IR 6"), pn),
+                "가나\\가나"
+            );
+        }
+
+        // Fallback path: first charset is ASCII, Korean comes from the alternate.
+        let ascii = charset_encoding("ISO_IR 6");
+        let bytes = encode_multi_charset("가\\나", ascii, &[korean], false);
+        let mut expected = vec![0x1B, 0x24, 0x29, 0x43];
+        expected.extend_from_slice(&korean.encode("가").0);
+        expected.push(b'\\');
+        expected.extend_from_slice(&[0x1B, 0x24, 0x29, 0x43]);
+        expected.extend_from_slice(&korean.encode("나").0);
+        assert_eq!(bytes, expected, "fallback path");
+        assert!(bytes
+            .windows(5)
+            .any(|w| w == [0x5C, 0x1B, 0x24, 0x29, 0x43]));
+        assert_eq!(decode_multi_charset(&bytes, ascii, false), "가\\나");
+    }
+
+    #[test]
+    fn decoder_resets_to_first_charset_at_backslash() {
+        let ascii = charset_encoding("ISO_IR 6");
+        // ESC $) C 0x30 0x21 is 가 in the 7-bit IR 149 form. After the
+        // backslash the value-1 charset is active again until re-designated.
+        let bytes = [0x1B, 0x24, 0x29, 0x43, 0x30, 0x21, 0x5C, 0x30, 0x21];
+        assert_eq!(decode_multi_charset(&bytes, ascii, false), "가\\0!");
+        let mut redesigned = bytes.to_vec();
+        redesigned.splice(7..7, [0x1B, 0x24, 0x29, 0x43]);
+        assert_eq!(decode_multi_charset(&redesigned, ascii, false), "가\\가");
     }
 }
 

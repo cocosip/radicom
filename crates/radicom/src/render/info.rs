@@ -61,6 +61,9 @@ pub struct ImageInfo {
     pub depth: BitDepth,
     /// Planar Configuration `(0028,0006)`; `true` for configuration 1.
     pub planar: bool,
+    /// Display aspect correction from Pixel Aspect Ratio `(0028,0034)`
+    /// (vertical size / horizontal size); `None` when absent or unusable.
+    pub pixel_aspect_ratio: Option<f64>,
     /// Transfer syntax the frame was read with (the decoded syntax for an
     /// encapsulated frame decoded through `DecodedFrame`).
     pub transfer_syntax: Arc<TransferSyntax>,
@@ -138,6 +141,7 @@ impl ImageInfo {
             samples_per_pixel: pixel.samples_per_pixel(),
             depth,
             planar: pixel.planar_configuration() == 1,
+            pixel_aspect_ratio: pixel_aspect_ratio(dataset),
             transfer_syntax: pixel.transfer_syntax(),
             rescale: if grayscale && !modality_lut {
                 Some((options.rescale_slope, options.rescale_intercept))
@@ -184,4 +188,24 @@ impl ImageInfo {
             }
         }
     }
+}
+
+/// Parses Pixel Aspect Ratio `(0028,0034)` as the vertical/horizontal ratio
+/// used to correct the displayed height (PS3.3 C.7.6.3.1.7).
+fn pixel_aspect_ratio(dataset: &Dataset) -> Option<f64> {
+    let text = dataset.try_get_str_ref(Tag::PIXEL_ASPECT_RATIO)?;
+    let trimmed = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    // IS VM 2 uses the backslash delimiter; tolerate the legacy slash form.
+    let (row, column) = trimmed
+        .split_once('\\')
+        .or_else(|| trimmed.split_once('/'))?;
+    let parse = |value: &str| {
+        value
+            .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+            .parse::<f64>()
+            .ok()
+    };
+    let row = parse(row)?;
+    let column = parse(column)?;
+    (row.is_finite() && column.is_finite() && row > 0.0 && column > 0.0).then_some(row / column)
 }

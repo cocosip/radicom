@@ -161,7 +161,7 @@ impl RenderParams {
     pub fn from_dataset(dataset: &Dataset, frame: u32) -> Result<Self, Error> {
         let mut params = Self::from_dataset_unresolved(dataset, frame)?;
         let decoded = DecodedFrame::decode(dataset, frame)?;
-        resolve_auto_window(&mut params, dataset, decoded.reader())?;
+        resolve_auto_window(&mut params, dataset, frame, decoded.reader())?;
         Ok(params)
     }
 
@@ -224,6 +224,7 @@ impl RenderParams {
 pub(crate) fn resolve_auto_window(
     params: &mut RenderParams,
     dataset: &Dataset,
+    frame: u32,
     reader: &FrameReader,
 ) -> Result<(), Error> {
     if params.window_source != WindowSource::Auto {
@@ -235,7 +236,7 @@ pub(crate) fn resolve_auto_window(
     ) {
         return Ok(());
     }
-    let range = GrayscaleRenderOptions::from_min_max_reader(dataset, reader)?;
+    let range = GrayscaleRenderOptions::from_min_max_reader(dataset, frame, reader)?;
     params.grayscale.window_center = range.window_center;
     params.grayscale.window_width = range.window_width;
     Ok(())
@@ -269,10 +270,16 @@ pub(crate) fn load_overlays(
 /// The output dimensions after transform and scale.
 pub fn display_size(info: &ImageInfo, params: &RenderParams) -> Result<(u32, u32), Error> {
     let angle = params.transform.rotation.rem_euclid(360);
+    // Pixel Aspect Ratio is the vertical/horizontal pixel size ratio; correct
+    // the displayed height before rotation (PS3.3 C.7.6.3.1.7).
+    let display_height = match info.pixel_aspect_ratio {
+        Some(ratio) if valid_scale(ratio) => scaled_dimension(info.height, ratio),
+        _ => info.height,
+    };
     let (mut width, mut height) = if matches!(angle, 90 | 270) {
-        (info.height, info.width)
+        (display_height, info.width)
     } else {
-        (info.width, info.height)
+        (info.width, display_height)
     };
     width = scaled_dimension(width, params.transform.scale);
     height = scaled_dimension(height, params.transform.scale);
@@ -593,14 +600,6 @@ pub(super) fn render_identity_into(
             };
             for index in 0..width * rows as usize {
                 let value = match depth.allocated {
-                    1 => {
-                        let white = (source.bytes[index] != 0) ^ params.grayscale.invert;
-                        if white {
-                            u16::MAX
-                        } else {
-                            0
-                        }
-                    }
                     32 => {
                         let raw = u32::from_ne_bytes(
                             source.bytes[index * 4..index * 4 + 4]
@@ -804,7 +803,6 @@ struct SourceRenderer<'a> {
     colormap: Option<&'a ColorTable>,
     overlays: &'a [RenderOverlay],
     overlay_color: Color32,
-    invert: bool,
 }
 
 struct YbrPlan {
@@ -874,7 +872,6 @@ impl<'a> SourceRenderer<'a> {
             },
             overlays: &params.overlays,
             overlay_color: params.overlay_color,
-            invert: params.grayscale.invert,
         })
     }
 
@@ -985,7 +982,6 @@ impl<'a> SourceRenderer<'a> {
                 let count = self.width * band.rows as usize;
                 for index in 0..count {
                     let gray = match self.depth.allocated {
-                        1 => f64::from((band.bytes[index] != 0) ^ self.invert),
                         32 => {
                             let raw = u32::from_ne_bytes(
                                 band.bytes[index * 4..index * 4 + 4]
@@ -1200,14 +1196,6 @@ impl<'a> SourceRenderer<'a> {
         let unit = self.unit();
         for index in 0..count {
             let gray = match self.depth.allocated {
-                1 => {
-                    let white = (bytes[index] != 0) ^ self.invert;
-                    if white {
-                        255
-                    } else {
-                        0
-                    }
-                }
                 32 => {
                     let raw = u32::from_ne_bytes(
                         bytes[index * 4..index * 4 + 4]

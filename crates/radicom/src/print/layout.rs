@@ -89,9 +89,11 @@ pub struct LayoutCell {
 
 /// How images are arranged on the film (PS3.3 C.13.3.2).
 ///
-/// The doc names six forms; `CUSTOM` and `SLIDE`/`SUPERSLIDE` are accepted by
-/// the parser but this round only lays out the three composite forms
-/// (`STANDARD`, `ROW`, `COL`) because those have a closed-form grid.
+/// `STANDARD`, `ROW` and `COL` have a closed-form grid and are laid out by
+/// [`Self::layout`]. `SLIDE` and `SUPERSLIDE` are accepted by the parser, but
+/// the number of 35 mm / 40 mm slides on a film is configuration dependent
+/// (PS3.3 C.13.3.2), so no slide grid is assumed and [`Self::layout`] returns
+/// no cells. `CUSTOM` is vendor-defined and likewise has no built-in grid.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageDisplayFormat {
     /// `STANDARD\C,R`: `columns × rows` equal grid.
@@ -105,9 +107,11 @@ pub enum ImageDisplayFormat {
     Row(Vec<u32>),
     /// `COL\C1,C2,..`: `Ci` cells in the i-th column (column-major).
     Col(Vec<u32>),
-    /// `SLIDE`: single image per slide.
+    /// `SLIDE`: 35 mm slides; the count per film is configuration dependent
+    /// (PS3.3 C.13.3.2), so the layout is not defined here.
     Slide,
-    /// `SUPERSLIDE`: super-slide layout (treated as one cell per slide here).
+    /// `SUPERSLIDE`: 40 mm slides; the count per film is configuration
+    /// dependent (PS3.3 C.13.3.2), so the layout is not defined here.
     SuperSlide,
     /// `CUSTOM\i`: a vendor-defined layout, index `i`.
     Custom(u32),
@@ -155,14 +159,18 @@ impl ImageDisplayFormat {
             ImageDisplayFormat::Standard { columns, rows } => columns.saturating_mul(*rows),
             ImageDisplayFormat::Row(counts) => counts.iter().copied().sum(),
             ImageDisplayFormat::Col(counts) => counts.iter().copied().sum(),
-            ImageDisplayFormat::Slide | ImageDisplayFormat::SuperSlide => 1,
-            ImageDisplayFormat::Custom(_) => 0,
+            // No built-in cell count: SLIDE/SUPERSLIDE depend on the configured
+            // slide placement (PS3.3 C.13.3.2), CUSTOM is vendor-defined.
+            ImageDisplayFormat::Slide
+            | ImageDisplayFormat::SuperSlide
+            | ImageDisplayFormat::Custom(_) => 0,
         }
     }
 
     /// Computes each cell's rectangle on `film`, inset by `margin` mm on every
-    /// side. `STANDARD`/`ROW`/`COL` are laid out; `SLIDE`, `SUPERSLIDE`
-    /// and `CUSTOM` return an empty list (no closed-form grid this round).
+    /// side. `STANDARD`/`ROW`/`COL` are laid out; `SLIDE`, `SUPERSLIDE` and
+    /// `CUSTOM` return an empty list because they have no built-in grid (slide
+    /// placement is configuration dependent, PS3.3 C.13.3.2).
     pub fn layout(&self, film: FilmSize, margin: f64) -> Vec<LayoutCell> {
         let left = margin;
         let top = margin;
@@ -183,15 +191,9 @@ impl ImageDisplayFormat {
                 // `counts` are per-column row counts; lay them out column-major
                 col_major(counts, usable_w, usable_h, left, top)
             }
-            ImageDisplayFormat::Slide | ImageDisplayFormat::SuperSlide => {
-                vec![LayoutCell {
-                    x: left,
-                    y: top,
-                    width: usable_w,
-                    height: usable_h,
-                }]
-            }
-            ImageDisplayFormat::Custom(_) => Vec::new(),
+            ImageDisplayFormat::Slide
+            | ImageDisplayFormat::SuperSlide
+            | ImageDisplayFormat::Custom(_) => Vec::new(),
         }
     }
 }
@@ -400,18 +402,17 @@ mod tests {
     }
 
     #[test]
-    fn slide_layout_is_one_cell() {
-        let cells = ImageDisplayFormat::Slide.layout(FilmSize::new(200.0, 300.0), 5.0);
-        assert_eq!(cells.len(), 1);
-        assert_eq!(
-            cells[0],
-            LayoutCell {
-                x: 5.0,
-                y: 5.0,
-                width: 190.0,
-                height: 290.0
-            }
-        );
+    fn slide_and_superslide_layouts_are_not_invented() {
+        // PS3.3 C.13.3.2: the number of 35 mm / 40 mm slides per film is
+        // configuration dependent, so neither is a single full-film cell.
+        let film = FilmSize::new(200.0, 300.0);
+        for format in [ImageDisplayFormat::Slide, ImageDisplayFormat::SuperSlide] {
+            assert_eq!(format.cell_count(), 0);
+            assert!(
+                format.layout(film, 5.0).is_empty(),
+                "{format:?} has no configuration-independent cell grid"
+            );
+        }
     }
 
     #[test]
@@ -458,17 +459,16 @@ mod tests {
     }
 
     #[test]
-    fn cell_count_covers_slide_and_custom_forms() {
-        assert_eq!(ImageDisplayFormat::SuperSlide.cell_count(), 1);
+    fn cell_count_is_zero_for_slide_and_custom_forms() {
+        assert_eq!(ImageDisplayFormat::Slide.cell_count(), 0);
+        assert_eq!(ImageDisplayFormat::SuperSlide.cell_count(), 0);
         assert_eq!(ImageDisplayFormat::Custom(7).cell_count(), 0);
     }
 
     #[test]
-    fn superslide_and_custom_layouts_cover_the_whole_film_or_nothing() {
+    fn superslide_and_custom_layouts_return_no_cells() {
         let film = FilmSize::new(200.0, 300.0);
-        let cells = ImageDisplayFormat::SuperSlide.layout(film, 5.0);
-        assert_eq!(cells.len(), 1);
-        assert_eq!(cells[0].width, 190.0);
+        assert!(ImageDisplayFormat::SuperSlide.layout(film, 5.0).is_empty());
         assert!(ImageDisplayFormat::Custom(3).layout(film, 5.0).is_empty());
     }
 

@@ -20,6 +20,9 @@ use crate::{uids, Tag};
 
 /// Patient/study context copied from a source dataset.
 const CONTEXT_TAGS: &[Tag] = &[
+    // Copied so non-ASCII patient/study text stays decodable in the SC instance
+    // (the context tags are re-encoded with the same declaration).
+    Tag::SPECIFIC_CHARACTER_SET,
     Tag::PATIENT_NAME,
     Tag::PATIENT_ID,
     Tag::PATIENT_BIRTH_DATE,
@@ -285,6 +288,35 @@ mod tests {
         assert_eq!(sc.get_str(Tag::STUDY_INSTANCE_UID).unwrap(), "1.2.3.4");
         assert_ne!(sc.get_str(Tag::SOP_INSTANCE_UID).unwrap(), "1.2.3.5");
         assert_ne!(sc.get_str(Tag::SERIES_INSTANCE_UID).unwrap(), "1.2.3.4");
+    }
+
+    #[test]
+    fn source_specific_character_set_is_copied_and_non_ascii_saves() {
+        use crate::io::file::ReadOptions;
+        use crate::io::writer::WriteOptions;
+
+        let mut source = gray_dataset(&[0, 50, 100, 255]);
+        source.insert_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, "ISO_IR 192");
+        source.insert_str(Tag::PATIENT_NAME, Vr::Pn, "山田^太郎");
+        let image = rendered(&source);
+        let sc = to_dataset_with_source(&image, &source).unwrap();
+        assert_eq!(
+            sc.get_str(Tag::SPECIFIC_CHARACTER_SET).unwrap(),
+            "ISO_IR 192"
+        );
+        assert_eq!(sc.get_str(Tag::PATIENT_NAME).unwrap(), "山田^太郎");
+        let bytes = DicomFile::from_dataset(sc)
+            .to_bytes(&WriteOptions::default())
+            .expect("UTF-8 PatientName must save with the copied charset");
+        let back = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(
+            back.dataset.get_str(Tag::SPECIFIC_CHARACTER_SET).unwrap(),
+            "ISO_IR 192"
+        );
+        assert_eq!(
+            back.dataset.get_str(Tag::PATIENT_NAME).unwrap(),
+            "山田^太郎"
+        );
     }
 
     #[test]

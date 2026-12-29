@@ -5,13 +5,14 @@
 //! pipeline and scale it into its layout cell;
 //! Polarity REVERSE inverts the cell. The film box's Presentation LUT is applied
 //! next: a `(2050,0010)` sequence maps output bytes through its table, otherwise
-//! `IDENTITY` is a no-op and `INVERSE` inverts the cell (`LIN OD` is validated
-//! by the model but not applied here). Built on the REND-07 `RawImage` backend,
-//! so it is the cross-platform replacement for fo-dicom's GDI+ print extensions.
+//! `IDENTITY` is a no-op (`LIN OD` is validated by the model but not applied
+//! here; `INVERSE` is softcopy-only and rejected by the model, PS3.3 C.11.4).
+//! Built on the REND-07 `RawImage` backend, so it is the cross-platform
+//! replacement for fo-dicom's GDI+ print extensions.
 
 use super::layout::LayoutCell;
 use super::models::{FilmBox, FilmSession, ImageBox};
-use super::presentation_lut::{PresentationLut, PresentationLutShape};
+use super::presentation_lut::PresentationLut;
 use crate::error::{DataError, Error};
 use crate::pixel::Color32;
 use crate::render::{bilinear_bgra32, nearest_bgra32, render_frame, RawImage};
@@ -80,9 +81,10 @@ impl FilmBox {
     /// `FilmOrientation` LANDSCAPE swaps the canvas and the cell grid, the film
     /// box's `[MinDensity, MaxDensity]` window maps the rendered greys, `Trim`
     /// draws a box around every image on the film, and `SmoothingType` selects
-    /// the per-cell filter (Table C.13-3/C.13-5). `MagnificationType` selects
-    /// nearest (`REPLICATE`, `NONE`) or bilinear scaling, film box first and
-    /// image box override; it defaults to `BILINEAR`.
+    /// the per-cell filter only when the effective `MagnificationType` is
+    /// `CUBIC` (Table C.13-3/C.13-5). `MagnificationType` selects nearest
+    /// (`REPLICATE`, `NONE`) or bilinear scaling, film box first and image box
+    /// override; it defaults to `BILINEAR`.
     /// `BorderDensity` paints the film areas surrounding and between images and
     /// `EmptyImageDensity` paints an image box area that contains no image; both
     /// come from the dataset first (Table C.13-3) and fall back to `empty_density`
@@ -204,20 +206,17 @@ impl FilmBox {
             // docs: a cell that cannot be rendered fails the film. Skipping it
             // left a blank cell indistinguishable from an empty image box.
             let mut patch = render_frame(source, 0)?;
-            // The Presentation LUT (or INVERSE shape), the image box polarity and
-            // the film density window are all pointwise maps of an 8-bit grey, so
-            // compose them into one table and touch each pixel once instead of
-            // running a full-image pass per stage. Smoothing stays its own pass:
-            // it is not pointwise.
+            // The Presentation LUT, the image box polarity and the film density
+            // window are all pointwise maps of an 8-bit grey, so compose them
+            // into one table and touch each pixel once instead of running a
+            // full-image pass per stage. Smoothing stays its own pass: it is not
+            // pointwise.
             //
             // Table C.13-3: Min/MaxDensity are *film box* attributes; they map the
             // rendered greys of every image. (The old image-box override used
             // attributes that Table C.13-5 does not define.)
-            let inverse = byte_lut.is_none()
-                && presentation_lut.shape() == Some(PresentationLutShape::Inverse);
             let table = pointwise_table(
                 byte_lut.as_ref(),
-                inverse,
                 image_box.polarity(),
                 self.min_density(),
                 self.max_density(),
@@ -225,14 +224,18 @@ impl FilmBox {
             // With a Presentation LUT the old pass read the grey channel and wrote
             // it to all three; the stages without one were per channel.
             apply_pointwise(&mut patch, &table, byte_lut.is_some());
-            // Table C.13-5: an image box SmoothingType overrides the film box one.
-            let smoothing = image_box.smoothing_type().or_else(|| self.smoothing_type());
-            apply_smoothing(&mut patch, smoothing.as_deref());
             // Table C.13-5: an image box MagnificationType overrides the film box
             // one, which defaults to BILINEAR (fo-dicom FilmBox.MagnificationType).
             let magnification = image_box
                 .magnification_type()
                 .unwrap_or_else(|| self.magnification_type());
+            // Table C.13-3/C.13-5: Smoothing Type is valid only when
+            // Magnification Type is CUBIC. A box value overrides the film value
+            // only after the effective magnification has been resolved.
+            if magnification.eq_ignore_ascii_case("CUBIC") {
+                let smoothing = image_box.smoothing_type().or_else(|| self.smoothing_type());
+                apply_smoothing(&mut patch, smoothing.as_deref());
+            }
             canvas.blit_scaled(
                 cell,
                 &patch,
@@ -255,14 +258,13 @@ impl FilmBox {
 }
 
 /// Composes the print cell's pointwise stages, in their original order — the
-/// Presentation LUT (or the `INVERSE` shape when no table is present), the image
-/// box polarity, then the film box's density window — into one 8-bit table.
+/// Presentation LUT, the image box polarity, then the film box's density
+/// window — into one 8-bit table.
 ///
 /// Every stage maps a byte to a byte, so a 256-entry table is exact for all
 /// inputs while touching the rendered cell once instead of three times.
 fn pointwise_table(
     lut: Option<&[u8; 256]>,
-    inverse: bool,
     polarity: bool,
     min_density: Option<u16>,
     max_density: Option<u16>,
@@ -272,7 +274,6 @@ fn pointwise_table(
         // PS3.3 C.11.3: the LUT and the shape are alternatives, the table wins.
         let mut value = match lut {
             Some(table) => table[grey as usize],
-            None if inverse => 255 - grey,
             None => grey,
         };
         if polarity {
@@ -617,6 +618,7 @@ mod tests {
     use crate::model::dataset::Dataset;
     use crate::model::tag::Tag;
     use crate::model::vr::Vr;
+    use crate::print::presentation_lut::PresentationLutShape;
 
     fn grayscale_image(values: &[u8]) -> Dataset {
         let mut ds = Dataset::new();
@@ -873,18 +875,15 @@ mod tests {
     fn sequential_pointwise(
         pixel: [u8; 3],
         lut: Option<&[u8; 256]>,
-        inverse: bool,
         polarity: bool,
         min: Option<u16>,
         max: Option<u16>,
     ) -> [u8; 3] {
         let mut px = pixel;
-        // Presentation LUT, else the INVERSE shape (a present table wins)
+        // Presentation LUT (a present table wins); IDENTITY is a no-op.
         if let Some(table) = lut {
             let out = table[px[2] as usize];
             px = [out, out, out];
-        } else if inverse {
-            px = px.map(|channel| 255 - channel);
         }
         if polarity {
             px = px.map(|channel| 255 - channel);
@@ -917,50 +916,35 @@ mod tests {
             (Some(200), Some(100)), // max <= min: no mapping
         ];
         for lut in &luts {
-            for inverse in [false, true] {
-                for polarity in [false, true] {
-                    for &(min, max) in &densities {
-                        let table = pointwise_table(lut.as_ref(), inverse, polarity, min, max);
-                        for grey in 0..=255u8 {
-                            let mut image = grey_image(1, &[grey]);
-                            apply_pointwise(&mut image, &table, lut.is_some());
-                            let expected = sequential_pointwise(
-                                [grey; 3],
-                                lut.as_ref(),
-                                inverse,
-                                polarity,
-                                min,
-                                max,
-                            );
-                            assert_eq!(
-                                &image.as_bytes()[..3],
-                                expected,
-                                "grey {grey}, lut {}, inverse {inverse}, polarity {polarity}, \
-                                 min {min:?}, max {max:?}",
-                                lut.is_some()
-                            );
-                        }
-                        // Non-grey pixels: the LUT drives all three channels from
-                        // the grey one, while the other stages stay per channel.
-                        for pixel in [[10u8, 200, 30], [0, 255, 128], [255, 0, 64]] {
-                            let mut image =
-                                RawImage::new(1, 1, vec![pixel[0], pixel[1], pixel[2], 0xFF]);
-                            apply_pointwise(&mut image, &table, lut.is_some());
-                            let expected = sequential_pointwise(
-                                pixel,
-                                lut.as_ref(),
-                                inverse,
-                                polarity,
-                                min,
-                                max,
-                            );
-                            assert_eq!(
-                                &image.as_bytes()[..3],
-                                expected,
-                                "pixel {pixel:?}, lut {}",
-                                lut.is_some()
-                            );
-                        }
+            for polarity in [false, true] {
+                for &(min, max) in &densities {
+                    let table = pointwise_table(lut.as_ref(), polarity, min, max);
+                    for grey in 0..=255u8 {
+                        let mut image = grey_image(1, &[grey]);
+                        apply_pointwise(&mut image, &table, lut.is_some());
+                        let expected =
+                            sequential_pointwise([grey; 3], lut.as_ref(), polarity, min, max);
+                        assert_eq!(
+                            &image.as_bytes()[..3],
+                            expected,
+                            "grey {grey}, lut {}, polarity {polarity}, min {min:?}, max {max:?}",
+                            lut.is_some()
+                        );
+                    }
+                    // Non-grey pixels: the LUT drives all three channels from
+                    // the grey one, while the other stages stay per channel.
+                    for pixel in [[10u8, 200, 30], [0, 255, 128], [255, 0, 64]] {
+                        let mut image =
+                            RawImage::new(1, 1, vec![pixel[0], pixel[1], pixel[2], 0xFF]);
+                        apply_pointwise(&mut image, &table, lut.is_some());
+                        let expected =
+                            sequential_pointwise(pixel, lut.as_ref(), polarity, min, max);
+                        assert_eq!(
+                            &image.as_bytes()[..3],
+                            expected,
+                            "pixel {pixel:?}, lut {}",
+                            lut.is_some()
+                        );
                     }
                 }
             }
@@ -1266,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn smoothing_type_reaches_the_rendered_cell() {
+    fn smoothing_type_reaches_the_rendered_cell_only_for_cubic_magnification() {
         // A hard step in the patch, so the filter has something to change even
         // after the cell is scaled.
         let mut values = [0u8; 16];
@@ -1278,8 +1262,22 @@ mod tests {
             .render_to_image(10.0, scale, PrintDensity::Black)
             .unwrap();
 
-        // the film box value applies to every box
+        // PS3.3 Table C.13-3: Smoothing Type is valid only for CUBIC. With the
+        // default BILINEAR magnification the film-level SMOOTH must be ignored.
+        let mut non_cubic = film_with_patch("", &values);
+        non_cubic.set_smoothing_type("SMOOTH");
+        let non_cubic = non_cubic
+            .render_to_image(10.0, scale, PrintDensity::Black)
+            .unwrap();
+        assert_eq!(
+            plain.as_bytes(),
+            non_cubic.as_bytes(),
+            "SMOOTH must not be applied for BILINEAR magnification"
+        );
+
+        // the film box value applies to every box when magnification is CUBIC
         let mut smoothed = film_with_patch("", &values);
+        smoothed.set_magnification_type("CUBIC");
         smoothed.set_smoothing_type("SMOOTH");
         let smoothed = smoothed
             .render_to_image(10.0, scale, PrintDensity::Black)
@@ -1287,7 +1285,7 @@ mod tests {
         assert_ne!(
             plain.as_bytes(),
             smoothed.as_bytes(),
-            "SMOOTH must change the rendered cell"
+            "SMOOTH must change the rendered cell when magnification is CUBIC"
         );
         assert_eq!(
             grey_at(&plain, 2, 2),
@@ -1297,6 +1295,7 @@ mod tests {
 
         // Table C.13-5: an image box value overrides the film box one
         let mut overridden = film_with_patch("", &values);
+        overridden.set_magnification_type("CUBIC");
         overridden.set_smoothing_type("SMOOTH");
         let mut dataset = overridden.into_dataset();
         dataset
@@ -1311,6 +1310,19 @@ mod tests {
             plain.as_bytes(),
             overridden.as_bytes(),
             "the image box NONE overrides the film box SMOOTH"
+        );
+
+        // An image box CUBIC magnification overrides the film box default
+        // BILINEAR, so the film-level smoothing becomes valid for that box.
+        let mut box_cubic = film_with_patch("", &values);
+        box_cubic.set_smoothing_type("SMOOTH");
+        let box_cubic = with_box_attribute(box_cubic, Tag::new(0x2010, 0x0060), Vr::Cs, "CUBIC")
+            .render_to_image(10.0, scale, PrintDensity::Black)
+            .unwrap();
+        assert_eq!(
+            smoothed.as_bytes(),
+            box_cubic.as_bytes(),
+            "an image box CUBIC magnification enables the film-level SMOOTH"
         );
     }
 
@@ -1458,7 +1470,7 @@ mod tests {
     }
 
     #[test]
-    fn presentation_lut_identity_and_inverse_render_differently() {
+    fn presentation_lut_identity_is_a_no_op_and_inverse_is_rejected() {
         let mut identity = film_with_one_box("", 64);
         identity.set_presentation_lut_shape(PresentationLutShape::Identity);
         let lit = identity
@@ -1468,22 +1480,40 @@ mod tests {
                 PrintDensity::Black,
             )
             .unwrap();
+        assert_eq!(
+            centre_grey(&lit),
+            64,
+            "IDENTITY maps the rendered value unchanged"
+        );
 
-        let mut inverse = film_with_one_box("", 64);
-        inverse.set_presentation_lut_shape(PresentationLutShape::Inverse);
-        let inverted = inverse
+        // LIN OD is a valid hardcopy shape but this renderer does not apply it.
+        let mut lin_od = film_with_one_box("", 64);
+        lin_od.set_presentation_lut_shape(PresentationLutShape::LinOd);
+        let lin_od = lin_od
             .render_to_image(
                 10.0,
                 RenderScale { pixels_per_mm: 2.0 },
                 PrintDensity::Black,
             )
             .unwrap();
-
-        let (a, b) = (centre_grey(&lit), centre_grey(&inverted));
-        assert!(
-            b > a + 100,
-            "INVERSE ({b}) must be much brighter than IDENTITY ({a}) for a dark cell"
+        assert_eq!(
+            centre_grey(&lin_od),
+            64,
+            "LIN OD is validated but not applied by this renderer"
         );
+
+        // PS3.3 C.11.4: only IDENTITY and LIN OD are print Presentation LUT
+        // Shapes; INVERSE is softcopy (C.11.6) and must be rejected.
+        let mut dataset = film_with_one_box("", 64).into_dataset();
+        dataset.insert_str(Tag::PRESENTATION_LUT_SHAPE, Vr::Cs, "INVERSE");
+        let error = FilmBox::from_dataset(dataset)
+            .render_to_image(
+                10.0,
+                RenderScale { pixels_per_mm: 2.0 },
+                PrintDensity::Black,
+            )
+            .expect_err("INVERSE is a softcopy LUT shape");
+        assert!(error.to_string().contains("INVERSE"), "{error}");
     }
 
     #[test]
@@ -1529,6 +1559,28 @@ mod tests {
             .render_to_image(10.0, RenderScale::default(), PrintDensity::Black)
             .expect_err("CUSTOM has no renderable cells");
         assert!(error.to_string().contains("no renderable cells"), "{error}");
+    }
+
+    #[test]
+    fn slide_and_superslide_layouts_error_instead_of_filling_the_film() {
+        // PS3.3 C.13.3.2: the number of 35 mm / 40 mm slides per film is
+        // configuration dependent, so neither may render as one full-film cell.
+        for format in ["SLIDE", "SUPERSLIDE"] {
+            let mut film = FilmBox::new();
+            film.set_film_size("A4").unwrap();
+            film.set_image_display_format(format).unwrap();
+            assert!(
+                film.layout(10.0).is_empty(),
+                "{format} has no built-in cell grid"
+            );
+            let error = film
+                .render_to_image(10.0, RenderScale::default(), PrintDensity::Black)
+                .expect_err("an unsupported layout has no renderable cells");
+            assert!(
+                error.to_string().contains("no renderable cells"),
+                "{format}: {error}"
+            );
+        }
     }
 
     #[test]

@@ -296,8 +296,10 @@ fn validate_dt_component(part: &str) -> Result<(), String> {
             _ => return Err("UTC offset must start with + or -".into()),
         };
         let nums: String = chars.collect();
-        if !matches!(nums.len(), 2 | 4) || !nums.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("UTC offset needs 2 or 4 digits".into());
+        // PS3.5 Table 6.2-1: the offset suffix, if present, contains 4 digits
+        // (HHMM). Two-digit offsets are not conformant.
+        if nums.len() != 4 || !nums.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("UTC offset needs 4 digits".into());
         }
         let hour: i32 = nums[..2]
             .parse()
@@ -320,9 +322,11 @@ fn validate_dt_component(part: &str) -> Result<(), String> {
 
 /// Splits a trailing bare `[+-]HHMM` offset (5 bytes) off `part`.
 ///
-/// Only a *complete* datetime (`YYYYMMDDHHMMSS[.F]`) can carry a bare offset:
-/// otherwise `2024-2025` would be read as year 2024 with a -20:25 offset
-/// instead of a year range (CM-04).
+/// PS3.5 Table 6.2-1: the offset may be included regardless of null
+/// components, so any valid DT body precision can carry it (e.g.
+/// `2007-0500`). The body must still be a well-formed DT body; a value like
+/// `2024-2025` is therefore only an offset when `-2025` is a legal offset,
+/// and otherwise falls through to range parsing.
 fn trailing_dt_offset(part: &str) -> Option<(&str, &str)> {
     let bytes = part.as_bytes();
     if bytes.len() > 5
@@ -330,17 +334,34 @@ fn trailing_dt_offset(part: &str) -> Option<(&str, &str)> {
         && bytes[bytes.len() - 4..].iter().all(|b| b.is_ascii_digit())
     {
         let body = &part[..bytes.len() - 5];
-        let digits = dt_body_digits(body);
-        if digits.len() == 14 && digits.bytes().all(|b| b.is_ascii_digit()) {
+        if is_dt_body_shape(body) {
             return Some((body, &part[bytes.len() - 5..]));
         }
     }
     None
 }
 
-/// The date/time digits of a DT body, before an optional fraction.
-fn dt_body_digits(body: &str) -> &str {
-    body.split_once('.').map_or(body, |(digits, _)| digits)
+/// Whether `body` has the shape of a DT body (any allowed precision plus an
+/// optional fraction after seconds).
+fn is_dt_body_shape(body: &str) -> bool {
+    let (digits, fraction) = match body.split_once('.') {
+        Some((digits, fraction)) => (digits, Some(fraction)),
+        None => (body, None),
+    };
+    if !matches!(digits.len(), 4 | 6 | 8 | 10 | 12 | 14)
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    match fraction {
+        Some(fraction) => {
+            digits.len() == 14
+                && !fraction.is_empty()
+                && fraction.len() <= 6
+                && fraction.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => true,
+    }
 }
 
 /// The date/time body of a DT component: digits and an optional 1-6 digit
@@ -374,8 +395,10 @@ fn validate_dt_body(body: &str) -> Result<(), String> {
 /// sign, not the range separator.
 fn validate_dt(content: &str) -> Result<(), String> {
     let trimmed = content.trim_end_matches(' ');
-    // A trailing bare offset after a complete datetime is not a range.
-    if trailing_dt_offset(trimmed).is_some() {
+    // A single value can carry an offset after any precision. Try that first;
+    // when the value is actually a range (a legal offset cannot be mistaken
+    // for the separator because offsets are bounded), fall through.
+    if validate_dt_component(trimmed).is_ok() {
         return validate_dt_component(trimmed);
     }
     // A range's right component may carry that same offset
@@ -434,7 +457,7 @@ fn right_component_offset(value: &str) -> Option<(&str, &str)> {
     }
     let range = &value[..value.len() - 5];
     let (left, last) = range.rsplit_once('-')?;
-    if left.is_empty() || dt_body_digits(last).len() != 14 {
+    if left.is_empty() || !is_dt_body_shape(last) {
         return None;
     }
     Some((range, &value[value.len() - 5..]))
@@ -574,13 +597,44 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             if longer_than(content, 64) {
                 return Err(fail(vr, content, "length exceeds 64"));
             }
-            if !crate::model::uid::Uid::is_valid(content) {
+            // PS3.5 Table 6.2-1: only "0"-"9" and ".", no spaces; the value
+            // field may carry one trailing NULL that is only there to make an
+            // odd-length value even.
+            let (value, padded) = match content.strip_suffix('\0') {
+                Some(value) => (value, true),
+                None => (content, false),
+            };
+            if value.contains('\0') {
+                return Err(fail(vr, content, "embedded or repeated NUL padding"));
+            }
+            if padded && value.len() % 2 == 0 {
+                return Err(fail(
+                    vr,
+                    content,
+                    "NUL padding is only needed after an odd-length UID",
+                ));
+            }
+            if content.contains(' ') {
+                return Err(fail(vr, content, "spaces are not allowed in a UID"));
+            }
+            if !crate::model::uid::Uid::is_valid(value) {
                 return Err(fail(vr, content, "not a valid UID"));
             }
             Ok(())
         }
-        // Unlimited Characters: free text, but no control characters
-        Vr::Uc => validate_text_controls(vr, content),
+        // Unlimited Characters: free text; PS3.5 Table 6.2-1 permits control
+        // characters only for ESC (used by ISO 2022 escape sequences). The
+        // backslash is the multi-value delimiter and is split out by
+        // validate_string.
+        Vr::Uc => {
+            if content.chars().any(|c| {
+                let code = c as u32;
+                (code < 0x20 && code != 0x1B) || code == 0x7F
+            }) {
+                return Err(fail(vr, content, "control character other than ESC"));
+            }
+            Ok(())
+        }
         Vr::Ur => {
             // PS3.5 Table 6.2-1: UR is the RFC 3986 subset of the Default
             // Character Repertoire, "plus the space (20H) character permitted
@@ -628,6 +682,24 @@ fn validate_text_controls(vr: Vr, content: &str) -> Result<(), String> {
 /// Validates every value of an element's string form, respecting single-value VRs.
 pub fn validate_string(vr: Vr, value: &str) -> Result<(), String> {
     if value.is_empty() {
+        return Ok(());
+    }
+    if vr == Vr::Ui {
+        // UI padding is a property of the whole value field: at most one
+        // trailing NUL on the last component, never on earlier values.
+        let parts: Vec<&str> = value.split('\\').collect();
+        for (index, part) in parts.iter().enumerate() {
+            if let Some(nul) = part.find('\0') {
+                if index + 1 != parts.len() || nul + 1 != part.len() {
+                    return Err(fail(
+                        vr,
+                        value,
+                        "NUL padding is only allowed at the end of the value field",
+                    ));
+                }
+            }
+            validate_single(vr, part)?;
+        }
         return Ok(());
     }
     for part in value.split(|c| c == '\\' && vr.is_multi_value()) {
@@ -727,20 +799,14 @@ pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
         // value means the default repertoire; any other term must match the
         // registry's spelling, not a normalized variant.
         if element.tag() == &crate::model::tag::Tag::SPECIFIC_CHARACTER_SET {
-            for (index, term) in s.split('\\').enumerate() {
-                let term = term.trim();
-                if term.is_empty() && index == 0 {
-                    continue;
-                }
-                if !crate::encoding::charset::is_defined_charset_term(term) {
-                    return Err(Error::Validation(ValidationFailure {
-                        tag: tag_ref,
-                        vr: element.vr().code(),
-                        content: s.clone(),
-                        reason: format!("undefined Specific Character Set term {term:?}"),
-                    }));
-                }
-            }
+            validate_specific_character_set(s).map_err(|reason| {
+                Error::Validation(ValidationFailure {
+                    tag: tag_ref,
+                    vr: element.vr().code(),
+                    content: s.clone(),
+                    reason,
+                })
+            })?;
         }
     }
     validate_vm(element).map_err(|reason| {
@@ -751,6 +817,80 @@ pub fn validate_element(element: &DicomElement) -> Result<(), Error> {
             reason,
         })
     })
+}
+
+/// PS3.3 C.12.1.1.2 Specific Character Set list rules.
+///
+/// Every value must be a Defined Term, matched exactly (spaces around a term
+/// are trimmed); a zero-length first value means the default repertoire. The
+/// same character set may not be used more than once, and the single-byte and
+/// `ISO 2022` spellings are the same set (`ISO_IR 100\ISO 2022 IR 100` is
+/// explicitly forbidden by the standard). A multi-value list uses code
+/// extensions, so every non-empty term must come from Table C.12-3/C.12-4
+/// (the `ISO 2022` prefix), with the first value single-byte and an empty
+/// first value meaning `ISO 2022 IR 6`; multi-byte alternates are allowed from
+/// value 2 on. UTF-8, GB18030 and GBK prohibit code extensions (Table C.12-5)
+/// and are valid only as the sole value.
+fn validate_specific_character_set(value: &str) -> Result<(), String> {
+    let terms: Vec<&str> = value.split('\\').map(str::trim).collect();
+    let multiple = terms.len() > 1;
+    let mut seen: Vec<&str> = Vec::with_capacity(terms.len());
+    for (index, term) in terms.iter().copied().enumerate() {
+        let (term, identity) = if term.is_empty() {
+            if index != 0 {
+                return Err(format!("undefined Specific Character Set term {term:?}"));
+            }
+            if !multiple {
+                continue;
+            }
+            // With more than one value an empty first value is ISO 2022 IR 6.
+            ("ISO 2022 IR 6", "6")
+        } else {
+            // `ISO_IR 100` and `ISO 2022 IR 100` identify the same character set;
+            // the trailing registration number (or the GB/Unicode name) is the
+            // identity used for the duplicate check.
+            let identity = term
+                .strip_prefix("ISO 2022 IR ")
+                .or_else(|| term.strip_prefix("ISO_IR "))
+                .unwrap_or(term);
+            (term, identity)
+        };
+        if seen.contains(&identity) {
+            return Err(format!(
+                "Specific Character Set uses character set {term:?} more than once"
+            ));
+        }
+        seen.push(identity);
+        if !crate::encoding::charset::is_defined_charset_term(term) {
+            return Err(format!("undefined Specific Character Set term {term:?}"));
+        }
+        if matches!(term, "ISO_IR 192" | "GB18030" | "GBK") {
+            if multiple {
+                return Err(format!(
+                    "{term:?} prohibits code extensions and must be the only value"
+                ));
+            }
+            continue;
+        }
+        if multiple {
+            if !term.starts_with("ISO 2022 ") {
+                return Err(format!(
+                    "{term:?} is not an ISO 2022 code-extension term for a multi-valued Specific Character Set"
+                ));
+            }
+            if index == 0
+                && matches!(
+                    term,
+                    "ISO 2022 IR 87" | "ISO 2022 IR 159" | "ISO 2022 IR 149" | "ISO 2022 IR 58"
+                )
+            {
+                return Err(format!(
+                    "{term:?} is a multi-byte character set and is only valid from value 2"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -854,7 +994,10 @@ mod tests {
         // PS3.3 C.12.2: only the defined terms are valid. Spaces are trimmed,
         // but case/underscore variants are not terms.
         let element = |text: &str| DicomElement::new_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, text);
-        assert!(validate_element(&element("ISO_IR 100\\ISO_IR 192")).is_ok());
+        assert!(validate_element(&element("ISO_IR 100")).is_ok());
+        assert!(validate_element(&element("ISO_IR 203")).is_ok());
+        assert!(validate_element(&element("ISO 2022 IR 203")).is_ok());
+        assert!(validate_element(&element("ISO 2022 IR 100\\ISO 2022 IR 144")).is_ok());
         assert!(validate_element(&element(" \\ISO 2022 IR 58 ")).is_ok());
         assert!(validate_element(&element("")).is_ok(), "empty default term");
         assert!(
@@ -869,6 +1012,50 @@ mod tests {
             validate_element(&element("ISO_IR 999")).is_err(),
             "undefined term"
         );
+        assert!(
+            validate_element(&element("ISO_IR 149")).is_err(),
+            "Table C.12-4 defines only ISO 2022 IR 149"
+        );
+    }
+
+    #[test]
+    fn specific_character_set_list_constraints() {
+        // PS3.3 C.12.1.1.2: one set may not appear twice, multi-byte sets
+        // without code extensions must be the sole value, and a multi-value
+        // list requires the ISO 2022 code-extension terms from C.12-3/C.12-4.
+        let element = |text: &str| DicomElement::new_str(Tag::SPECIFIC_CHARACTER_SET, Vr::Cs, text);
+        for bad in [
+            "ISO_IR 192\\ISO_IR 100",           // UTF-8 must be the only value
+            "GB18030\\ISO_IR 100",              // GB18030 must be the only value
+            "GBK\\ISO_IR 100",                  // GBK must be the only value
+            "ISO_IR 100\\ISO_IR 100",           // duplicate
+            "ISO_IR 100\\ISO 2022 IR 144",      // non-ISO-2022 term in a multi-value list
+            "ISO_IR 100\\ISO 2022 IR 100",      // same set as ISO_IR 100 (standard's own example)
+            "ISO 2022 IR 100\\ISO 2022 IR 100", // exact duplicate
+            "\\ISO 2022 IR 6",                  // empty first value is already ISO 2022 IR 6
+            "ISO 2022 IR 87\\ISO 2022 IR 100",  // multi-byte set as value 1
+        ] {
+            assert!(
+                validate_element(&element(bad)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        for good in [
+            "ISO_IR 100",
+            "ISO_IR 192",
+            "GB18030",
+            "GBK",
+            "ISO 2022 IR 100\\ISO 2022 IR 144",
+            "\\ISO 2022 IR 58",
+            "ISO 2022 IR 6\\ISO 2022 IR 87",
+            "ISO 2022 IR 6\\ISO 2022 IR 203",
+            "ISO 2022 IR 13\\ISO 2022 IR 87",
+        ] {
+            assert!(
+                validate_element(&element(good)).is_ok(),
+                "{good:?} must be accepted"
+            );
+        }
     }
 
     #[test]
@@ -1372,5 +1559,34 @@ mod tests {
     fn validate_element_reports_a_typed_failure() {
         let err = validate_element(&el(Vr::Lo, "a\\b")).unwrap_err();
         assert!(matches!(err, Error::Validation(_)));
+    }
+
+    #[test]
+    fn partial_dt_offsets_ui_padding_and_uc_controls_are_strict() {
+        // PS3.5 Table 6.2-1: any DT precision may carry a 4-digit UTC offset.
+        assert!(validate_single(Vr::Dt, "20240101-0500").is_ok());
+        assert!(validate_single(Vr::Dt, "202401011200-0500").is_ok());
+        assert!(validate_single(Vr::Dt, "20240101-20240102-0500").is_ok());
+        assert!(
+            validate_single(Vr::Dt, "20240101120000&+08").is_err(),
+            "a two-digit offset is not conformant"
+        );
+
+        // UI: one trailing NUL only after an odd-length UID; no spaces.
+        assert!(validate_single(Vr::Ui, "1.2.3").is_ok());
+        assert!(validate_single(Vr::Ui, "1.2.3\0").is_ok());
+        assert!(validate_single(Vr::Ui, "1.2\0").is_ok(), "odd UID padded");
+        assert!(validate_single(Vr::Ui, "1.23\0").is_err(), "even length");
+        assert!(validate_single(Vr::Ui, "1.2.3\0\0").is_err());
+        assert!(validate_single(Vr::Ui, " 1.2.3").is_err());
+        assert!(validate_string(Vr::Ui, "1.2.3\\1.2.4\0").is_ok());
+        assert!(
+            validate_string(Vr::Ui, "1.2.3\0\\1.2.4").is_err(),
+            "padding is only allowed at the end of the field"
+        );
+
+        // UC permits ESC (ISO 2022 escape) but Tab is a control character.
+        assert!(validate_single(Vr::Uc, "a\u{1B}b").is_ok());
+        assert!(validate_single(Vr::Uc, "a\tb").is_err());
     }
 }
