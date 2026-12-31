@@ -402,10 +402,11 @@ impl ByteBuffer for BitReversedBuffer {
 
 /// Concatenation view over several buffers (fo-dicom `CompositeByteBuffer`).
 ///
-/// `data()` is the one place that has to materialise the whole value; the
-/// concatenation is cached on first use so repeated `data()`/equality checks do
-/// not copy again. Range reads and `copy_to` stay streaming over the parts and
-/// never touch the cache.
+/// `data()` is the one place that has to materialise the whole value; it fills
+/// the concatenation once through range reads (never materialising child
+/// composites) and caches it so repeated `data()`/equality checks do not copy
+/// again. Range reads reuse the cache when present but never build it, and
+/// `copy_to` streams over the parts.
 #[derive(Debug, Clone, Default)]
 pub struct CompositeBuffer {
     parts: Vec<SharedBuffer>,
@@ -446,10 +447,26 @@ impl ByteBuffer for CompositeBuffer {
     }
     fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
         let bytes = self.concat.get_or_try_init(|| {
-            let mut out = Vec::with_capacity(self.size() as usize);
-            for p in &self.parts {
-                out.extend_from_slice(&p.data()?);
-            }
+            let len = usize::try_from(self.size()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "composite buffer is larger than the address space",
+                )
+            })?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(len).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "composite buffer is too large to allocate",
+                )
+            })?;
+            out.resize(len, 0);
+            // Fill the final concatenation once through the existing range
+            // path: parts are read via `get_byte_range`, never `data()`, so
+            // nested composites do not cache every prefix. The outer cell is
+            // still initializing here, so `get_byte_range`'s `concat.get()`
+            // observes `None` and never re-enters this initializer.
+            self.get_byte_range(0, &mut out)?;
             Ok::<_, io::Error>(Bytes::from(out))
         })?;
         Ok(std::borrow::Cow::Borrowed(bytes))
@@ -1247,6 +1264,78 @@ mod tests {
     }
 
     #[test]
+    fn composite_data_reads_nested_parts_by_range_and_caches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct FlakyRangeOnly {
+            bytes: Vec<u8>,
+            attempts: AtomicUsize,
+        }
+        impl ByteBuffer for FlakyRangeOnly {
+            fn size(&self) -> u64 {
+                self.bytes.len() as u64
+            }
+            fn is_memory(&self) -> bool {
+                false
+            }
+            fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
+                panic!("data() must not be called")
+            }
+            fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+                if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(io::Error::other("transient range failure"));
+                }
+                let range = checked_range(offset, buf.len(), self.bytes.len() as u64)?;
+                buf.copy_from_slice(&self.bytes[range]);
+                Ok(())
+            }
+        }
+
+        let child = Arc::new(CompositeBuffer::new(vec![
+            shared(MemoryBuffer::from(vec![1, 2])),
+            shared(FlakyRangeOnly {
+                bytes: vec![3, 4, 5],
+                attempts: AtomicUsize::new(0),
+            }),
+        ]));
+        let outer = CompositeBuffer::new(vec![
+            shared(MemoryBuffer::from(vec![0])),
+            child.clone(),
+            shared(MemoryBuffer::from(vec![6])),
+        ]);
+
+        let mut out = [0u8; 2];
+        outer.get_byte_range(0, &mut out).unwrap();
+        assert_eq!(out, [0, 1]);
+        assert!(
+            outer.concat.get().is_none(),
+            "range read must not build the cache"
+        );
+
+        let failure = outer.data().unwrap_err();
+        assert_eq!(failure.to_string(), "transient range failure");
+        assert!(outer.concat.get().is_none());
+        assert!(child.concat.get().is_none());
+
+        let first = outer.data().unwrap();
+        assert_eq!(&*first, &[0, 1, 2, 3, 4, 5, 6]);
+        assert!(
+            child.concat.get().is_none(),
+            "nested composite must not cache a prefix"
+        );
+        let first_ptr = first.as_ptr();
+        drop(first);
+
+        let second = outer.data().unwrap();
+        assert_eq!(second.as_ptr(), first_ptr, "retry caches the final bytes");
+        drop(second);
+        let mut out = [0u8; 3];
+        outer.get_byte_range(2, &mut out).unwrap();
+        assert_eq!(out, [2, 3, 4]);
+    }
+
+    #[test]
     fn endian_view_swaps_units() {
         let le = shared(MemoryBuffer::from(vec![0x01, 0x02, 0x03, 0x04]));
         let swapped = EndianBuffer::new(le.clone(), 2);
@@ -1750,6 +1839,14 @@ mod cm_regression {
         let mut out = [0u8; 2];
         split.get_byte_range(1, &mut out).unwrap();
         assert_eq!(out, [2, 3]);
+    }
+
+    #[test]
+    fn composite_data_rejects_an_unaddressable_size() {
+        let composite = CompositeBuffer::new(vec![shared(FailingBuffer(u64::MAX))]);
+        let error = composite.data().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(composite.concat.get().is_none());
     }
 
     #[test]

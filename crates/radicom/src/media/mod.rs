@@ -80,6 +80,9 @@ pub mod tags {
 /// The SOP class of a media storage directory.
 pub const MEDIA_STORAGE_DIRECTORY_SOP_CLASS: &str = crate::uids::MEDIA_STORAGE_DIRECTORY_STORAGE;
 
+/// Waveform Presentation State uses the `WF PRESENTATION` record type (F.5.49).
+const WF_PRESENTATION_RECORD: &str = "WF PRESENTATION";
+
 /// Directory record types (PS3.3 F.5).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RecordType {
@@ -129,6 +132,26 @@ impl RecordType {
             other => RecordType::Other(other.to_string()),
         }
     }
+
+    /// The exact directory record type for `sop_class` (PS3.3 F.5).
+    ///
+    /// The broad storage category supplies the default record type; classes
+    /// whose F.5 table defines a distinct leaf type (`WF PRESENTATION`) are
+    /// resolved here before the record is written or indexed.
+    fn for_sop_class(sop_class: &str) -> Self {
+        use crate::uids;
+        match sop_class.trim() {
+            uids::WAVEFORM_PRESENTATION_STATE_STORAGE
+            | uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE => {
+                RecordType::Other(WF_PRESENTATION_RECORD.to_string())
+            }
+            _ => StorageCategory::of_sop_class(sop_class).record_type(),
+        }
+    }
+
+    fn is_waveform_presentation(&self) -> bool {
+        matches!(self, RecordType::Other(raw) if raw == WF_PRESENTATION_RECORD)
+    }
 }
 
 /// The storage categories a leaf record can index.
@@ -145,7 +168,7 @@ pub enum StorageCategory {
 }
 
 impl StorageCategory {
-    /// Maps a file's SOP class to the record type that indexes it.
+    /// Maps a file's SOP class to its broad storage category.
     ///
     /// The UID *constants* below come from the generated table, so they cannot
     /// drift, but the list of SR and presentation-state classes is maintained by
@@ -154,6 +177,10 @@ impl StorageCategory {
     /// the DICOMDIR default for an instance without a dedicated record type —
     /// so adding a new SR or presentation-state SOP class means adding it here
     /// (FEAT-13).
+    ///
+    /// The category selects key policy and validation rules; a category can
+    /// contain a more specific leaf record type, resolved by
+    /// `RecordType::for_sop_class` before writing the stored (0004,1430) kind.
     pub fn of_sop_class(sop_class: &str) -> StorageCategory {
         use crate::uids;
         match sop_class.trim() {
@@ -181,7 +208,9 @@ impl StorageCategory {
             // PS3.3 F.5.26: a Key Object Selection Document has its own
             // KEY OBJECT DOC record type, not SR DOCUMENT.
             uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE => StorageCategory::KeyObject,
-            // Softcopy presentation states, including the volumetric/MPR ones
+            // Presentation states, structured displays, and waveform
+            // presentation states (PS3.3 F.5.23/F.5.49), including the
+            // volumetric/MPR presentation states
             uids::GRAYSCALE_SOFTCOPY_PRESENTATION_STATE_STORAGE
             | uids::COLOR_SOFTCOPY_PRESENTATION_STATE_STORAGE
             | uids::PSEUDO_COLOR_SOFTCOPY_PRESENTATION_STATE_STORAGE
@@ -193,14 +222,20 @@ impl StorageCategory {
             | uids::VOLUME_RENDERING_VOLUMETRIC_PRESENTATION_STATE_STORAGE
             | uids::SEGMENTED_VOLUME_RENDERING_VOLUMETRIC_PRESENTATION_STATE_STORAGE
             | uids::MULTIPLE_VOLUME_RENDERING_VOLUMETRIC_PRESENTATION_STATE_STORAGE
-            | uids::VARIABLE_MODALITY_LUT_SOFTCOPY_PRESENTATION_STATE_STORAGE => {
+            | uids::VARIABLE_MODALITY_LUT_SOFTCOPY_PRESENTATION_STATE_STORAGE
+            | uids::BASIC_STRUCTURED_DISPLAY_STORAGE
+            | uids::WAVEFORM_PRESENTATION_STATE_STORAGE
+            | uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE => {
                 StorageCategory::Presentation
             }
             _ => StorageCategory::Image,
         }
     }
 
-    /// The directory record type that indexes this category.
+    /// The default directory record type for this broad category.
+    ///
+    /// A class with a more specific leaf type (`WF PRESENTATION`) is dispatched
+    /// through `RecordType::for_sop_class`; this remains the category default.
     pub fn record_type(self) -> RecordType {
         match self {
             StorageCategory::Image => RecordType::Image,
@@ -323,6 +358,7 @@ impl RecordIndex {
             self.file_ids.insert(file_id);
         }
         let kind = record.record_type();
+        let waveform = kind.is_waveform_presentation();
         let (key, is_level) = match kind {
             RecordType::Patient => (record.patient_id(), true),
             RecordType::Study => (record.study_uid(), true),
@@ -331,6 +367,7 @@ impl RecordIndex {
             | RecordType::SrDocument
             | RecordType::KeyObject
             | RecordType::Presentation => (record.sop_instance_uid(), false),
+            RecordType::Other(_) if waveform => (record.sop_instance_uid(), false),
             RecordType::Other(_) => return,
         };
         let Some(key) = key else { return };
@@ -679,8 +716,7 @@ impl DicomDirectory {
         let sop_class = required(dataset, tags::SOP_CLASS_UID, "SOP Class UID")?;
         let sop_instance = required(dataset, tags::SOP_INSTANCE_UID, "SOP Instance UID")?;
         let file_id = path_to_file_id(referenced_file_id)?;
-        let category = StorageCategory::of_sop_class(&sop_class);
-        let record_kind = category.record_type();
+        let record_kind = RecordType::for_sop_class(&sop_class);
 
         // Every key is derived from the source; validate the Type 1 keys of
         // every record this file contributes to before creating anything, so a
@@ -711,8 +747,7 @@ impl DicomDirectory {
                     self.record_index
                         .find_child(study, RecordType::Series, &series_uid)?;
                 let instance =
-                    self.record_index
-                        .find_child(series, record_kind.clone(), &sop_instance)?;
+                    self.find_indexed_leaf(series, &record_kind, &sop_instance, &sop_class)?;
                 // The existing leaf makes this repeat idempotent when it indexes
                 // the same file ID, or when the record already owning the
                 // requested file ID carries the same SOP Instance UID (the same
@@ -759,8 +794,7 @@ impl DicomDirectory {
         // fo-dicom `CreateImageRecord`: an existing record for this SOP instance
         // is returned instead of appending a second one (FEAT-14).
         if let Some(instance) =
-            self.record_index
-                .find_child(series, record_kind.clone(), &sop_instance)
+            self.find_indexed_leaf(series, &record_kind, &sop_instance, &sop_class)
         {
             return Ok(DicomDirectoryEntry {
                 patient,
@@ -771,7 +805,7 @@ impl DicomDirectory {
         }
 
         let mut record = Dataset::new();
-        record.insert_str(tags::RECORD_TYPE, Vr::Cs, category.record_type().as_str());
+        record.insert_str(tags::RECORD_TYPE, Vr::Cs, record_kind.as_str());
         record.insert_value(tags::RECORD_IN_USE_FLAG, 0xFFFFu16);
         record.insert_str(tags::REFERENCED_SOP_CLASS, Vr::Ui, sop_class);
         record.insert_str(tags::REFERENCED_SOP_INSTANCE, Vr::Ui, sop_instance);
@@ -831,6 +865,45 @@ impl DicomDirectory {
             record_file_id.as_deref() == Some(file_id)
                 && record.sop_instance_uid().as_deref() == Some(sop_instance)
         })
+    }
+
+    /// Finds the leaf indexed under `series` for `sop_instance`.
+    ///
+    /// Prefers the exact current kind. For compatibility with directories
+    /// written before Structured Display and waveform Presentation States
+    /// gained their own record types, an `IMAGE` leaf is accepted for only
+    /// those three SOP classes and only when the stored Referenced SOP Class
+    /// UID matches, so mismatched classes or IDs cannot collide.
+    fn find_indexed_leaf(
+        &self,
+        series: usize,
+        record_kind: &RecordType,
+        sop_instance: &str,
+        sop_class: &str,
+    ) -> Option<usize> {
+        if let Some(instance) =
+            self.record_index
+                .find_child(series, record_kind.clone(), sop_instance)
+        {
+            return Some(instance);
+        }
+        use crate::uids;
+        let legacy_reclassified = match sop_class {
+            uids::BASIC_STRUCTURED_DISPLAY_STORAGE => *record_kind == RecordType::Presentation,
+            uids::WAVEFORM_PRESENTATION_STATE_STORAGE
+            | uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE => {
+                record_kind.is_waveform_presentation()
+            }
+            _ => false,
+        };
+        if !legacy_reclassified {
+            return None;
+        }
+        let instance = self
+            .record_index
+            .find_child(series, RecordType::Image, sop_instance)?;
+        let record = self.records.get(instance)?;
+        (record.sop_class_uid().as_deref() == Some(sop_class)).then_some(instance)
     }
 
     /// Finds a child of `parent` with matching type and UID, else creates one.
@@ -1216,8 +1289,8 @@ fn has_key(dataset: &Dataset, tag: &Tag) -> bool {
 
 /// Type 1 keys each directory record must carry, per PS3.3: PATIENT F.5.1
 /// Table F.5-1, STUDY F.5.2 Table F.5-2, SERIES F.5.3 Table F.5-3, IMAGE F.5.4
-/// Table F.5-4, PRESENTATION F.5.23 Table F.5-23, SR DOCUMENT F.5.25
-/// Table F.5-25.
+/// Table F.5-4, PRESENTATION F.5.23 Table F.5-23, WF PRESENTATION F.5.49
+/// Table F.5-49, SR DOCUMENT F.5.25 Table F.5-25.
 ///
 /// A record without them is not a conformant Basic Directory record, so the
 /// build fails instead of fabricating a placeholder value. `InstanceNumber`
@@ -1357,6 +1430,7 @@ fn type_one_attributes(kind: &RecordType) -> &'static [RecordKey] {
         RecordType::SrDocument => SR_DOCUMENT,
         RecordType::KeyObject => KEY_OBJECT,
         RecordType::Presentation => PRESENTATION,
+        RecordType::Other(_) if kind.is_waveform_presentation() => PRESENTATION,
         RecordType::Other(_) => &[],
     }
 }
@@ -1390,6 +1464,7 @@ fn type_two_attributes(kind: &RecordType) -> &'static [RecordKey] {
         RecordType::Patient => PATIENT,
         RecordType::Study => STUDY,
         RecordType::Presentation => PRESENTATION,
+        RecordType::Other(_) if kind.is_waveform_presentation() => PRESENTATION,
         _ => &[],
     }
 }
@@ -1410,12 +1485,13 @@ fn optional_attributes(kind: &RecordType) -> &'static [(Tag, Vr)] {
         RecordType::Patient => PATIENT,
         RecordType::Series => SERIES,
         RecordType::Presentation => PRESENTATION,
+        RecordType::Other(_) if kind.is_waveform_presentation() => PRESENTATION,
         _ => &[],
     }
 }
 
 /// Sequence-valued keys beyond the Type 1 ones that are copied when present
-/// (PS3.3 F.5.23 and Table 10-12; Type 1C/Type 3).
+/// (PS3.3 F.5.23/F.5.49 and Table 10-12; Type 1C/Type 3).
 fn optional_sequences(kind: &RecordType) -> &'static [Tag] {
     const PRESENTATION: &[Tag] = &[
         Tag::REFERENCED_SERIES_SEQUENCE,
@@ -1424,8 +1500,15 @@ fn optional_sequences(kind: &RecordType) -> &'static [Tag] {
         Tag::ALTERNATE_CONTENT_DESCRIPTION_SEQUENCE,
         Tag::CONTENT_CREATOR_IDENTIFICATION_CODE_SEQUENCE,
     ];
+    const WF_PRESENTATION: &[Tag] = &[
+        Tag::REFERENCED_SERIES_SEQUENCE,
+        Tag::CONCEPT_NAME_CODE_SEQUENCE,
+        Tag::ALTERNATE_CONTENT_DESCRIPTION_SEQUENCE,
+        Tag::CONTENT_CREATOR_IDENTIFICATION_CODE_SEQUENCE,
+    ];
     match kind {
         RecordType::Presentation => PRESENTATION,
+        RecordType::Other(_) if kind.is_waveform_presentation() => WF_PRESENTATION,
         _ => &[],
     }
 }
@@ -1446,6 +1529,17 @@ fn validate_source_type_one(source: &Dataset, kind: &RecordType) -> Result<(), E
                 }
             )));
         }
+    }
+    if kind.is_waveform_presentation()
+        && source
+            .try_get_sequence(&Tag::REFERENCED_SERIES_SEQUENCE)
+            .is_none_or(|s| s.items().is_empty())
+    {
+        return Err(record_error(format!(
+            "{} directory record source is missing its required attribute ReferencedSeriesSequence {} (PS3.3 F.5.49)",
+            kind.as_str(),
+            Tag::REFERENCED_SERIES_SEQUENCE
+        )));
     }
     // PS3.3 F.5.25 Table F.5-25 / F.5.26 Table F.5-26: Concept Name Code
     // Sequence carries a single Item ("Only a single Item shall be included");
@@ -2272,6 +2366,43 @@ mod tests {
         ds.insert_str(Tag::PRESENTATION_CREATION_DATE, Vr::Da, "20260101");
         ds.insert_str(Tag::PRESENTATION_CREATION_TIME, Vr::Tm, "120000");
         ds.insert_str(Tag::CONTENT_LABEL, Vr::Cs, "PRES");
+        file
+    }
+
+    /// A Basic Structured Display instance (PS3.3 F.5.23 PRESENTATION keys).
+    fn basic_structured_display_instance(
+        patient_id: &str,
+        study: &str,
+        series: &str,
+        instance_uid: &str,
+    ) -> DicomFile {
+        let mut file = presentation_instance(patient_id, study, series, instance_uid);
+        file.dataset.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::BASIC_STRUCTURED_DISPLAY_STORAGE,
+        );
+        file
+    }
+
+    /// A Waveform Presentation State instance with the F.5.49 series reference.
+    fn waveform_presentation_instance(
+        patient_id: &str,
+        study: &str,
+        series: &str,
+        instance_uid: &str,
+        sop_class: &str,
+    ) -> DicomFile {
+        let mut file = presentation_instance(patient_id, study, series, instance_uid);
+        let ds = &mut file.dataset;
+        ds.insert_str(Tag::SOP_CLASS_UID, Vr::Ui, sop_class);
+        let mut referenced_series = Dataset::new();
+        referenced_series.insert_str(Tag::SERIES_INSTANCE_UID, Vr::Ui, series);
+        ds.insert_sequence(Tag::REFERENCED_SERIES_SEQUENCE)
+            .push(referenced_series);
+        // F.5.49 does not include BlendingSequence; ensure it is not copied.
+        ds.insert_sequence(Tag::BLENDING_SEQUENCE)
+            .push(Dataset::new());
         file
     }
 
@@ -4621,6 +4752,251 @@ mod tests {
                 dir.records().is_empty(),
                 "missing {name} must not leave partial records"
             );
+        }
+    }
+
+    #[test]
+    fn basic_structured_display_uses_presentation_keys_and_roundtrips() {
+        let sop_class = crate::uids::BASIC_STRUCTURED_DISPLAY_STORAGE;
+        assert_eq!(
+            StorageCategory::of_sop_class(sop_class),
+            StorageCategory::Presentation
+        );
+        let file = basic_structured_display_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        let mut dir = DicomDirectory::new("MYFS");
+        let entry = dir.add_file_entry(&file, "SD0001").unwrap();
+        let leaf = &dir.records()[entry.instance];
+        assert_eq!(leaf.record_type(), RecordType::Presentation);
+        for (tag, expected) in [
+            (Tag::PRESENTATION_CREATION_DATE, "20260101"),
+            (Tag::PRESENTATION_CREATION_TIME, "120000"),
+            (Tag::INSTANCE_NUMBER, "3"),
+            (Tag::CONTENT_LABEL, "PRES"),
+        ] {
+            assert_eq!(
+                leaf.dataset.try_get_str(tag).as_deref(),
+                Some(expected),
+                "PRESENTATION key copied for Basic Structured Display"
+            );
+        }
+
+        let bytes = dir.to_bytes().unwrap();
+        let mut reopened = DicomDirectory::from_bytes(&bytes).unwrap();
+        let reloaded = &reopened.records()[entry.instance];
+        assert_eq!(reloaded.record_type(), RecordType::Presentation);
+        assert_eq!(
+            reloaded.dataset.try_get_str(Tag::CONTENT_LABEL).as_deref(),
+            Some("PRES")
+        );
+        let again = reopened.add_file_entry(&file, "SD0001").unwrap();
+        assert_eq!(again.instance, entry.instance);
+        assert_eq!(reopened.records().len(), 4);
+    }
+
+    #[test]
+    fn waveform_presentation_uses_wf_presentation_keys_and_roundtrips() {
+        for sop_class in [
+            crate::uids::WAVEFORM_PRESENTATION_STATE_STORAGE,
+            crate::uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE,
+        ] {
+            assert_eq!(
+                StorageCategory::of_sop_class(sop_class),
+                StorageCategory::Presentation
+            );
+            let file = waveform_presentation_instance("P1", "1.2.3", "1.2.4", "1.2.5", sop_class);
+            let mut dir = DicomDirectory::new("MYFS");
+            let entry = dir.add_file_entry(&file, "WF0001").unwrap();
+            let leaf = &dir.records()[entry.instance];
+            assert_eq!(
+                leaf.record_type(),
+                RecordType::Other("WF PRESENTATION".into())
+            );
+            assert_eq!(leaf.record_type().as_str(), "WF PRESENTATION");
+            for (tag, expected) in [
+                (Tag::PRESENTATION_CREATION_DATE, "20260101"),
+                (Tag::PRESENTATION_CREATION_TIME, "120000"),
+                (Tag::INSTANCE_NUMBER, "3"),
+                (Tag::CONTENT_LABEL, "PRES"),
+            ] {
+                assert_eq!(
+                    leaf.dataset.try_get_str(tag).as_deref(),
+                    Some(expected),
+                    "F.5.49 key copied into the WF PRESENTATION record"
+                );
+            }
+            let refs = leaf
+                .dataset
+                .try_get_sequence(Tag::REFERENCED_SERIES_SEQUENCE)
+                .expect("ReferencedSeriesSequence copied");
+            assert_eq!(refs.items().len(), 1);
+            assert_eq!(
+                refs.items()[0]
+                    .try_get_str(Tag::SERIES_INSTANCE_UID)
+                    .as_deref(),
+                Some("1.2.4")
+            );
+            assert!(leaf
+                .dataset
+                .try_get_sequence(Tag::BLENDING_SEQUENCE)
+                .is_none());
+
+            let bytes = dir.to_bytes().unwrap();
+            let mut reopened = DicomDirectory::from_bytes(&bytes).unwrap();
+            let reloaded = &reopened.records()[entry.instance];
+            assert_eq!(
+                reloaded.record_type(),
+                RecordType::Other("WF PRESENTATION".into())
+            );
+            assert_eq!(
+                reloaded.dataset.try_get_str(Tag::CONTENT_LABEL).as_deref(),
+                Some("PRES")
+            );
+            let again = reopened.add_file_entry(&file, "WF0001").unwrap();
+            assert_eq!(again.instance, entry.instance);
+            assert_eq!(reopened.records().len(), 4);
+        }
+    }
+
+    #[test]
+    fn waveform_presentation_requires_nonempty_referenced_series_before_mutation() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            Missing,
+            EmptySequence,
+            WrongVr,
+        }
+
+        for sop_class in [
+            crate::uids::WAVEFORM_PRESENTATION_STATE_STORAGE,
+            crate::uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE,
+        ] {
+            for case in [Case::Missing, Case::EmptySequence, Case::WrongVr] {
+                let mut file = presentation_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+                file.dataset
+                    .insert_str(Tag::SOP_CLASS_UID, Vr::Ui, sop_class);
+                match case {
+                    Case::Missing => {}
+                    Case::EmptySequence => {
+                        file.dataset
+                            .insert_sequence(Tag::REFERENCED_SERIES_SEQUENCE);
+                    }
+                    Case::WrongVr => {
+                        file.dataset
+                            .insert_str(Tag::REFERENCED_SERIES_SEQUENCE, Vr::Lo, "1.2.3");
+                    }
+                }
+                let mut dir = DicomDirectory::new("MYFS");
+                let error = dir
+                    .add_file(&file, "WF0001")
+                    .expect_err("ReferencedSeriesSequence is required for WF PRESENTATION");
+                assert!(
+                    error.to_string().contains("ReferencedSeriesSequence"),
+                    "{sop_class} ({case:?}): {error}"
+                );
+                assert!(
+                    dir.records().is_empty(),
+                    "rejected source creates no records"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_image_records_for_reclassified_classes_remain_idempotent() {
+        use crate::uids;
+        let cases = [
+            (
+                uids::BASIC_STRUCTURED_DISPLAY_STORAGE,
+                "SD0001",
+                basic_structured_display_instance("P1", "1.2.3", "1.2.4", "1.2.5"),
+            ),
+            (
+                uids::WAVEFORM_PRESENTATION_STATE_STORAGE,
+                "WF0001",
+                waveform_presentation_instance(
+                    "P1",
+                    "1.2.3",
+                    "1.2.4",
+                    "1.2.5",
+                    uids::WAVEFORM_PRESENTATION_STATE_STORAGE,
+                ),
+            ),
+            (
+                uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE,
+                "WFA001",
+                waveform_presentation_instance(
+                    "P1",
+                    "1.2.3",
+                    "1.2.4",
+                    "1.2.5",
+                    uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE,
+                ),
+            ),
+        ];
+        for (sop_class, file_id, file) in cases {
+            // Build the legacy IMAGE leaf the old classification wrote, then
+            // round-trip it so the reopened index is built from legacy bytes.
+            let legacy_source = instance("P1", "1.2.3", "1.2.4", CT, "1.2.5");
+            let mut legacy = DicomDirectory::new("MYFS");
+            let entry = legacy.add_file_entry(&legacy_source, file_id).unwrap();
+            legacy.records[entry.instance].dataset.insert_str(
+                tags::REFERENCED_SOP_CLASS,
+                Vr::Ui,
+                sop_class,
+            );
+            assert_eq!(
+                legacy.records[entry.instance].record_type(),
+                RecordType::Image
+            );
+            let mut dir = DicomDirectory::from_bytes(&legacy.to_bytes().unwrap()).unwrap();
+            let records_before = dir.records().len();
+            let legacy_dump = dir.records()[entry.instance].dataset.to_dump_string();
+
+            for path in [file_id, "NEWLEG01"] {
+                let again = dir.add_file_entry(&file, path).unwrap();
+                assert_eq!(again.instance, entry.instance, "{sop_class} {path}");
+                assert_eq!(dir.records().len(), records_before, "{sop_class} {path}");
+                assert_eq!(
+                    dir.records()[entry.instance].dataset.to_dump_string(),
+                    legacy_dump,
+                    "{sop_class} {path}: legacy record must stay untouched"
+                );
+            }
+
+            // A different instance reusing the legacy file ID is still a
+            // duplicate, not a fallback match.
+            let mut other = file.clone();
+            other
+                .dataset
+                .insert_str(tags::SOP_INSTANCE_UID, Vr::Ui, "1.2.5.9");
+            let error = dir
+                .add_file_entry(&other, file_id)
+                .expect_err("duplicate ReferencedFileID is still rejected");
+            assert!(
+                error.to_string().contains("duplicate"),
+                "{sop_class}: {error}"
+            );
+            assert_eq!(dir.records().len(), records_before);
+
+            // A legacy IMAGE leaf whose stored Referenced SOP Class UID does
+            // not match the source class is not a fallback match.
+            let mut legacy_wrong = DicomDirectory::new("MYFS");
+            let wrong_entry = legacy_wrong
+                .add_file_entry(&legacy_source, file_id)
+                .unwrap();
+            legacy_wrong.records[wrong_entry.instance]
+                .dataset
+                .insert_str(tags::REFERENCED_SOP_CLASS, Vr::Ui, CT);
+            let mut wrong_class =
+                DicomDirectory::from_bytes(&legacy_wrong.to_bytes().unwrap()).unwrap();
+            let error = wrong_class
+                .add_file_entry(&file, file_id)
+                .expect_err("mismatched stored ReferencedSOPClass must not match");
+            assert!(
+                error.to_string().contains("duplicate"),
+                "{sop_class}: {error}"
+            );
+            assert_eq!(wrong_class.records().len(), records_before);
         }
     }
 

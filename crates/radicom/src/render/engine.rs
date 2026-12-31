@@ -487,9 +487,14 @@ pub fn render_region_into(
     rect: PixelRect,
     sink: &mut dyn ImageSink,
 ) -> Result<(), Error> {
+    // Pixel Aspect Ratio reshapes the displayed frame before any transform or
+    // scale, so a region is only in source coordinates when the final output
+    // keeps the source frame's dimensions.
+    let (out_width, out_height) = display_size(info, params)?;
     let identity = !params.transform.changes_pixels()
         && !valid_scale(params.scale)
         && params.overlays.is_empty()
+        && (out_width, out_height) == (info.width, info.height)
         && region_aligned(reader.layout(), rect);
     if identity {
         let mut scratch = Vec::new();
@@ -811,7 +816,9 @@ struct YbrPlan {
     partial: bool,
     scalar: bool,
     offsets: YbrOffsets,
-    to8: Vec<u8>,
+    /// The raw→8-bit lookup table, omitted when samples shift inline (small
+    /// 16-bit frames and the unusual scalar path).
+    to8: Option<Vec<u8>>,
 }
 
 impl<'a> SourceRenderer<'a> {
@@ -1277,12 +1284,14 @@ impl<'a> SourceRenderer<'a> {
                     ybr_full_to_rgb(self.shift8_f64(y), self.shift8_f64(cb), self.shift8_f64(cr))
                 };
                 [b, g, r, 0xFF]
+            } else if let Some(table) = &plan.to8 {
+                plan.offsets
+                    .pixel(table[y as usize], table[cb as usize], table[cr as usize])
             } else {
-                plan.offsets.pixel(
-                    plan.to8[y as usize],
-                    plan.to8[cb as usize],
-                    plan.to8[cr as usize],
-                )
+                // Small 16-bit frames (and fused source rectangles) shift
+                // inline; the result is byte-identical to the table.
+                plan.offsets
+                    .pixel(self.shift8(y), self.shift8(cb), self.shift8(cr))
             };
             out[index * 4..index * 4 + 4].copy_from_slice(&pixel);
         };
@@ -1410,18 +1419,30 @@ fn ybr_plan(layout: &FrameLayout) -> Result<YbrPlan, Error> {
     } else {
         YbrOffsets::full()
     };
-    let entries = 1usize << depth.allocated;
-    let to8 = (0..entries)
-        .map(|raw| {
-            let stored = depth.stored;
-            let value = depth.normalize(raw as u16);
-            if stored >= 8 {
-                (value >> (stored - 8)) as u8
-            } else {
-                (value << (8 - stored)) as u8
-            }
-        })
-        .collect();
+    // Match the whole-frame reference threshold: a 16-bit frame builds the
+    // 64 KiB table only when `columns * rows * 3 >= 65536`; smaller frames (and
+    // the fused path's smaller source rectangles) shift inline.
+    let pixels = u64::from(layout.width) * u64::from(layout.height);
+    let build_table =
+        !scalar && !(depth.allocated == 16 && pixels.saturating_mul(3) < (1u64 << 16));
+    let to8 = if build_table {
+        let entries = 1usize << depth.allocated;
+        Some(
+            (0..entries)
+                .map(|raw| {
+                    let stored = depth.stored;
+                    let value = depth.normalize(raw as u16);
+                    if stored >= 8 {
+                        (value >> (stored - 8)) as u8
+                    } else {
+                        (value << (8 - stored)) as u8
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
     Ok(YbrPlan {
         sampling,
         planar,
@@ -1437,5 +1458,47 @@ fn read_sample(bytes: &[u8], index: usize, unit: usize) -> u16 {
         bytes[index] as u16
     } else {
         u16::from_ne_bytes([bytes[index], bytes[index + 1]])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ybr_layout(
+        width: u32,
+        height: u32,
+        allocated: u16,
+        stored: u16,
+        high_bit: u16,
+    ) -> FrameLayout {
+        FrameLayout::new(
+            width,
+            height,
+            FrameFormat::YbrFull,
+            BitDepth::new(allocated, stored, high_bit, false),
+            3,
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn ybr_plan_builds_the_table_only_for_large_16_bit_frames() {
+        let small = ybr_plan(&ybr_layout(16, 16, 16, 16, 15)).unwrap();
+        assert!(!small.scalar);
+        assert!(small.to8.is_none(), "small 16-bit frames shift inline");
+
+        let large = ybr_plan(&ybr_layout(256, 86, 16, 16, 15)).unwrap();
+        assert!(!large.scalar);
+        assert!(large.to8.as_ref().is_some_and(|table| table.len() == 65536));
+
+        let eight = ybr_plan(&ybr_layout(16, 16, 8, 8, 7)).unwrap();
+        assert!(eight.to8.as_ref().is_some_and(|table| table.len() == 256));
+
+        // Malformed depth keeps the unusual scalar conversion without a table.
+        let unusual = ybr_plan(&ybr_layout(16, 16, 8, 7, 8)).unwrap();
+        assert!(unusual.scalar);
+        assert!(unusual.to8.is_none());
     }
 }

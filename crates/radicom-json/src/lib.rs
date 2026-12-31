@@ -550,6 +550,11 @@ fn sequence_to_value(
     Ok(fields)
 }
 
+/// True for the parser's internal markers, whose `Vr::code()` is `"NONE"`.
+pub(crate) fn is_internal_vr(vr: Vr) -> bool {
+    matches!(vr, Vr::Implicit | Vr::Item | Vr::ItemDelim | Vr::SeqDelim)
+}
+
 /// True for VRs carried as a base64 `InlineBinary`.
 pub(crate) fn is_binary(vr: Vr) -> bool {
     matches!(
@@ -640,7 +645,7 @@ fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Resu
     // dictionary. An element read without a dictionary carries the internal
     // `Implicit` marker, whose `Vr::code()` is a placeholder this crate's own
     // reader rejects; emitting it would produce JSON that cannot be read back.
-    if matches!(vr, Vr::Implicit | Vr::Item | Vr::ItemDelim | Vr::SeqDelim) {
+    if is_internal_vr(vr) {
         return Err(JsonError::Malformed {
             tag: tag_key(element.tag()),
             reason: "the element has an internal (unknown) VR, which has no DICOM JSON form (PS3.18 Annex F); resolve its VR through the dictionary first".to_string(),
@@ -656,6 +661,12 @@ fn element_carrier<'a>(element: &'a DicomElement, options: &JsonOptions) -> Resu
                 return Err(JsonError::Unsupported(
                     "BulkDataURI is not permitted for this VR (PS3.18 F.2.2)",
                 ));
+            }
+            if uri.trim().is_empty() {
+                return Err(JsonError::Malformed {
+                    tag: tag_key(element.tag()),
+                    reason: "\"BulkDataURI\" must be a non-empty string".to_string(),
+                });
             }
             return Ok(Carrier::BulkDataUri(uri.to_string()));
         }
@@ -847,10 +858,19 @@ fn raw_value_array(
                 })
                 .collect()
         }
-        _ => bytes
-            .chunks_exact(unit)
-            .map(|chunk| binary_number(chunk, vr).unwrap_or(Value::Null))
-            .collect(),
+        _ => {
+            let as_string = options.numbers == NumberMode::AsString;
+            bytes
+                .chunks_exact(unit)
+                .map(|chunk| match binary_number(chunk, vr) {
+                    Some(Value::Number(number)) if as_string && matches!(vr, Vr::Sv | Vr::Uv) => {
+                        Value::String(number.to_string())
+                    }
+                    Some(value) => value,
+                    None => Value::Null,
+                })
+                .collect()
+        }
     })
 }
 
@@ -2645,6 +2665,57 @@ mod tests {
             out["00720012"]["Value"][0],
             serde_json::json!(18446744073709551615u64)
         );
+    }
+
+    #[test]
+    fn sv_and_uv_as_string_uses_exact_integer_text_in_both_apis() {
+        let ds = json_to_dataset(
+            r#"{"00720010":{"vr":"SV","Value":[-9223372036854775808]},"00720012":{"vr":"UV","Value":[18446744073709551615]}}"#,
+            &JsonOptions::default(),
+        )
+        .unwrap();
+        let options = JsonOptions {
+            numbers: NumberMode::AsString,
+            ..Default::default()
+        };
+        let value = dataset_to_value(&ds, &options).unwrap();
+        assert_eq!(
+            value["00720010"]["Value"][0].as_str(),
+            Some("-9223372036854775808")
+        );
+        assert_eq!(
+            value["00720012"]["Value"][0].as_str(),
+            Some("18446744073709551615")
+        );
+        let emitted = dataset_to_json(&ds, &options).unwrap();
+        let text: Value = serde_json::from_str(&emitted).unwrap();
+        assert_eq!(text, value);
+        let round_trip = json_to_dataset(&emitted, &options).unwrap();
+        assert_eq!(
+            dataset_to_json(&round_trip, &options).unwrap(),
+            emitted,
+            "extreme int64 text survives an exact JSON round-trip"
+        );
+        let default: Value =
+            serde_json::from_str(&dataset_to_json(&ds, &JsonOptions::default()).unwrap()).unwrap();
+        assert_eq!(default["00720010"]["Value"][0].as_i64(), Some(i64::MIN));
+        assert_eq!(default["00720012"]["Value"][0].as_u64(), Some(u64::MAX));
+    }
+
+    #[test]
+    fn an_explicit_blank_bulk_data_uri_is_rejected_by_the_writer() {
+        for uri in ["", " \t"] {
+            let mut ds = Dataset::new();
+            ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+                Tag::PIXEL_DATA,
+                Vr::Ob,
+                Arc::new(radicom::model::buffer::BulkDataUri::new(uri)),
+            )));
+            assert!(matches!(
+                dataset_to_json(&ds, &JsonOptions::default()),
+                Err(JsonError::Malformed { reason, .. }) if reason.contains("BulkDataURI")
+            ));
+        }
     }
 
     #[test]

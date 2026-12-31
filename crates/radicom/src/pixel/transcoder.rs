@@ -184,7 +184,11 @@ impl Transcoder {
         let bytes = self.read_frame(ds, frame)?;
         let mut source = ds.clone_excluding(&[PIXEL_DATA, Tag::NUMBER_OF_FRAMES]);
         PixelData::create_new(&mut source)?.add_frame_buffer(bytes)?;
-        let decoded = self.decode_native(&source, codec.as_ref())?;
+        let decoded = self.decode_native(
+            &source,
+            codec.as_ref(),
+            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+        )?;
         PixelDataRef::from_dataset(&decoded)?.get_frame(0)
     }
 
@@ -250,7 +254,12 @@ impl Transcoder {
             source.insert_sequence(per_frame).push(group.clone());
         }
         PixelData::create_new(&mut source)?.add_frame_buffer(bytes)?;
-        self.decode_native(&source, codec.as_ref()).map(Some)
+        self.decode_native(
+            &source,
+            codec.as_ref(),
+            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+        )
+        .map(Some)
     }
 
     // -- flows ---------------------------------------------------------------
@@ -302,16 +311,28 @@ impl Transcoder {
     /// Decode the original encapsulated source into a native destination.
     fn decode_to_uncompressed(&self, ds: &Dataset) -> Result<Dataset, Error> {
         let codec = codec_registry().get_codec(&self.from)?;
-        let mut decoded = self.decode_native(ds, codec.as_ref())?;
+        // A final native decode uses the destination syntax so `PixelData`
+        // chooses the matching VR (implicit VR native Pixel Data is always OW).
+        // The encapsulated-target two-pass path keeps the explicit little-endian
+        // intermediate its encoder expects.
+        let syntax = if self.to.is_encapsulated() {
+            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone()
+        } else {
+            self.to.clone()
+        };
+        let mut decoded = self.decode_native(ds, codec.as_ref(), syntax)?;
         extract_overlays(&mut decoded)?;
         Ok(decoded)
     }
 
-    fn decode_native(&self, ds: &Dataset, codec: &dyn Codec) -> Result<Dataset, Error> {
+    fn decode_native(
+        &self,
+        ds: &Dataset,
+        codec: &dyn Codec,
+        syntax: Arc<TransferSyntax>,
+    ) -> Result<Dataset, Error> {
         let mut decoded = ds.clone_excluding(&[PIXEL_DATA, Tag::NUMBER_OF_FRAMES]);
-        decoded.set_transfer_syntax(
-            crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
-        );
+        decoded.set_transfer_syntax(syntax);
         let src = PixelDataRef::from_dataset(ds)?;
         let mut dst = PixelData::create_new(&mut decoded)?;
         let params = self
@@ -1382,6 +1403,65 @@ mod tests {
             "decode restores the payload"
         );
         assert_eq!(out.transfer_syntax().uid(), "1.2.840.10008.1.2.1");
+        crate::pixel::codec::reset_codec_registry();
+    }
+
+    #[test]
+    fn compressed_to_native_uses_destination_syntax_for_pixel_vr_and_chains_strictly() {
+        let _guard = crate::pixel::codec::lock_registry();
+        set_codec_registry(Arc::new(MockRegistry {
+            syntaxes: vec![&syntaxes::JPEG_2000_LOSSLESS],
+        }));
+        for (bits, target, expected_vr, rows, cols) in [
+            (8, syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone(), Vr::Ow, 2, 2),
+            (8, syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(), Vr::Ob, 2, 2),
+            (
+                16,
+                syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone(),
+                Vr::Ow,
+                2,
+                1,
+            ),
+            (
+                16,
+                syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+                Vr::Ow,
+                2,
+                1,
+            ),
+        ] {
+            let mut source = dataset(bits, cols, rows);
+            source.set_transfer_syntax(syntaxes::JPEG_2000_LOSSLESS.clone());
+            source
+                .insert_fragments(PIXEL_DATA, Vr::Ob)
+                .push_fragment(Arc::new(MemoryBuffer::from(vec![0xFEu8, 0xFD, 0xFC, 0xFB])));
+            let tr = Transcoder::new(
+                syntaxes::JPEG_2000_LOSSLESS.clone(),
+                target.clone(),
+                None,
+                None,
+            );
+            let out = tr.transcode_dataset(&source).unwrap();
+            assert_eq!(
+                out.item(&PIXEL_DATA).unwrap().vr(),
+                expected_vr,
+                "native Pixel Data VR for {bits}-bit {}",
+                target.uid()
+            );
+            assert_eq!(frames_of(&out), vec![vec![1, 2, 3, 4]]);
+
+            // The transcoded result must pass a subsequent Standard (strict) read.
+            let chained = Transcoder::new(
+                target.clone(),
+                syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
+                None,
+                None,
+            )
+            .with_pixel_data_read_mode(PixelDataVrMode::Standard)
+            .transcode_dataset(&out)
+            .unwrap();
+            assert_eq!(frames_of(&chained), vec![vec![1, 2, 3, 4]]);
+        }
         crate::pixel::codec::reset_codec_registry();
     }
 

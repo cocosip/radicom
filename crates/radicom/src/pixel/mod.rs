@@ -371,9 +371,12 @@ macro_rules! pixel_read_methods {
         fn encapsulated_frame(&self, index: u32) -> Result<SharedBuffer, Error> {
             let Some(DicomItem::Fragments(f)) = self.dataset.item(&PIXEL_DATA) else {
                 return Err(pixel_err("dataset has no encapsulated pixel data"));
-                };
+            };
             // GH-1586: a trailing empty fragment is a terminator, not frame data
-            let fragments = trimmed_fragments(f);
+            let fragments = match f.cached_fragment_layout() {
+                Some(layout) => &f.fragments()[..layout.fragment_count()],
+                None => trimmed_fragments(f),
+            };
             if fragments.is_empty() {
                 return Err(pixel_err("encapsulated pixel data holds no fragment bytes"));
             }
@@ -411,10 +414,10 @@ macro_rules! pixel_read_methods {
         }
 
         fn frame_from_offset_table(
-        &self,
+            &self,
             f: &DicomFragmentSequence,
-        index: u32,
-        frames: u32,
+            index: u32,
+            frames: u32,
         ) -> Result<SharedBuffer, Error> {
             let table = f.offset_table();
             let start = *table.get(index as usize).ok_or_else(|| {
@@ -422,8 +425,9 @@ macro_rules! pixel_read_methods {
                     "offset table has no entry for frame {index} (of {frames})"
                 ))
             })? as u64;
-            let fragments = trimmed_fragments(f);
-            let stream_len: u64 = fragments.iter().map(|b| 8 + b.size() + b.size() % 2).sum();
+            let layout = f.fragment_layout();
+            let starts = layout.starts();
+            let stream_len = layout.stream_len();
             let end = table
                 .get(index as usize + 1)
                 .map(|v| *v as u64)
@@ -440,16 +444,9 @@ macro_rules! pixel_read_methods {
             // A table entry must name a fragment item tag; anything else (in
             // particular an entry < 8, which used to underflow the range maths
             // below) is rejected instead of clamped.
-            let mut cursor = 0u64;
-            let mut start_is_boundary = false;
-            for fragment in fragments {
-                if cursor == start {
-                    start_is_boundary = true;
-                    break;
-                }
-                cursor += 8 + fragment.size() + fragment.size() % 2;
-            }
-            if !start_is_boundary {
+            let fragment_count = starts.len();
+            let first = starts.partition_point(|&offset| offset < start);
+            if first >= fragment_count || starts[first] != start {
                 return Err(pixel_err(format!(
                     "offset table entry {start} does not match a fragment boundary"
                 )));
@@ -460,31 +457,47 @@ macro_rules! pixel_read_methods {
                 )));
             }
 
-            // Walk the fragments, collecting the byte ranges the frame spans.
+            // Walk only the fragments the frame covers, collecting byte ranges.
             // Offsets are measured from the first fragment's item tag.
-            let mut cursor = 0u64;
+            let fragments = &f.fragments()[..fragment_count];
             let mut parts: Vec<SharedBuffer> = Vec::new();
-            for fragment in fragments {
-                let item_start = cursor;
-                let padded = fragment.size() + fragment.size() % 2;
-                let item_end = item_start + 8 + padded;
-                if item_end > start && item_start < end {
-                    let data_start = item_start + 8;
-                    let local_start = start.saturating_sub(data_start);
-                    let local_end = if end >= item_end {
-                        fragment.size()
-                        } else {
-                        end.saturating_sub(data_start).min(fragment.size())
-                        };
-                    if local_end > local_start {
-                        parts.push(Arc::new(RangeBuffer::new(
-                            fragment.clone(),
-                            local_start,
-                            local_end - local_start,
-                        )));
-                    }
+            for position in first..fragment_count {
+                let item_start = starts[position];
+                // `start` is an exact fragment boundary, so every fragment
+                // begins at its data offset (local_start == 0).
+                if item_start >= end {
+                    break;
                 }
-                cursor = item_end;
+                let item_end = starts
+                    .get(position + 1)
+                    .copied()
+                    .unwrap_or(stream_len);
+                let data_start = item_start + 8;
+                if end >= item_end {
+                    // Whole fragment: share the buffer directly. Zero-length
+                    // internal fragments contribute no bytes.
+                    if item_end > data_start {
+                        parts.push(fragments[position].clone());
+                    }
+                } else {
+                    // The frame ends inside this fragment's item (header, data
+                    // or odd padding): clip to the fragment's actual data.
+                    let fragment = &fragments[position];
+                    let size = fragment.size();
+                    let local_end = end.saturating_sub(data_start).min(size);
+                    if local_end > 0 {
+                        if local_end == size {
+                            parts.push(fragment.clone());
+                        } else {
+                            parts.push(Arc::new(RangeBuffer::new(
+                                fragment.clone(),
+                                0,
+                                local_end,
+                            )));
+                        }
+                    }
+                    break;
+                }
             }
             match parts.len() {
                 0 => Err(pixel_err(format!("frame {index} spans no fragment bytes"))),
@@ -2646,5 +2659,108 @@ mod review_fix_tests {
             pixel.add_frame([1u8, 2]).unwrap();
             assert_eq!(ds.item(&PIXEL_DATA).unwrap().vr(), expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod offset_cache_tests {
+    use super::*;
+    use crate::model::buffer::{ByteBuffer, SharedBuffer};
+    use std::borrow::Cow;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingBuffer(Vec<u8>, Arc<AtomicUsize>);
+    impl ByteBuffer for CountingBuffer {
+        fn size(&self) -> u64 {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.len() as u64
+        }
+        fn is_memory(&self) -> bool {
+            true
+        }
+        fn data(&self) -> std::io::Result<Cow<'_, [u8]>> {
+            Ok(Cow::Borrowed(&self.0))
+        }
+    }
+    fn counted(bytes: Vec<u8>, calls: &Arc<AtomicUsize>) -> SharedBuffer {
+        Arc::new(CountingBuffer(bytes, calls.clone()))
+    }
+
+    #[test]
+    fn offset_lookups_stay_linear() {
+        const FRAMES: usize = 100;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ds = Dataset::new();
+        ds.insert_str(NUMBER_OF_FRAMES, Vr::Is, FRAMES.to_string());
+        let seq = ds.insert_fragments(PIXEL_DATA, Vr::Ob);
+        for frame in 0..FRAMES {
+            seq.push_fragment_raw(counted(vec![frame as u8, 1, 2], &calls));
+            seq.push_fragment_raw(counted(vec![frame as u8, 3, 4, 5], &calls));
+        }
+        // 3-byte and 4-byte fragments each pad to 4: 12 bytes per item.
+        seq.set_offset_table((0..FRAMES as u32).map(|f| f * 24).collect());
+        calls.store(0, Ordering::Relaxed);
+        let pd = PixelDataRef::from_dataset(&ds).unwrap();
+        for i in 0..FRAMES {
+            let expected = [i as u8, 1, 2, i as u8, 3, 4, 5];
+            let frame = pd.get_frame(i as u32).unwrap();
+            assert_eq!(frame.data().unwrap().as_ref(), expected.as_slice());
+        }
+        let built = calls.load(Ordering::Relaxed);
+        assert!(built <= 8 * FRAMES, "lookup work must stay linear: {built}");
+    }
+
+    #[test]
+    fn clone_mutation_is_independent() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut ds = Dataset::new();
+        ds.insert_str(NUMBER_OF_FRAMES, Vr::Is, "2");
+        let seq = ds.insert_fragments(PIXEL_DATA, Vr::Ob);
+        for frame in [1u8, 2] {
+            seq.push_fragment_raw(counted(vec![frame, 0xA0], &calls));
+            seq.push_fragment_raw(counted(vec![frame, 0xB0], &calls));
+        }
+        seq.set_offset_table(vec![0, 20]);
+        let pd = PixelDataRef::from_dataset(&ds).unwrap();
+        let base = [2u8, 0xA0, 2, 0xB0];
+        assert_eq!(pd.get_frame(1).unwrap().data().unwrap().as_ref(), base);
+        let mut mutated = match ds.item(&PIXEL_DATA) {
+            Some(DicomItem::Fragments(f)) => f.clone(),
+            _ => unreachable!(),
+        };
+        mutated.push_fragment(counted(vec![0xCD], &calls));
+        assert_eq!(mutated.offset_table().len(), 3);
+        let mut other = Dataset::new();
+        other.insert_str(NUMBER_OF_FRAMES, Vr::Is, "3");
+        other.insert_or_update(DicomItem::Fragments(mutated));
+        let other_pd = PixelDataRef::from_dataset(&other).unwrap();
+        assert_eq!(
+            other_pd.get_frame(2).unwrap().data().unwrap().as_ref(),
+            &[0xCD]
+        );
+        assert_eq!(pd.get_frame(1).unwrap().data().unwrap().as_ref(), base);
+    }
+
+    #[test]
+    fn odd_padding_and_clipped_end() {
+        let frame = |table: Vec<u32>, index: u32| -> Vec<u8> {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut ds = Dataset::new();
+            ds.insert_str(NUMBER_OF_FRAMES, Vr::Is, "2");
+            let seq = ds.insert_fragments(PIXEL_DATA, Vr::Ob);
+            for i in 0..3 {
+                let bytes = (0..3).map(|j| (i * 10 + j + 1) as u8).collect();
+                seq.push_fragment(counted(bytes, &calls));
+            }
+            seq.set_offset_table(table);
+            let pd = PixelDataRef::from_dataset(&ds).unwrap();
+            pd.get_frame(index).unwrap().data().unwrap().into_owned()
+        };
+        // 3-byte fragments pad to even items at starts 0, 12, 24.
+        assert_eq!(frame(vec![0, 24], 0), [1, 2, 3, 11, 12, 13]);
+        assert_eq!(frame(vec![0, 24], 1), [21, 22, 23]);
+        // An end inside the padded region still clips to fragment data.
+        assert_eq!(frame(vec![0, 34], 0), [1, 2, 3, 11, 12, 13, 21, 22]);
     }
 }

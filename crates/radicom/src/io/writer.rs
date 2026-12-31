@@ -9,7 +9,7 @@ use crate::encoding::charset::{
 };
 use crate::error::{DataError, Error};
 use crate::io::byte_source::ByteTargetWriter;
-use crate::model::buffer::ByteBuffer;
+use crate::model::buffer::{ByteBuffer, CompositeBuffer, MemoryBuffer};
 use crate::model::dataset::Dataset;
 use crate::model::element::{DicomElement, ElementValue};
 use crate::model::endian::Endian;
@@ -554,14 +554,60 @@ impl DicomWriter {
         let size = buffer.size();
         let pad = size % 2;
         let mut written = self.write_header(e.tag(), e.vr(), Some(size + pad), syntax, out)?;
-        written += write_buffer(
-            out,
-            buffer.as_ref(),
-            e.vr().byte_swap_size(),
-            syntax.endian(),
-            self.options.large_object_size,
-        )?;
-        if pad == 1 {
+        // GE Implicit VR Big Endian keeps the dataset little endian but puts
+        // native Pixel Data on the wire as big-endian OW words, whatever the
+        // source VR. Odd streams are padded to a whole word *before* swapping
+        // so the pad byte travels with its pair instead of trailing the value.
+        let ge_pixel = syntax.swap_pixel_data()
+            && !syntax.is_encapsulated()
+            && e.tag() == &Tag::PIXEL_DATA
+            && matches!(e.vr(), Vr::Ob | Vr::Ow);
+        let padded: Option<std::sync::Arc<dyn ByteBuffer>> = if ge_pixel && pad == 1 {
+            Some(std::sync::Arc::new(CompositeBuffer::new(vec![
+                buffer.clone(),
+                std::sync::Arc::new(MemoryBuffer::from(vec![0u8])),
+            ])))
+        } else {
+            None
+        };
+        let streamed: &dyn ByteBuffer = match &padded {
+            Some(padded) => padded.as_ref(),
+            None => buffer.as_ref(),
+        };
+        if ge_pixel && e.vr() == Vr::Ob {
+            // Source OB is a packed low-byte-first stream (PS3.5 §8.2:
+            // implicit native Pixel Data is always OW). Swap every pair to
+            // big-endian wire order independently of the host byte order.
+            let chunk = usize::try_from(self.options.large_object_size)
+                .unwrap_or(usize::MAX)
+                .max(2);
+            let aligned_chunk = chunk - chunk % 2;
+            written += out
+                .write_buffer_chunks(streamed, aligned_chunk, 2)
+                .map_err(io_err)?;
+        } else if ge_pixel {
+            // Source OW holds host-order words; encode them as big-endian OW.
+            let target_endian = match syntax.endian() {
+                Endian::Little => Endian::Big,
+                Endian::Big => Endian::Little,
+            };
+            written += write_buffer(
+                out,
+                streamed,
+                2,
+                target_endian,
+                self.options.large_object_size,
+            )?;
+        } else {
+            written += write_buffer(
+                out,
+                streamed,
+                e.vr().byte_swap_size(),
+                syntax.endian(),
+                self.options.large_object_size,
+            )?;
+        }
+        if !ge_pixel && pad == 1 {
             out.write_u8(e.vr().padding()).map_err(io_err)?;
             written += 1;
         }
@@ -1166,6 +1212,160 @@ mod tests {
         ))
         .unwrap();
         ds
+    }
+
+    #[test]
+    fn ge_swap_pixel_data_swaps_only_native_ow_pixel_data() {
+        use crate::model::transfer_syntax::syntaxes;
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::ROWS,
+            Vr::Us,
+            Arc::new(MemoryBuffer::from(0x1234u16.to_ne_bytes().to_vec())),
+        )));
+        let pixels: Vec<u8> = [1u16, 2].into_iter().flat_map(u16::to_ne_bytes).collect();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ow,
+            Arc::new(MemoryBuffer::from(pixels)),
+        )));
+        let ge = encode(
+            &ds,
+            &syntaxes::GE_PRIVATE_IMPLICIT_VR_BIG_ENDIAN,
+            WriteOptions::default(),
+        );
+        assert_eq!(
+            ge,
+            [
+                0x28, 0x00, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x34, 0x12, 0xE0, 0x7F, 0x10, 0x00,
+                0x04, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02,
+            ]
+        );
+        let le = encode(
+            &ds,
+            &syntaxes::IMPLICIT_VR_LITTLE_ENDIAN,
+            WriteOptions::default(),
+        );
+        assert_eq!(
+            le,
+            [
+                0x28, 0x00, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x34, 0x12, 0xE0, 0x7F, 0x10, 0x00,
+                0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn ge_swap_pixel_data_pads_and_swaps_source_ob_as_ow_words() {
+        // Regression: source OB is a packed low-byte-first stream and the GE
+        // syntax writes native Pixel Data as big-endian OW words. [11,22,33]
+        // becomes words 0x2211, 0x0033 -> wire [22,11,00,33]. The old writer
+        // skipped the swap for OB and appended the pad after swapping.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            Arc::new(MemoryBuffer::from(vec![0x11, 0x22, 0x33])),
+        )));
+        let ge = syntaxes::GE_PRIVATE_IMPLICIT_VR_BIG_ENDIAN.clone();
+        let expected_wire = [
+            0xE0, 0x7F, 0x10, 0x00, 0x04, 0x00, 0x00, 0x00, 0x22, 0x11, 0x00, 0x33,
+        ];
+        for chunk in [1, 2, 1024 * 1024] {
+            let options = WriteOptions {
+                large_object_size: chunk,
+                ..Default::default()
+            };
+            let bytes = encode(&ds, &ge, options.clone());
+            assert_eq!(bytes, expected_wire, "chunk size {chunk}");
+            assert_eq!(
+                DicomWriter::new(options).dataset_length(&ds, &ge).unwrap(),
+                bytes.len() as u64
+            );
+        }
+
+        let back = parse_dataset_bytes(&expected_wire, &ge).unwrap();
+        let pixel_data = back.get_element(Tag::PIXEL_DATA).unwrap();
+        assert_eq!(pixel_data.vr(), Vr::Ow, "implicit native Pixel Data is OW");
+        let normalized = pixel_data.value().as_buffer().unwrap().data().unwrap();
+        let expected_ow: Vec<u8> = [0x2211u16, 0x0033]
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        assert_eq!(&*normalized, expected_ow.as_slice());
+
+        // Encoding the normalized OW value produces the same wire bytes.
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ow,
+            Arc::new(MemoryBuffer::from(expected_ow)),
+        )));
+        assert_eq!(
+            encode(&ds, &ge, WriteOptions::default()),
+            expected_wire,
+            "OB and normalized OW must produce identical GE wire bytes"
+        );
+    }
+
+    #[test]
+    fn ge_swap_pixel_data_pads_odd_ow_before_word_conversion() {
+        // Pad the trailing byte to a whole host word before swapping: an odd
+        // 3-byte OW source must not swap its first pair and trail the pad.
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ow,
+            Arc::new(MemoryBuffer::from(vec![0x11, 0x22, 0x33])),
+        )));
+        let ge = syntaxes::GE_PRIVATE_IMPLICIT_VR_BIG_ENDIAN.clone();
+        let wire = encode(&ds, &ge, WriteOptions::default());
+        let expected_payload: Vec<u8> = [
+            u16::from_ne_bytes([0x11, 0x22]),
+            u16::from_ne_bytes([0x33, 0x00]),
+        ]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+        assert_eq!(
+            &wire[8..],
+            expected_payload.as_slice(),
+            "the zero pad belongs to the last word before byte-order conversion"
+        );
+    }
+
+    #[test]
+    fn ge_swap_pixel_data_handles_packed_1_bit_and_16_bit_samples() {
+        let ge = syntaxes::GE_PRIVATE_IMPLICIT_VR_BIG_ENDIAN.clone();
+        // 1-bit packed samples: one byte is the low half of a 16-bit word.
+        let mut one_bit = Dataset::new();
+        one_bit.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            Arc::new(MemoryBuffer::from(vec![0xAA])),
+        )));
+        assert_eq!(
+            encode(&one_bit, &ge, WriteOptions::default()),
+            [0xE0, 0x7F, 0x10, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0xAA]
+        );
+
+        // 16-bit samples: OW host words become big-endian wire words and
+        // round-trip to the same host-normalized OW bytes.
+        let words = [0x0102u16, 0x0304];
+        let ow_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let mut sixteen_bit = Dataset::new();
+        sixteen_bit.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ow,
+            Arc::new(MemoryBuffer::from(ow_bytes.clone())),
+        )));
+        let wire = encode(&sixteen_bit, &ge, WriteOptions::default());
+        let expected_wire: Vec<u8> = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        assert_eq!(&wire[8..], expected_wire.as_slice());
+        let back = parse_dataset_bytes(&wire, &ge).unwrap();
+        let pixel_data = back.get_element(Tag::PIXEL_DATA).unwrap();
+        assert_eq!(pixel_data.vr(), Vr::Ow);
+        let normalized = pixel_data.value().as_buffer().unwrap().data().unwrap();
+        assert_eq!(&*normalized, ow_bytes.as_slice());
     }
 
     #[test]

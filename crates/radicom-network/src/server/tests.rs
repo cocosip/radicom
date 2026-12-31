@@ -9189,10 +9189,45 @@ async fn execute_c_find_reports_a_malformed_identifier() {
     execute_c_find(&mut job, &provider, &options, &tx)
         .await
         .unwrap();
-    assert!(matches!(
-        rx.recv().await.unwrap().unwrap().command.field,
-        CommandField::CFindRsp
-    ));
+    let response = rx.recv().await.unwrap().unwrap();
+    assert_eq!(response.command.field, CommandField::CFindRsp);
+    assert_eq!(
+        response.command.status,
+        Some(crate::dimse::status::UNABLE_TO_PROCESS),
+        "a malformed Identifier is Unable to process (PS3.4 Table C.4-1)"
+    );
+}
+
+#[tokio::test]
+async fn execute_c_find_reports_an_identifier_resource_shortfall() {
+    let provider = Arc::new(ScriptedFind { fail: false });
+    let options = ServerOptions {
+        store_spool: crate::assembler::SpoolConfig {
+            max_message_length: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Outgoing>>(4);
+    let mut job = DispatchJob {
+        context_id: 1,
+        command: crate::cfind::CFindRequest::study_query(9).to_command(),
+        body: MessageBody::Memory(bytes::Bytes::from_static(&[0u8; 8])),
+        syntax,
+        cancel: None,
+        peer: Default::default(),
+    };
+    execute_c_find(&mut job, &provider, &options, &tx)
+        .await
+        .unwrap();
+    let response = rx.recv().await.unwrap().unwrap();
+    assert_eq!(response.command.field, CommandField::CFindRsp);
+    assert_eq!(
+        response.command.status,
+        Some(crate::dimse::status::REFUSED_OUT_OF_RESOURCES),
+        "an Identifier over the receive budget is Refused out of resources"
+    );
 }
 
 #[tokio::test]
@@ -9327,7 +9362,7 @@ async fn handle_command_with_dataset_reports_a_malformed_identifier() {
         (CommandField::CGetRq, sop_class::STUDY_ROOT_QR_GET),
         (CommandField::CMoveRq, sop_class::STUDY_ROOT_QR_MOVE),
     ] {
-        let mut transport = NullTransport;
+        let (mut peer, mut transport) = tokio::io::duplex(4096);
         let splitter = PduSplitter::new(16384, 16);
         let provider = Arc::new(ScriptedFind { fail: false });
         let options = ServerOptions::default();
@@ -9347,6 +9382,59 @@ async fn handle_command_with_dataset_reports_a_malformed_identifier() {
         )
         .await
         .unwrap();
+        let Some(crate::pdu::Pdu::PData(pdata)) = read_pdu(&mut peer).await.unwrap() else {
+            panic!("expected a failure response PDU for {field:?}");
+        };
+        let response = command_from_bytes(&pdata.pdvs[0].data).unwrap();
+        assert_eq!(
+            response.status,
+            Some(crate::dimse::status::UNABLE_TO_PROCESS),
+            "{field:?} malformed Identifier must be Unable to process"
+        );
+    }
+}
+
+#[tokio::test]
+async fn handle_command_with_dataset_reports_an_identifier_resource_shortfall() {
+    for (field, accepted_sop) in [
+        (CommandField::CGetRq, sop_class::STUDY_ROOT_QR_GET),
+        (CommandField::CMoveRq, sop_class::STUDY_ROOT_QR_MOVE),
+    ] {
+        let (mut peer, mut transport) = tokio::io::duplex(4096);
+        let splitter = PduSplitter::new(16384, 16);
+        let provider = Arc::new(ScriptedFind { fail: false });
+        let options = ServerOptions {
+            store_spool: crate::assembler::SpoolConfig {
+                max_message_length: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let accepted = accepted_one(accepted_sop, syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid());
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut serving = inline_serving!(transport, splitter, provider, options, accepted, 1);
+        let command = match field {
+            CommandField::CGetRq => crate::cget::CGetRequest::study("1.2.3", 43).to_command(),
+            _ => crate::cmove::CMoveRequest::study("1.2.3", "DEST", 43).to_command(),
+        };
+        handle_command_with_dataset(
+            &mut serving,
+            1,
+            command,
+            MessageBody::Memory(bytes::Bytes::from_static(&[0u8; 8])),
+            &syntax,
+        )
+        .await
+        .unwrap();
+        let Some(crate::pdu::Pdu::PData(pdata)) = read_pdu(&mut peer).await.unwrap() else {
+            panic!("expected a failure response PDU for {field:?}");
+        };
+        let response = command_from_bytes(&pdata.pdvs[0].data).unwrap();
+        assert_eq!(
+            response.status,
+            Some(crate::dimse::status::UNABLE_TO_CALCULATE_MATCH_COUNT),
+            "{field:?} Identifier over the receive budget must report Unable to calculate match count"
+        );
     }
 }
 

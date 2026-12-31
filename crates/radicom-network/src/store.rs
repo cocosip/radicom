@@ -17,7 +17,7 @@ use crate::assembler::MessageBody;
 use crate::dimse::{status, Command, CommandField};
 use crate::error::{NetworkError, Result};
 use crate::services::{CStoreRequest, CStoreResponse};
-use radicom::io::file::{DicomFile, ReadOptions};
+use radicom::io::file::{DicomFile, FileReadOption, ReadOptions};
 use radicom::io::temp::create_unique_file;
 use radicom::model::buffer::TempFileSpill;
 use radicom::model::dataset::Dataset;
@@ -278,8 +278,10 @@ fn move_spooled_file(
 ///
 /// The spool cap doubles as the deflated-inflation cap, and text that carries no
 /// (0008,0005) decodes with `fallback` (H1). The default large-value policy
-/// keeps values as windows instead of copies, and `temp_dir` keeps a deflated
-/// spill on the volume the operator configured for received spools.
+/// keeps values as windows instead of copies, which the storage spool path
+/// relies on; callers returning a bare dataset override it with
+/// `FileReadOption::ReadAll`. `temp_dir` keeps a deflated spill on the volume
+/// the operator configured for received spools.
 fn body_read_options(
     fallback: Option<&str>,
     max_materialized_length: u64,
@@ -300,11 +302,26 @@ fn body_read_options(
 }
 
 /// A parse failure on a received body is a data error, not a transport one.
+///
+/// Core I/O failures keep their original `io::Error` so resource problems
+/// (`FileTooLarge` from the deflate cap, disk-full or permission errors) stay
+/// resource failures. `InvalidData`, `UnexpectedEof` and parser errors remain
+/// data failures.
 fn body_decode_error(error: radicom::Error) -> NetworkError {
-    NetworkError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        error.to_string(),
-    ))
+    match error {
+        radicom::Error::Io(io_error)
+            if !matches!(
+                io_error.kind(),
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            NetworkError::Io(io_error)
+        }
+        error => NetworkError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            error.to_string(),
+        )),
+    }
 }
 
 /// Parses a bare dataset directly from a spool file using lazy value windows.
@@ -403,6 +420,14 @@ fn decode(
 
 /// Reads and decodes a received body with a hard bound on inflated output.
 ///
+/// An in-memory body is decoded in place. A spooled body is parsed through the
+/// bare-dataset spool parser from the opened spool handle with
+/// `FileReadOption::ReadAll`, so its values are materialized and the returned
+/// dataset owns them after the message body (and its spool file) drops. The
+/// real file length is checked against the cap and the recorded spool length
+/// before parsing. A deflated body may spill under the spool directory and is
+/// dropped once parsed; its inflated size is bounded by the same cap.
+///
 /// This performs blocking file IO and parsing; async callers must offload it.
 pub fn decode_body_with_fallback_limited(
     body: &MessageBody,
@@ -416,8 +441,33 @@ pub fn decode_body_with_fallback_limited(
     if body.len() > limit {
         return Err(NetworkError::MessageTooLarge);
     }
-    let bytes = body.read_all()?;
-    decode_limited(&bytes, syntax, fallback, limit)
+    let Some(spool) = body.spool() else {
+        let bytes = body.read_all()?;
+        return decode_limited(&bytes, syntax, fallback, limit);
+    };
+    let file = std::fs::File::open(spool.path()).map_err(NetworkError::Io)?;
+    let actual_len = file.metadata().map_err(NetworkError::Io)?.len();
+    if actual_len > limit {
+        return Err(NetworkError::MessageTooLarge);
+    }
+    if actual_len != spool.len() {
+        return Err(NetworkError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "spooled message body is {actual_len} bytes, recorded {}",
+                spool.len()
+            ),
+        )));
+    }
+    let options = ReadOptions {
+        read: FileReadOption::ReadAll,
+        ..body_read_options(fallback, limit, spool.path().parent())
+    };
+    let (dataset, backing) = parse_received_body(file, spool.path(), syntax, &options)?;
+    // `ReadAll` materialized every value, so a deflated body's spill is not
+    // referenced by the dataset and can be deleted immediately.
+    drop(backing);
+    Ok(dataset)
 }
 
 fn decode_limited(
@@ -426,10 +476,9 @@ fn decode_limited(
     fallback: Option<&str>,
     max_materialized_length: u64,
 ) -> Result<Dataset> {
-    // Only reached for a body that already lives in memory (a spooled body is
-    // parsed through `decode_spooled_file`, whose windows and deflated spill keep
-    // the large values out of RAM). The deflate branch below therefore inflates
-    // in memory too, bounded by the configured cap.
+    // Only reached for an in-memory body: spooled bodies go through the
+    // bare-dataset spool parser, which never reads the whole input back into
+    // memory. The deflate branch below inflates in memory, bounded by the cap.
     if bytes.len() as u64 > max_materialized_length {
         return Err(NetworkError::MessageTooLarge);
     }
@@ -441,12 +490,7 @@ fn decode_limited(
         0,
         max_materialized_length,
     )
-    .map_err(|error| {
-        NetworkError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            error.to_string(),
-        ))
-    })?;
+    .map_err(body_decode_error)?;
     let mut dataset = decode(
         &bytes,
         &radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN,
@@ -1129,6 +1173,13 @@ mod tests {
         syntax: &Arc<TransferSyntax>,
         tag: &str,
     ) -> (crate::assembler::MessageBody, std::path::PathBuf) {
+        spilled_body_bytes(&dataset_bytes(syntax), tag)
+    }
+
+    fn spilled_body_bytes(
+        body_bytes: &[u8],
+        tag: &str,
+    ) -> (crate::assembler::MessageBody, std::path::PathBuf) {
         let dir =
             std::env::temp_dir().join(format!("radicom-store-spill-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1143,7 +1194,7 @@ mod tests {
             context_id: 1,
             is_command: false,
             is_last: true,
-            data: bytes::Bytes::from(dataset_bytes(syntax)),
+            data: bytes::Bytes::copy_from_slice(body_bytes),
         };
         let unit = assembler
             .push_pdv(&pdv)
@@ -1174,12 +1225,159 @@ mod tests {
     }
 
     #[test]
+    fn decode_spooled_body_materializes_a_large_value_before_the_body_drops() {
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut dataset = Dataset::new();
+        dataset.insert_value(Tag::PIXEL_DATA, vec![0x5au8; 128 * 1024]);
+        let bytes = crate::message::encode_dataset(&dataset, &syntax).unwrap();
+        let (body, dir) = spilled_body_bytes(&bytes, "decode-large");
+        let spool_path = body.spool().unwrap().path().to_path_buf();
+
+        let decoded = decode_body_with_fallback_limited(&body, &syntax, None, 8 << 20).unwrap();
+        assert_eq!(decoded.transfer_syntax().uid(), syntax.uid());
+        let buffer = decoded
+            .get_element(Tag::PIXEL_DATA)
+            .unwrap()
+            .value()
+            .as_buffer()
+            .unwrap();
+        assert!(
+            buffer.is_memory(),
+            "ReadAll must not return a window over the message spool"
+        );
+        drop(body);
+        assert!(
+            !spool_path.exists(),
+            "the received spool is removed with the message body"
+        );
+        assert_eq!(
+            buffer.data().unwrap().into_owned(),
+            vec![0x5au8; 128 * 1024]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn decode_spooled_body_handles_deflate_cap_and_fallback() {
+        let deflated = syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut latin1 = Dataset::new();
+        latin1.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Müller");
+        latin1.set_fallback_encodings(vec![radicom::encoding::charset::charset_encoding(
+            "ISO_IR 100",
+        )]);
+        let bytes = crate::message::encode_dataset(&latin1, &deflated).unwrap();
+        let (body, dir) = spilled_body_bytes(&bytes, "decode-deflated");
+        let decoded =
+            decode_body_with_fallback_limited(&body, &deflated, Some("ISO_IR 100"), 8 << 20)
+                .unwrap();
+        assert_eq!(decoded.get_str(Tag::PATIENT_NAME).unwrap(), "Müller");
+        assert_eq!(decoded.transfer_syntax().uid(), deflated.uid());
+        std::fs::remove_dir_all(&dir).ok();
+
+        // The compressed body is tiny, the inflated one is far larger: the cap
+        // must surface as the typed resource failure, not malformed data.
+        let mut big = Dataset::new();
+        big.insert_str(Tag::PATIENT_NAME, Vr::Pn, "A".repeat(4096));
+        let bytes = crate::message::encode_dataset(&big, &deflated).unwrap();
+        assert!(bytes.len() < 1024, "fixture should be compressible");
+        let (body, dir) = spilled_body_bytes(&bytes, "decode-deflated-cap");
+        let error = decode_body_with_fallback_limited(&body, &deflated, None, 1024)
+            .expect_err("inflated output must obey the cap");
+        assert!(
+            matches!(
+                &error,
+                NetworkError::Io(io_error)
+                    if io_error.kind() == std::io::ErrorKind::FileTooLarge
+            ),
+            "{error:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn decode_spooled_body_checks_the_real_spool_length() {
+        use std::io::Write as _;
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let (body, dir) = spilled_body(&syntax, "decode-length");
+        match decode_body_with_fallback_limited(&body, &syntax, None, 1) {
+            Err(NetworkError::MessageTooLarge) => {}
+            other => panic!("expected a size-limit error, got {other:?}"),
+        }
+
+        let spool = body.spool().unwrap();
+        let spool_path = spool.path().to_path_buf();
+        let recorded = spool.len();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&spool_path)
+            .unwrap();
+        file.write_all(&[0u8; 16]).unwrap();
+        file.flush().unwrap();
+
+        // The grown file exceeds a cap above the recorded length.
+        let cap = recorded + 8;
+        match decode_body_with_fallback_limited(&body, &syntax, None, cap) {
+            Err(NetworkError::MessageTooLarge) => {}
+            other => panic!("expected a size-limit error for the grown file, got {other:?}"),
+        }
+        // With a cap above the real size the length mismatch is a data failure.
+        match decode_body_with_fallback_limited(&body, &syntax, None, 1 << 20) {
+            Err(NetworkError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => {}
+            other => panic!("expected a length-mismatch data error, got {other:?}"),
+        }
+        drop(body);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn body_decode_error_preserves_core_io_resource_failures() {
+        for kind in [
+            std::io::ErrorKind::FileTooLarge,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Other,
+        ] {
+            let error = body_decode_error(radicom::Error::Io(std::io::Error::new(kind, "io")));
+            match error {
+                NetworkError::Io(io_error) => assert_eq!(io_error.kind(), kind),
+                other => panic!("expected the preserved Io error for {kind:?}, got {other:?}"),
+            }
+        }
+        for error in [
+            radicom::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "malformed",
+            )),
+            radicom::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short",
+            )),
+            radicom::Error::Reader(radicom::error::ReaderError::Other("deflate: bad".into())),
+            radicom::Error::Reader(radicom::error::ReaderError::Eof {
+                position: 1,
+                needed: 4,
+            }),
+        ] {
+            match body_decode_error(error) {
+                NetworkError::Io(io_error) => {
+                    assert_eq!(io_error.kind(), std::io::ErrorKind::InvalidData)
+                }
+                other => panic!("expected a data error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn store_failure_status_maps_decode_and_resource() {
         use crate::dimse::status;
         let decode = NetworkError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, "bad"));
         assert_eq!(store_failure_status(&decode), status::UNABLE_TO_PROCESS);
         let resource = NetworkError::Io(std::io::Error::other("disk full"));
         assert_eq!(store_failure_status(&resource), status::STORAGE_FAILURE);
+        let budget = NetworkError::Io(std::io::Error::new(
+            std::io::ErrorKind::FileTooLarge,
+            "deflated dataset exceeds the maximum inflated size",
+        ));
+        assert_eq!(store_failure_status(&budget), status::STORAGE_FAILURE);
         let capped = NetworkError::MessageTooLarge;
         assert_eq!(store_failure_status(&capped), status::OUT_OF_RESOURCES);
         assert_eq!(
@@ -1363,6 +1561,14 @@ mod tests {
         let error = StoreSink::SpoolToTemp
             .materialize_body(&unit.body(), &syntax)
             .expect_err("inflated output must obey the spool limit");
+        assert!(
+            matches!(
+                &error,
+                NetworkError::Io(io_error)
+                    if io_error.kind() == std::io::ErrorKind::FileTooLarge
+            ),
+            "{error:?}"
+        );
         assert!(error.to_string().contains("maximum inflated size"));
         std::fs::remove_dir_all(&dir).ok();
     }

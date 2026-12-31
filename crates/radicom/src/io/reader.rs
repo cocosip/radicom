@@ -267,6 +267,9 @@ struct Parser<'a, R: Read + Seek> {
     /// Pixel data of the parsed syntax is encapsulated (never native), so its
     /// VR is OB regardless of Bits Allocated (PS3.5).
     encapsulated: bool,
+    /// GE private syntax quirk: native Pixel Data OW words are big-endian
+    /// even though the dataset transfer syntax is little-endian.
+    swap_pixel_data: bool,
 }
 
 impl<'a, R: Read + Seek> Parser<'a, R> {
@@ -481,6 +484,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         length: u64,
         at: u64,
         decode_now: bool,
+        pixel_data_ow: bool,
     ) -> Result<SharedBuffer, Error> {
         if length == 0 {
             return Ok(EmptyBuffer::shared());
@@ -512,9 +516,11 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             self.source.read_buffer(length).map_err(|e| io_err(e, at))?
         };
         let unit = vr.byte_swap_size();
+        let wire_big_endian =
+            self.big_endian ^ (self.swap_pixel_data && pixel_data_ow && !self.encapsulated);
         let needs_swap = unit > 1
-            && ((self.big_endian && !cfg!(target_endian = "big"))
-                || (!self.big_endian && cfg!(target_endian = "big")));
+            && ((wire_big_endian && !cfg!(target_endian = "big"))
+                || (!wire_big_endian && cfg!(target_endian = "big")));
         if needs_swap {
             Ok(Arc::new(EndianBuffer::new(raw, unit)))
         } else {
@@ -909,7 +915,13 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             && vr.is_string()
             && (tag.to_u32() != Tag::SPECIFIC_CHARACTER_SET.to_u32()
                 || matches!(vr, Vr::Cs | Vr::Lo | Vr::Sh));
-        let buffer = match self.read_value_buffer(vr, length as u64, value_start, decode_now) {
+        let buffer = match self.read_value_buffer(
+            vr,
+            length as u64,
+            value_start,
+            decode_now,
+            tag == Tag::PIXEL_DATA && vr == Vr::Ow,
+        ) {
             Ok(buffer) => buffer,
             Err(Error::Reader(ReaderError::Eof { .. })) if self.options.partial_on_eof => {
                 self.suspended = true;
@@ -1033,16 +1045,17 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                     // a big-endian host and corrupt the compressed frame, so
                     // both are read as OB (unit 1), matching the writer.
                     let read_vr = Vr::Ob;
-                    let buffer = match self.read_value_buffer(read_vr, length as u64, pos, false) {
-                        Ok(buffer) => buffer,
-                        Err(Error::Reader(ReaderError::Eof { .. }))
-                            if self.options.partial_on_eof =>
-                        {
-                            self.suspended = true;
-                            return Ok(());
-                        }
-                        Err(e) => return Err(e),
-                    };
+                    let buffer =
+                        match self.read_value_buffer(read_vr, length as u64, pos, false, false) {
+                            Ok(buffer) => buffer,
+                            Err(Error::Reader(ReaderError::Eof { .. }))
+                                if self.options.partial_on_eof =>
+                            {
+                                self.suspended = true;
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e),
+                        };
                     if first {
                         let table = decode_offset_table(&buffer, self.big_endian)?;
                         observer.on_begin_fragment(&self.ctx(start), tag, vr, table)?;
@@ -1143,6 +1156,7 @@ impl DicomReader {
             pixel_representation: None,
             bits_allocated: None,
             encapsulated: syntax.is_encapsulated(),
+            swap_pixel_data: syntax.swap_pixel_data(),
         };
         parser.parse_level(observer, stop, Mode::Top, 0)?;
         Ok(if parser.suspended {
@@ -1442,6 +1456,10 @@ pub fn inflate_stream<R: Read + Seek>(source: &mut R, start: u64) -> Result<Vec<
 }
 
 /// Streaming deflate decoder with a hard cap on the inflated output.
+///
+/// Exceeding `max_output` deliberately reports [`Error::Io`] with
+/// [`std::io::ErrorKind::FileTooLarge`] so callers can distinguish a resource
+/// budget failure from malformed compressed data (`ReaderError::Other`).
 pub fn inflate_stream_limited<R: Read + Seek>(
     source: &mut R,
     start: u64,
@@ -1483,7 +1501,7 @@ pub fn inflate_stream_limited<R: Read + Seek>(
         match read_limited(&mut decoder, &mut out, max_output) {
             Ok(()) => return Ok(out),
             Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-                return Err(Error::Reader(ReaderError::Other(error.to_string())))
+                return Err(Error::Io(error))
             }
             Err(_) => {}
         }
@@ -1496,7 +1514,7 @@ pub fn inflate_stream_limited<R: Read + Seek>(
     let raw_error = match read_limited(&mut raw_decoder, &mut out, max_output) {
         Ok(()) => return Ok(out),
         Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-            return Err(Error::Reader(ReaderError::Other(error.to_string())))
+            return Err(Error::Io(error))
         }
         Err(error) => error,
     };
@@ -1509,7 +1527,7 @@ pub fn inflate_stream_limited<R: Read + Seek>(
         match read_limited(&mut zlib_decoder, &mut out, max_output) {
             Ok(()) => return Ok(out),
             Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
-                return Err(Error::Reader(ReaderError::Other(error.to_string())))
+                return Err(Error::Io(error))
             }
             Err(_) => {}
         }
@@ -1608,6 +1626,14 @@ fn inflate_attempt<R: Read + Seek>(
     sink.finish().map_err(Failure::Fatal)
 }
 
+/// Maps a spill I/O failure to `Error::Io` while retaining its kind and phase.
+fn spill_error(error: std::io::Error) -> Error {
+    Error::Io(std::io::Error::new(
+        error.kind(),
+        format!("deflate spill: {error}"),
+    ))
+}
+
 /// One decoder behind one `Read`, so the raw/zlib fallback shares one loop.
 enum Inflater<'a, R: Read> {
     Raw(flate2::read::DeflateDecoder<&'a mut R>),
@@ -1656,25 +1682,26 @@ impl BodySink {
     fn push(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.total = self.total.saturating_add(bytes.len() as u64);
         if self.total > self.max_output {
-            return Err(Error::Reader(ReaderError::Other(
-                "deflated dataset exceeds the maximum inflated size".to_string(),
+            return Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "deflated dataset exceeds the maximum inflated size",
             )));
         }
         if self.spill.is_none() && self.total > self.memory_limit {
             let (path, file) =
-                crate::io::temp::create_unique_file(&self.dir, "radicom-inflate", "tmp").map_err(
-                    |e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))),
-                )?;
-            let mut file = std::io::BufWriter::with_capacity(Self::WRITE_BUFFER, file);
-            file.write_all(&self.head)
-                .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
-            self.head = Vec::new();
+                crate::io::temp::create_unique_file(&self.dir, "radicom-inflate", "tmp")
+                    .map_err(spill_error)?;
+            let file = std::io::BufWriter::with_capacity(Self::WRITE_BUFFER, file);
+            // Install the path in the cleanup guard before the first write so a
+            // failed head write still deletes the temp file.
             self.spill = Some((path, file));
+            let head = std::mem::take(&mut self.head);
+            if let Some((_, file)) = self.spill.as_mut() {
+                file.write_all(&head).map_err(spill_error)?;
+            }
         }
         match self.spill.as_mut() {
-            Some((_, file)) => file
-                .write_all(bytes)
-                .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}")))),
+            Some((_, file)) => file.write_all(bytes).map_err(spill_error),
             None => {
                 self.head.extend_from_slice(bytes);
                 Ok(())
@@ -1683,20 +1710,19 @@ impl BodySink {
     }
 
     fn finish(mut self) -> Result<InflatedBody, Error> {
-        let Some((path, mut file)) = self.spill.take() else {
+        let Some((_, file)) = self.spill.as_mut() else {
             return Ok(InflatedBody::Memory(std::mem::take(&mut self.head)));
         };
-        file.flush()
-            .map_err(|e| Error::Reader(ReaderError::Other(format!("deflate spill: {e}"))))?;
+        // Keep the cleanup guard owning the path through the flush.
+        file.flush().map_err(spill_error)?;
+        let (path, file) = self.spill.take().expect("spill present after flush");
         // Windows cannot delete the file while this handle is open.
         drop(file);
         match crate::model::buffer::TempFileSpill::from_temp_file(path.clone(), self.total) {
             Ok(spill) => Ok(InflatedBody::Spilled(Arc::new(spill))),
             Err(error) => {
                 let _ = std::fs::remove_file(&path);
-                Err(Error::Reader(ReaderError::Other(format!(
-                    "deflate spill: {error}"
-                ))))
+                Err(spill_error(error))
             }
         }
     }
@@ -1769,8 +1795,9 @@ mod tests {
     fn inflate_stream_limited_rejects_an_oversized_output() {
         let body = raw_deflate(&vec![b'x'; 4096]);
         match inflate_stream_limited(&mut Cursor::new(body), 0, 1024) {
-            Err(Error::Reader(ReaderError::Other(message))) => {
-                assert!(message.contains("maximum"), "got {message}");
+            Err(Error::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+                assert!(error.to_string().contains("maximum"), "got {error}");
             }
             other => panic!("expected the output limit error, got {other:?}"),
         }
@@ -1820,6 +1847,73 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn per_test_temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "radicom-inflate-{name}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn inflate_body_spill_creation_failure_keeps_io_kind_and_context() {
+        let dir = per_test_temp_dir("spill-create");
+        let missing = dir.join("missing");
+        let plain = vec![7u8; 64 * 1024];
+        let body = raw_deflate(&plain);
+        let error = inflate_body_limited(
+            &mut Cursor::new(body),
+            0,
+            0,
+            8 * 1024 * 1024,
+            Some(&missing),
+        )
+        .err()
+        .expect("spill creation in a missing directory fails");
+        match error {
+            Error::Io(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "got {error}");
+                assert!(
+                    error.to_string().contains("deflate spill"),
+                    "context preserved: {error}"
+                );
+            }
+            other => panic!("expected Error::Io, got {other:?}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn inflate_body_spill_failure_cleans_up_the_temp_file() {
+        let dir = per_test_temp_dir("spill-cleanup");
+        let plain = vec![7u8; 64 * 1024];
+        let body = raw_deflate(&plain);
+        let error = inflate_body_limited(
+            &mut Cursor::new(body),
+            0,
+            0,
+            plain.len() as u64 - 1,
+            Some(&dir),
+        )
+        .err()
+        .expect("a body just past the cap fails after spilling");
+        match error {
+            Error::Io(error) => {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::FileTooLarge,
+                    "got {error}"
+                );
+            }
+            other => panic!("expected Error::Io(FileTooLarge), got {other:?}"),
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert!(leftovers.is_empty(), "spill file leaked: {leftovers:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn inflate_body_applies_the_cap_in_both_sinks() {
         let body = raw_deflate(&vec![0u8; 4096]);
@@ -1828,10 +1922,20 @@ mod tests {
             let error = inflate_body_limited(&mut Cursor::new(body.clone()), 0, budget, 512, None)
                 .err()
                 .expect("the cap rejects an oversized body");
-            assert!(
-                error.to_string().contains("maximum inflated"),
-                "budget {budget}: {error}"
-            );
+            match error {
+                Error::Io(error) => {
+                    assert_eq!(
+                        error.kind(),
+                        std::io::ErrorKind::FileTooLarge,
+                        "budget {budget}"
+                    );
+                    assert!(
+                        error.to_string().contains("maximum inflated"),
+                        "budget {budget}: {error}"
+                    );
+                }
+                other => panic!("expected a typed FileTooLarge error, got {other:?}"),
+            }
         }
     }
 
@@ -1876,6 +1980,29 @@ mod tests {
         bytes.extend_from_slice(&(value.len() as u32).to_le_bytes());
         bytes.extend_from_slice(value);
         bytes
+    }
+
+    #[test]
+    fn ge_swap_pixel_data_swaps_only_native_ow_pixel_data() {
+        use crate::model::transfer_syntax::syntaxes;
+        // Fixed wire bytes: Rows is little-endian 0x1234; the two OW words are
+        // 0x0001, 0x0002 big-endian and 0x0100, 0x0200 little-endian.
+        let mut bytes = implicit_element(0x0028, 0x0010, &[0x34, 0x12]);
+        bytes.extend_from_slice(&implicit_element(0x7FE0, 0x0010, &[0x00, 0x01, 0x00, 0x02]));
+        let ge = read_with_syntax(&bytes, &syntaxes::GE_PRIVATE_IMPLICIT_VR_BIG_ENDIAN).unwrap();
+        assert_eq!(ge.get::<u16>(Tag::ROWS).unwrap(), 0x1234);
+        let pixels = ge.get_element(Tag::PIXEL_DATA).unwrap();
+        let data = pixels.value().as_buffer().unwrap().data().unwrap();
+        let ge_words: Vec<u8> = [1u16, 2].into_iter().flat_map(u16::to_ne_bytes).collect();
+        assert_eq!(&*data, ge_words.as_slice());
+        let le = read_with_syntax(&bytes, &syntaxes::IMPLICIT_VR_LITTLE_ENDIAN).unwrap();
+        let pixels = le.get_element(Tag::PIXEL_DATA).unwrap();
+        let data = pixels.value().as_buffer().unwrap().data().unwrap();
+        let le_words: Vec<u8> = [0x0100u16, 0x0200]
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        assert_eq!(&*data, le_words.as_slice());
     }
 
     fn read_with_syntax(

@@ -108,6 +108,14 @@ fn write_element(out: &mut String, element: &DicomElement, depth: usize) -> Resu
 /// real tag and carries no creator. Only a PS3.6 keyword is written: unknown,
 /// masked and private tags get none.
 fn write_attribute_open(out: &mut String, tag: &Tag, vr: Vr) -> Result<(), Error> {
+    if crate::is_internal_vr(vr) {
+        return Err(Error::Data(DataError::Other {
+            message: format!(
+                "{tag}: internal VR {} has no Native DICOM Model form (PS3.19); resolve its VR through the dictionary first",
+                vr.code()
+            ),
+        }));
+    }
     let mut xml_tag = tag.to_json_string();
     let mut creator = None;
     if tag.is_private() && tag.element() > 0x00FF {
@@ -1327,6 +1335,23 @@ mod tests {
                 }
             }
             assert_eq!(parsed, text, "{vr:?}: {xml:?}");
+        }
+    }
+
+    #[test]
+    fn an_internal_vr_is_a_typed_error_instead_of_vr_none() {
+        let mut ds = Dataset::new();
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_str(
+            Tag::new(0x7777, 0x0001),
+            Vr::Implicit,
+            "x",
+        )));
+        match dataset_to_xml(&ds) {
+            Err(Error::Data(DataError::Other { message })) => {
+                assert!(message.contains("internal"), "{message}")
+            }
+            Err(e) => panic!("expected Data error, got {e}"),
+            Ok(_) => panic!("internal VR was serialized"),
         }
     }
 }

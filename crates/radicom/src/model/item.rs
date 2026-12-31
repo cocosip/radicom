@@ -6,6 +6,7 @@ use crate::model::dataset::Dataset;
 use crate::model::element::DicomElement;
 use crate::model::tag::Tag;
 use crate::model::vr::Vr;
+use std::sync::{Arc, OnceLock};
 
 /// One stored item in a dataset: an element, a sequence, or an
 /// encapsulated-pixel-data fragment sequence.
@@ -79,11 +80,66 @@ impl DicomSequence {
 pub struct DicomFragmentSequence {
     tag: Tag,
     vr: Vr, // OB or OW
-    offset_table: Vec<u32>,
     fragments: Vec<SharedBuffer>,
+    /// Offset-table bookkeeping and lazy layout cache, boxed to keep the
+    /// enum variant small.
+    offsets: Box<FragmentOffsets>,
+}
+
+/// Basic offset table, incremental next offset, and lazy layout cache.
+#[derive(Debug, Clone)]
+struct FragmentOffsets {
+    table: Vec<u32>,
     /// Running byte offset of the next fragment's item tag, maintained
     /// incrementally so `push_fragment` stays O(1) per fragment.
     next_offset: u64,
+    /// Lazily built padded item offsets for the trimmed fragment stream.
+    /// Shared with clones and cleared on mutation so cache reads stay cheap.
+    layout: OnceLock<Arc<FragmentLayout>>,
+}
+
+/// Padded item offsets for a fragment sequence's trimmed fragments.
+#[derive(Debug)]
+pub(crate) struct FragmentLayout {
+    /// Byte offset of each trimmed fragment's item tag.
+    starts: Vec<u64>,
+    /// Total byte length of the trimmed fragment stream.
+    stream_len: u64,
+}
+
+impl FragmentLayout {
+    fn build(fragments: &[SharedBuffer]) -> Self {
+        let mut starts = Vec::with_capacity(fragments.len());
+        let mut cursor = 0u64;
+        let mut trimmed_count = 0usize;
+        let mut trimmed_stream_len = 0u64;
+        for (index, fragment) in fragments.iter().enumerate() {
+            let size = fragment.size();
+            starts.push(cursor);
+            cursor += 8 + size + size % 2;
+            if size > 0 {
+                trimmed_count = index + 1;
+                trimmed_stream_len = cursor;
+            }
+        }
+        starts.truncate(trimmed_count);
+        FragmentLayout {
+            starts,
+            stream_len: trimmed_stream_len,
+        }
+    }
+
+    pub(crate) fn starts(&self) -> &[u64] {
+        &self.starts
+    }
+
+    pub(crate) fn stream_len(&self) -> u64 {
+        self.stream_len
+    }
+
+    pub(crate) fn fragment_count(&self) -> usize {
+        self.starts.len()
+    }
 }
 
 impl DicomFragmentSequence {
@@ -93,9 +149,12 @@ impl DicomFragmentSequence {
         DicomFragmentSequence {
             tag,
             vr,
-            offset_table: Vec::new(),
             fragments: Vec::new(),
-            next_offset: 0,
+            offsets: Box::new(FragmentOffsets {
+                table: Vec::new(),
+                next_offset: 0,
+                layout: OnceLock::new(),
+            }),
         }
     }
 
@@ -118,7 +177,7 @@ impl DicomFragmentSequence {
     /// The basic offset table (byte offsets relative to the first
     /// fragment's first byte).
     pub fn offset_table(&self) -> &[u32] {
-        &self.offset_table
+        &self.offsets.table
     }
 
     /// The fragment buffers, excluding the basic offset table.
@@ -133,13 +192,22 @@ impl DicomFragmentSequence {
     /// A computed offset beyond `u32::MAX` clears the table (readers then
     /// fall back to the fragment-count == frame-count mapping).
     pub fn push_fragment(&mut self, fragment: SharedBuffer) {
-        if self.next_offset <= u32::MAX as u64 {
-            self.offset_table.push(self.next_offset as u32);
-        } else {
-            self.offset_table.clear();
+        // An empty table with existing fragments means "no basic offset table".
+        // Do not start a partial table containing only the new fragment's
+        // non-zero offset; a fresh sequence still builds one from zero.
+        {
+            let offsets = &mut *self.offsets;
+            if !offsets.table.is_empty() || self.fragments.is_empty() {
+                if offsets.next_offset <= u32::MAX as u64 {
+                    offsets.table.push(offsets.next_offset as u32);
+                } else {
+                    offsets.table.clear();
+                }
+            }
+            offsets.next_offset += 8 + fragment.size() + fragment.size() % 2;
         }
-        self.next_offset += 8 + fragment.size() + fragment.size() % 2;
         self.fragments.push(fragment);
+        self.invalidate_fragment_layout();
     }
 
     /// Appends a fragment without touching the offset table. The parser uses
@@ -147,18 +215,37 @@ impl DicomFragmentSequence {
     /// [`set_offset_table`](Self::set_offset_table) installs afterwards.
     pub fn push_fragment_raw(&mut self, fragment: SharedBuffer) {
         self.fragments.push(fragment);
+        self.invalidate_fragment_layout();
     }
 
     /// Installs a basic offset table and re-syncs the running offset counter to
     /// the fragments already stored.
     pub fn set_offset_table(&mut self, table: Vec<u32>) {
-        self.offset_table = table;
+        self.offsets.table = table;
         // re-sync the incremental counter with whatever was installed
-        self.next_offset = self
+        self.offsets.next_offset = self
             .fragments
             .iter()
             .map(|f| 8 + f.size() + f.size() % 2)
             .sum();
+        self.invalidate_fragment_layout();
+    }
+
+    /// Padded item offsets for the trimmed fragments, built lazily once and
+    /// reused by clones until the sequence is mutated.
+    pub(crate) fn fragment_layout(&self) -> &FragmentLayout {
+        self.offsets
+            .layout
+            .get_or_init(|| Arc::new(FragmentLayout::build(&self.fragments)))
+    }
+
+    /// The already-built layout, if any, without forcing cache construction.
+    pub(crate) fn cached_fragment_layout(&self) -> Option<&FragmentLayout> {
+        self.offsets.layout.get().map(Arc::as_ref)
+    }
+
+    fn invalidate_fragment_layout(&mut self) {
+        let _ = self.offsets.layout.take();
     }
 }
 
@@ -219,7 +306,7 @@ impl PartialEq for DicomFragmentSequence {
     fn eq(&self, other: &Self) -> bool {
         self.tag == other.tag
             && self.vr == other.vr
-            && self.offset_table == other.offset_table
+            && self.offsets.table == other.offsets.table
             && self.fragments.len() == other.fragments.len()
             && self
                 .fragments
@@ -290,6 +377,12 @@ mod tests {
         let empty = DicomItem::Element(DicomElement::new_empty(Tag::PATIENT_ID, Vr::Lo));
         assert!(empty.is_empty_value());
     }
+
+    #[test]
+    fn dicom_item_stays_compact() {
+        let size = std::mem::size_of::<DicomItem>();
+        assert!(size <= 56, "DicomItem grew to {size} bytes");
+    }
 }
 
 #[cfg(test)]
@@ -319,7 +412,7 @@ mod extra_tests {
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
-    use crate::model::buffer::{ByteBuffer, SharedBuffer};
+    use crate::model::buffer::{ByteBuffer, MemoryBuffer, SharedBuffer};
     use std::sync::Arc;
 
     /// A buffer that only reports a huge size, to push the offset table past
@@ -358,5 +451,24 @@ mod coverage_tests {
         assert_eq!(item.vr(), Vr::Ow);
         let sequence = DicomItem::Sequence(DicomSequence::new(Tag::PATIENT_ID));
         assert_ne!(item, sequence, "different variants are never equal");
+    }
+
+    #[test]
+    fn push_fragment_preserves_an_empty_offset_table_after_raw_fragments() {
+        let mut fragments = DicomFragmentSequence::new(Tag::PIXEL_DATA, Vr::Ob);
+        fragments.push_fragment_raw(Arc::new(MemoryBuffer::from(vec![1, 2])));
+        fragments.set_offset_table(Vec::new());
+        fragments.push_fragment(Arc::new(MemoryBuffer::from(vec![3, 4])));
+        assert!(
+            fragments.offset_table().is_empty(),
+            "an empty BOT must not become a partial table starting at the new fragment: {:?}",
+            fragments.offset_table()
+        );
+        assert_eq!(fragments.fragments().len(), 2);
+
+        // A fresh sequence with no prior fragments still builds a BOT from zero.
+        let mut fresh = DicomFragmentSequence::new(Tag::PIXEL_DATA, Vr::Ob);
+        fresh.push_fragment(Arc::new(MemoryBuffer::from(vec![5, 6])));
+        assert_eq!(fresh.offset_table(), &[0]);
     }
 }

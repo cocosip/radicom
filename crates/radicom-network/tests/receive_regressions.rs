@@ -248,9 +248,9 @@ async fn in_memory_deflated_store_obeys_configured_output_cap() {
         command.no_dataset = false;
         send_request(&mut peer, &command, Some(&bytes)).await;
         let response = next_command(&mut peer).await;
-        assert_ne!(
+        assert_eq!(
             response.status,
-            Some(status::SUCCESS),
+            Some(status::STORAGE_FAILURE),
             "threshold={memory_threshold}"
         );
         write_pdu(&mut peer, &Pdu::ReleaseRq).await.unwrap();
@@ -334,7 +334,8 @@ async fn deflated_find_obeys_configured_output_cap() {
         send_request(&mut peer, &command, Some(&bytes)).await;
         assert_eq!(
             next_command(&mut peer).await.status,
-            Some(status::PROCESSING_FAILURE)
+            Some(status::REFUSED_OUT_OF_RESOURCES),
+            "threshold={memory_threshold}"
         );
         write_pdu(&mut peer, &Pdu::ReleaseRq).await.unwrap();
         assert!(matches!(

@@ -1,5 +1,26 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Callers matching `Error::Reader(ReaderError::Other)` for an inflated size limit should now match
+  `Error::Io` with `ErrorKind::FileTooLarge`. Deflate spill failures retain their I/O kind.
+- Malformed query and retrieve Identifiers return `0xC000`. Resource failures return `0xA700` for
+  C-FIND and `0xA701` for C-GET and C-MOVE. Non-storage spools are parsed without a full input copy,
+  though decoded values still occupy memory.
+
+### Fixed
+
+- Preserve an empty Basic Offset Table when appending frames. Avoid caching every intermediate
+  pixel buffer and reuse fragment offsets for multi-frame reads.
+- Write native Pixel Data as OW when decompressing to Implicit VR Little Endian. Apply GE private
+  byte order to native Pixel Data words. Respect Pixel Aspect Ratio when rendering regions.
+- Use PRESENTATION for Basic Structured Display and WF PRESENTATION for waveform presentation
+  states. Re-adding a matching legacy IMAGE entry preserves the existing record.
+- JSON string mode preserves SV and UV integers. Reject blank explicit BulkDataURI values in JSON
+  and internal VR markers in Native XML.
+
 ## [0.6.0] - 2026-12-28
 
 ### Changed

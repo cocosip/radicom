@@ -810,6 +810,19 @@ async fn decode_body_offloaded(
     })?
 }
 
+/// Maps a received Identifier body decode failure onto the DIMSE status
+/// PS3.4 Tables C.4-1/2/3 assign: a malformed body is Unable to process
+/// (C000), a size/IO shortfall uses the service's resource status.
+fn identifier_decode_failure_status(error: &NetworkError, resource_status: u16) -> u16 {
+    match error {
+        NetworkError::Io(io_error) if io_error.kind() == std::io::ErrorKind::InvalidData => {
+            crate::dimse::status::UNABLE_TO_PROCESS
+        }
+        NetworkError::Io(_) | NetworkError::MessageTooLarge => resource_status,
+        _ => crate::dimse::status::PROCESSING_FAILURE,
+    }
+}
+
 async fn handle_c_get_identifier<P: ServiceProvider, S>(
     serving: &mut Serving<'_, P, S>,
     context_id: u8,
@@ -1445,9 +1458,24 @@ where
 
     /// Answers with ProcessingFailure and a truncated comment.
     async fn fail(&mut self, context_id: u8, request: &Command, comment: &str) -> Result<()> {
-        let Some(mut response) =
-            Command::response(request, crate::dimse::status::PROCESSING_FAILURE)
-        else {
+        self.fail_with_status(
+            context_id,
+            request,
+            crate::dimse::status::PROCESSING_FAILURE,
+            comment,
+        )
+        .await
+    }
+
+    /// Answers with an explicit DIMSE status and a truncated comment.
+    async fn fail_with_status(
+        &mut self,
+        context_id: u8,
+        request: &Command,
+        status: u16,
+        comment: &str,
+    ) -> Result<()> {
+        let Some(mut response) = Command::response(request, status) else {
             return Err(NetworkError::protocol(
                 "cannot answer a command that is not a request",
             ));
@@ -2147,7 +2175,11 @@ pub async fn execute_c_find<P: ServiceProvider>(
         Ok(identifier) => identifier,
         Err(error) => {
             let comment = error.to_string();
-            let outgoing = failure_outgoing(context_id, &command, &comment, &syntax);
+            let status = identifier_decode_failure_status(
+                &error,
+                crate::dimse::status::REFUSED_OUT_OF_RESOURCES,
+            );
+            let outgoing = failure_outgoing_status(context_id, &command, status, &comment, &syntax);
             let _ = tx.send(Ok(outgoing)).await;
             return Ok(());
         }
@@ -2491,7 +2523,19 @@ where
             .await
             {
                 Ok(dataset) => dataset,
-                Err(error) => return serving.fail(context_id, &command, &error.to_string()).await,
+                Err(error) => {
+                    let comment = error.to_string();
+                    if matches!(command.field, CommandField::CMoveRq | CommandField::CGetRq) {
+                        let status = identifier_decode_failure_status(
+                            &error,
+                            crate::dimse::status::UNABLE_TO_CALCULATE_MATCH_COUNT,
+                        );
+                        return serving
+                            .fail_with_status(context_id, &command, status, &comment)
+                            .await;
+                    }
+                    return serving.fail(context_id, &command, &comment).await;
+                }
             };
             match field {
                 CommandField::CMoveRq => {

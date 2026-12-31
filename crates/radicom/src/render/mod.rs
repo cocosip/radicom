@@ -8827,6 +8827,97 @@ mod tests {
     }
 
     #[test]
+    fn pixel_aspect_ratio_regions_match_the_full_render() {
+        let samples = [
+            0u16, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220, 240, 10, 30, 50,
+        ];
+        for ratio in ["2\\1", "1\\2"] {
+            let mut ds = gray_image(4, 4, 8, &samples, Some(128.0), Some(256.0));
+            ds.insert_str(Tag::PIXEL_ASPECT_RATIO, Vr::Is, ratio);
+            for angle in [0, 90] {
+                let mut image = DicomImage::from_dataset(&ds).unwrap();
+                image.transform().rotate(angle);
+                let full = image.render().unwrap();
+                let (width, height) = (full.width(), full.height());
+                let crops = [
+                    PixelRect::new(0, 0, width, height),
+                    PixelRect::new(0, 1, width, height - 1),
+                    PixelRect::new(1, 0, width - 1, height),
+                    PixelRect::new(1, 1, 1, 1),
+                ];
+                for rect in crops {
+                    let mut sink = CollectSink::default();
+                    image.render_region_into(rect, &mut sink).unwrap();
+                    let layout = sink.layout.unwrap();
+                    assert_eq!(
+                        (layout.width, layout.height, layout.origin),
+                        (rect.width, rect.height, (rect.x, rect.y)),
+                        "{ratio} angle {angle} {rect:?}"
+                    );
+                    let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+                    assert_eq!(
+                        rows,
+                        full_pixel_rows(&full, rect),
+                        "{ratio} angle {angle} {rect:?}"
+                    );
+                }
+                let mut outside = CollectSink::default();
+                assert!(
+                    image
+                        .render_region_into(PixelRect::new(0, 0, width, height + 1), &mut outside)
+                        .is_err(),
+                    "{ratio} angle {angle}: region past the output height"
+                );
+
+                // Tiny bands exercise non-uniform row ranges through the fused loop.
+                let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+                let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+                params.transform.rotate(angle);
+                params.band_bytes = 1;
+                let expected = render_to_image(decoded.reader(), decoded.info(), &params).unwrap();
+                assert_eq!(
+                    expected.as_bytes(),
+                    full.as_bytes(),
+                    "{ratio} angle {angle}"
+                );
+                for rect in crops {
+                    let mut sink = CollectSink::default();
+                    render_region_into(decoded.reader(), decoded.info(), &params, rect, &mut sink)
+                        .unwrap();
+                    let rows: Vec<Vec<u8>> = sink.rows.into_iter().map(|(_, row)| row).collect();
+                    assert_eq!(
+                        rows,
+                        full_pixel_rows(&expected, rect),
+                        "banded {ratio} angle {angle} {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_and_large_16_bit_ybr_match_the_whole_frame_reference() {
+        // 16-bit 4:2:2 below the 64 KiB table threshold (4x2 => 24 samples) and
+        // above it (256x86 => 66048 samples).
+        let small_samples: Vec<u16> = (0..16).map(|i| (i * 4096 + 700) as u16).collect();
+        let small = ybr422_image_bits("YBR_PARTIAL_422", 4, 2, 16, &ne_bytes(&small_samples));
+        let large_count = 256 * 86 / 2 * 4;
+        let large_samples: Vec<u16> = (0..large_count)
+            .map(|i| ((i * 997) % 65536) as u16)
+            .collect();
+        let large = ybr422_image_bits("YBR_FULL_422", 256, 86, 16, &ne_bytes(&large_samples));
+        for ds in [&small, &large] {
+            let expected = render_frame_legacy(ds, 0).unwrap();
+            let actual = engine_image(ds, &RenderParams::from_dataset(ds, 0).unwrap());
+            assert_eq!(
+                actual.as_bytes(),
+                expected.as_bytes(),
+                "16-bit YBR band engine matches the whole-frame reference"
+            );
+        }
+    }
+
+    #[test]
     fn gray16_output_requires_monochrome_pixels() {
         let ds = rgb_frame(2, 1, 8);
         let decoded = DecodedFrame::decode(&ds, 0).unwrap();

@@ -1384,15 +1384,20 @@ fn dataset_syntax(dataset: &[u8], total_len: u64) -> Result<Arc<TransferSyntax>,
     // Probe little endian first: the format is only known after the dataset has
     // been parsed, so an ACR-NEMA big-endian order here would never be reached.
     // The two-header plausibility check below still finds a big-endian file.
-    for big_endian in [false, true] {
-        let syntax = match (explicit, big_endian) {
-            (true, true) => syntaxes::EXPLICIT_VR_BIG_ENDIAN.clone(),
-            (true, false) => syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone(),
-            (false, true) => syntaxes::IMPLICIT_VR_BIG_ENDIAN.clone(),
-            (false, false) => syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.clone(),
-        };
-        if first_elements_fit(dataset, &syntax, total_len) {
-            return Ok(syntax);
+    // A plausible VR can still be an implicit length whose bytes happen to
+    // spell a VR, so try the implicit syntaxes if both explicit probes fail.
+    let candidates = [
+        (&*syntaxes::EXPLICIT_VR_LITTLE_ENDIAN, true),
+        (&*syntaxes::EXPLICIT_VR_BIG_ENDIAN, true),
+        (&*syntaxes::IMPLICIT_VR_LITTLE_ENDIAN, false),
+        (&*syntaxes::IMPLICIT_VR_BIG_ENDIAN, false),
+    ];
+    for (syntax, requires_explicit) in candidates {
+        if requires_explicit && !explicit {
+            continue;
+        }
+        if first_elements_fit(dataset, syntax, total_len) {
+            return Ok(Arc::clone(syntax));
         }
     }
     Err(Error::File(FileError::InvalidFormat(
@@ -1531,10 +1536,8 @@ fn looks_explicit(dataset: &[u8]) -> bool {
     if dataset.len() < 8 {
         return false;
     }
-    // byte order is unknown here, so accept either interpretation
-    let code_le = [dataset[4], dataset[5]];
-    let code_be = [dataset[5], dataset[4]];
-    Vr::try_parse(&code_le).is_some() || Vr::try_parse(&code_be).is_some()
+    // VR letters are ASCII in every transfer syntax; never reverse them.
+    Vr::try_parse(&[dataset[4], dataset[5]]).is_some()
 }
 
 // Counts in-memory serializations on the current thread, so a test can prove
@@ -2179,7 +2182,6 @@ mod tests {
     fn a_stream_over_the_threshold_spools_into_the_configured_dir() {
         // A non-seekable source is copied to a temp file before parsing; the
         // configured directory keeps that copy off the system volume.
-        let _guard = spool_test_guard();
         let dir = std::env::temp_dir().join(format!("radicom-stream-dir-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bytes = sample_file().to_bytes(&WriteOptions::default()).unwrap();
@@ -2206,9 +2208,6 @@ mod tests {
 
     #[test]
     fn save_received_rejects_a_file_that_did_not_come_from_a_dataset_spool() {
-        // the from_reader case spools a `radicom-stream-*` file, so it must hold
-        // the lock the spool-file counting tests use
-        let _guard = spool_test_guard();
         let path = temp_file("save-received-rejected");
         assert!(!sample_file().has_spooled_dataset());
         assert!(sample_file()
@@ -2685,6 +2684,52 @@ mod tests {
         let back = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
         assert_eq!(back.get_str(Tag::PATIENT_ID), "PID-1");
         assert_eq!(back.dataset.transfer_syntax().uid(), "1.2.840.10008.1.2");
+    }
+
+    #[test]
+    fn bare_implicit_long_binary_first_element_is_detected() {
+        // 0x504E and 0x4E50 are valid implicit lengths whose little-endian bytes
+        // spell the explicit VRs "NP"/"PN"; neither commits to explicit VR.
+        for len in [0x504Eu32, 0x4E50] {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&Tag::ENCAPSULATED_DOCUMENT.group().to_le_bytes());
+            bytes.extend_from_slice(&Tag::ENCAPSULATED_DOCUMENT.element().to_le_bytes());
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.resize(bytes.len() + len as usize, 0);
+            let mime = b"text/plain";
+            bytes.extend_from_slice(
+                &Tag::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT
+                    .group()
+                    .to_le_bytes(),
+            );
+            bytes.extend_from_slice(
+                &Tag::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT
+                    .element()
+                    .to_le_bytes(),
+            );
+            bytes.extend_from_slice(&(mime.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(mime);
+            let file = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+            assert_eq!(
+                file.dataset.transfer_syntax().uid(),
+                crate::uids::IMPLICIT_VR_LITTLE_ENDIAN
+            );
+            let first = file
+                .dataset
+                .get_element(Tag::ENCAPSULATED_DOCUMENT)
+                .expect("first element parsed");
+            assert_eq!(
+                first.value().as_buffer().unwrap().size(),
+                len as u64,
+                "the first element keeps its exact declared byte length"
+            );
+            assert_eq!(
+                file.dataset
+                    .get_str(Tag::MIME_TYPE_OF_ENCAPSULATED_DOCUMENT)
+                    .unwrap(),
+                "text/plain"
+            );
+        }
     }
 
     #[test]
@@ -3598,22 +3643,16 @@ mod tests {
         }
     }
 
-    /// The spool tests count files in the shared temp dir; serialize them so a
-    /// concurrent spool from the other test cannot be mistaken for a leak.
-    static SPOOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn spool_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        SPOOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn unique_temp_dir(name: &str) -> PathBuf {
+        let dir = temp_file(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
-    fn spool_files() -> Vec<PathBuf> {
-        std::fs::read_dir(std::env::temp_dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
+    fn spool_files(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|error| panic!("read_dir {}: {error}", dir.display()))
+            .map(|entry| entry.expect("read_dir entry").path())
             .filter(|path| {
                 path.file_name()
                     .and_then(|name| name.to_str())
@@ -3624,16 +3663,16 @@ mod tests {
 
     #[test]
     fn from_reader_spools_a_non_seekable_stream() {
-        let _guard = spool_test_guard();
         // (b) M2: no Seek bound, no read_to_end; large streams spool to a temp
         // file and window their large values out of it
         let (file, big) = large_file(256 * 1024);
         let bytes = file.to_bytes(&WriteOptions::default()).unwrap();
-        let before = spool_files().len();
+        let dir = unique_temp_dir("stream-spool");
         let options = ReadOptions {
             read: FileReadOption::ReadLargeOnDemand,
             large_object_size: 1024,
             stream_spool_threshold: 4096,
+            temp_dir: Some(dir.clone()),
             ..ReadOptions::default()
         };
         let mut stream = StreamOnly {
@@ -3653,31 +3692,34 @@ mod tests {
         );
         assert_eq!(&*buffer.data().unwrap(), &big[..]);
         assert_eq!(
-            spool_files().len(),
-            before + 1,
+            spool_files(&dir).len(),
+            1,
             "the stream went to exactly one temp file"
         );
         drop(parsed);
         assert_eq!(
-            spool_files().len(),
-            before,
+            spool_files(&dir).len(),
+            0,
             "the spool is deleted with the file it backs"
         );
 
         // a stream below the threshold is parsed from memory and touches no disk
         let small = large_file(16).0.to_bytes(&WriteOptions::default()).unwrap();
-        let before = spool_files().len();
+        let options = ReadOptions {
+            temp_dir: Some(dir.clone()),
+            ..ReadOptions::default()
+        };
         let mut stream = StreamOnly {
             inner: Cursor::new(small.as_slice()),
         };
-        let parsed = DicomFile::from_reader(&mut stream, &ReadOptions::default()).unwrap();
+        let parsed = DicomFile::from_reader(&mut stream, &options).unwrap();
         assert_eq!(parsed.get_str(Tag::PATIENT_ID), "PID-1");
-        assert_eq!(spool_files().len(), before, "small streams stay in memory");
+        assert_eq!(spool_files(&dir).len(), 0, "small streams stay in memory");
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
     fn a_failed_spooled_parse_deletes_the_temp_file() {
-        let _guard = spool_test_guard();
         // A valid 132-byte preamble + DICM and an invalid meta VR ("ZZ"): the
         // stream is over the threshold, so it is spooled before the parse fails.
         let mut bytes = vec![0u8; 128];
@@ -3688,9 +3730,10 @@ mod tests {
         bytes.extend_from_slice(&0u16.to_le_bytes());
         assert_eq!(bytes.len(), 140);
 
-        let before = spool_files();
+        let dir = unique_temp_dir("failed-stream-spool");
         let options = ReadOptions {
             stream_spool_threshold: 8,
+            temp_dir: Some(dir.clone()),
             ..ReadOptions::default()
         };
         let mut stream = StreamOnly {
@@ -3702,14 +3745,12 @@ mod tests {
             "the parse fails after spooling: {error}"
         );
 
-        let leaked: Vec<PathBuf> = spool_files()
-            .into_iter()
-            .filter(|path| !before.contains(path))
-            .collect();
+        let leaked = spool_files(&dir);
         assert!(
             leaked.is_empty(),
             "a failed spooled parse must delete its temp file: {leaked:?}"
         );
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
