@@ -465,6 +465,30 @@ pub(crate) fn validate_stored_temporal(vr: Vr, content: &str) -> Result<(), Stri
     result.map_err(|reason| fail(vr, content, reason))
 }
 
+/// Trims and validates one component of an AE value (PS3.5 Table 6.2-1).
+///
+/// Leading and trailing spaces/NUL padding are insignificant, but an empty or
+/// all-blank component is not a legal AE value, and a value must stay within
+/// the 16-byte printable Default Character Repertoire without a backslash.
+pub(crate) fn validate_ae_component(content: &str) -> Result<&str, &'static str> {
+    let value = crate::model::padding::trim_ae_title(content);
+    if value.is_empty() {
+        return Err("is empty or consists only of spaces");
+    }
+    if longer_than(value, 16) {
+        return Err("exceeds the 16-byte limit");
+    }
+    if value.chars().any(|c| {
+        let code = c as u32;
+        !(0x20..=0x7E).contains(&code) || c == '\\'
+    }) {
+        return Err(
+            "contains a character outside the printable Default Character Repertoire or a backslash",
+        );
+    }
+    Ok(value)
+}
+
 /// Validates one `\`-separated value per its VR rules (VAL-01).
 pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
     if content.is_empty() {
@@ -482,32 +506,9 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
     };
     let no_backslash = |s: &str| !s.contains('\\');
     match vr {
-        Vr::Ae => {
-            // PS3.5 Table 6.2-1: leading and trailing spaces in an AE value
-            // are not significant. An all-blank AE is therefore semantically
-            // the empty value, which a Type 2 element may legally carry.
-            let value = crate::model::padding::trim_ae_title(content);
-            if value.is_empty() {
-                return Ok(());
-            }
-            if longer_than(value, 16) {
-                return Err(fail(vr, content, "length exceeds 16"));
-            }
-            if value.contains('\\') || has_control(value, false) {
-                return Err(fail(vr, content, "backslash or control character"));
-            }
-            // PS3.5 Table 6.2-1: AE is the Default Character Repertoire only -
-            // the replacement repertoire of (0008,0005) does not apply to AE and
-            // CS, so UTF-8 bytes are never a legal AE value.
-            if !value.is_ascii() {
-                return Err(fail(
-                    vr,
-                    content,
-                    "non-ASCII (Default Character Repertoire only)",
-                ));
-            }
-            Ok(())
-        }
+        Vr::Ae => validate_ae_component(content)
+            .map(|_| ())
+            .map_err(|reason| fail(vr, content, reason)),
         Vr::As => {
             let b = content.as_bytes();
             if b.len() == 4
@@ -556,16 +557,16 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
             validate_text_controls(vr, content)
         }
         Vr::Pn => {
-            let groups: Vec<&str> = content.split('=').collect();
-            if groups.len() > 3 {
-                return Err(fail(vr, content, "more than three name groups"));
-            }
-            for g in &groups {
+            let mut group_count = 0usize;
+            for g in content.split('=') {
+                group_count += 1;
+                if group_count > 3 {
+                    return Err(fail(vr, content, "more than three name groups"));
+                }
                 if longer_than(g, 64) {
                     return Err(fail(vr, content, "group length exceeds 64"));
                 }
-                let comps: Vec<&str> = g.split('^').collect();
-                if comps.len() > 5 {
+                if g.split('^').nth(5).is_some() {
                     return Err(fail(vr, content, "more than five components"));
                 }
                 if has_control(g, true) {
@@ -702,6 +703,9 @@ pub fn validate_string(vr: Vr, value: &str) -> Result<(), String> {
         }
         let mut parts = field.split('\\').peekable();
         while let Some(part) = parts.next() {
+            if part.is_empty() {
+                return Err(fail(vr, value, "empty value component"));
+            }
             // For the last UID, the trailing NUL counts toward its 64-byte limit.
             if padded && parts.peek().is_none() && longer_than(part, 63) {
                 return Err(fail(vr, part, "length exceeds 64"));
@@ -711,6 +715,9 @@ pub fn validate_string(vr: Vr, value: &str) -> Result<(), String> {
         return Ok(());
     }
     for part in value.split(|c| c == '\\' && vr.is_multi_value()) {
+        if matches!(vr, Vr::Ae) && part.is_empty() {
+            return Err(fail(vr, value, "empty value component"));
+        }
         validate_single(vr, part)?;
     }
     Ok(())
@@ -1168,8 +1175,8 @@ mod tests {
             "17 chars"
         );
         assert!(
-            validate_single(Vr::Ae, "   ").is_ok(),
-            "all-blank AE is the empty value after trimming significant spaces"
+            validate_single(Vr::Ae, "   ").is_err(),
+            "PS3.5 Table 6.2-1 forbids an all-blank AE value"
         );
         assert!(
             validate_single(Vr::Ae, " SCPMED ").is_ok(),
@@ -1181,6 +1188,22 @@ mod tests {
         );
         assert!(validate_single(Vr::Ae, "A\\B").is_err(), "backslash");
         assert!(validate_single(Vr::Ae, "A\nB").is_err(), "control char");
+        assert!(
+            validate_string(Vr::Ae, "SCP1\\SCP2").is_ok(),
+            "AE is VM 1-n"
+        );
+        assert!(
+            validate_string(Vr::Ae, " SCP1 \\ SCP2 ").is_ok(),
+            "spaces around each component are insignificant"
+        );
+        assert!(
+            validate_string(Vr::Ae, "SCP1\\\\SCP2").is_err(),
+            "empty AE component"
+        );
+        assert!(
+            validate_string(Vr::Ae, "SCP1\\   ").is_err(),
+            "all-blank AE component"
+        );
     }
 
     #[test]
@@ -1591,6 +1614,10 @@ mod tests {
         assert!(validate_single(Vr::Ui, "1.2.840.10008.1.2").is_ok());
         assert!(validate_single(Vr::Ui, "01.2").is_err(), "leading zero");
         assert!(validate_single(Vr::Ui, "1..2").is_err(), "empty component");
+        assert!(
+            validate_string(Vr::Ui, "1.2.3\\\\1.2.4").is_err(),
+            "empty multi-value UID component is not a valid UID"
+        );
         assert!(
             validate_single(Vr::Ui, &"1".repeat(65)).is_err(),
             "too long"

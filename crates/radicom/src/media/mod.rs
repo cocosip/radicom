@@ -748,27 +748,39 @@ impl DicomDirectory {
                         .find_child(study, RecordType::Series, &series_uid)?;
                 let instance =
                     self.find_indexed_leaf(series, &record_kind, &sop_instance, &sop_class)?;
-                // The existing leaf makes this repeat idempotent when it indexes
-                // the same file ID, or when the record already owning the
-                // requested file ID carries the same SOP Instance UID (the same
-                // instance indexed under another hierarchy, FEAT-14). Matching
-                // the chain alone would hide a collision with another instance's
-                // file ID.
                 let leaf = self.records.get(instance)?;
                 let leaf_file_id = leaf.dataset.try_get_str(tags::REFERENCED_FILE_ID);
-                if leaf_file_id.as_deref() != Some(file_id.as_str())
-                    && !self.file_id_owned_by_instance(&file_id, &sop_instance)
-                {
-                    return None;
+                if leaf_file_id.as_deref() == Some(file_id.as_str()) {
+                    return Some(DicomDirectoryEntry {
+                        patient,
+                        study,
+                        series,
+                        instance,
+                    });
                 }
-                Some(DicomDirectoryEntry {
-                    patient,
-                    study,
-                    series,
-                    instance,
-                })
+                // The same instance already exists in this hierarchy under
+                // another file ID: it is still an idempotent repeat only when
+                // the requested file ID is owned by that same instance.
+                if self
+                    .existing_file_id_owner(&file_id, &sop_instance, &sop_class)
+                    .is_some()
+                {
+                    return Some(DicomDirectoryEntry {
+                        patient,
+                        study,
+                        series,
+                        instance,
+                    });
+                }
+                None
             });
             if let Some(entry) = existing {
+                return Ok(entry);
+            }
+            // Same instance under a new hierarchy (FEAT-14): the instance
+            // already owns this file ID, so return the owning entry and create
+            // nothing for the new chain.
+            if let Some(entry) = self.existing_file_id_owner(&file_id, &sop_instance, &sop_class) {
                 return Ok(entry);
             }
             return Err(record_error(format!(
@@ -855,15 +867,36 @@ impl DicomDirectory {
         })
     }
 
-    /// Whether `file_id` is already indexed by a record carrying `sop_instance`.
-    ///
-    /// Consulted only when the requested hierarchy's leaf has a different
-    /// ReferencedFileID, so the normal repeat path never scans the records.
-    fn file_id_owned_by_instance(&self, file_id: &str, sop_instance: &str) -> bool {
-        self.records.iter().any(|record| {
-            let record_file_id = record.dataset.try_get_str(tags::REFERENCED_FILE_ID);
-            record_file_id.as_deref() == Some(file_id)
+    /// The patient/study/series/leaf indices of the record owning `file_id`
+    /// when it carries `sop_instance`.
+    fn existing_file_id_owner(
+        &self,
+        file_id: &str,
+        sop_instance: &str,
+        sop_class: &str,
+    ) -> Option<DicomDirectoryEntry> {
+        let instance = self.records.iter().position(|record| {
+            record
+                .dataset
+                .try_get_str(tags::REFERENCED_FILE_ID)
+                .as_deref()
+                == Some(file_id)
                 && record.sop_instance_uid().as_deref() == Some(sop_instance)
+                && record.sop_class_uid().as_deref() == Some(sop_class)
+        })?;
+        let series = self.records.get(instance)?.parent?;
+        let study = self.records.get(series)?.parent?;
+        let patient = self.records.get(study)?.parent?;
+        let valid_chain = matches!(
+            self.records.get(patient)?.record_type(),
+            RecordType::Patient
+        ) && matches!(self.records.get(study)?.record_type(), RecordType::Study)
+            && matches!(self.records.get(series)?.record_type(), RecordType::Series);
+        valid_chain.then_some(DicomDirectoryEntry {
+            patient,
+            study,
+            series,
+            instance,
         })
     }
 
@@ -888,20 +921,28 @@ impl DicomDirectory {
             return Some(instance);
         }
         use crate::uids;
-        let legacy_reclassified = match sop_class {
-            uids::BASIC_STRUCTURED_DISPLAY_STORAGE => *record_kind == RecordType::Presentation,
-            uids::WAVEFORM_PRESENTATION_STATE_STORAGE
-            | uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE => {
-                record_kind.is_waveform_presentation()
+        let legacy_kind = match sop_class {
+            uids::BASIC_STRUCTURED_DISPLAY_STORAGE if *record_kind == RecordType::Presentation => {
+                RecordType::Image
             }
-            _ => false,
+            uids::WAVEFORM_PRESENTATION_STATE_STORAGE
+            | uids::WAVEFORM_ACQUISITION_PRESENTATION_STATE_STORAGE
+                if record_kind.is_waveform_presentation() =>
+            {
+                RecordType::Image
+            }
+            // Before KEY OBJECT DOC existed as a record type, Key Object
+            // Selection Documents were indexed as SR DOCUMENT leaves.
+            uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE
+                if *record_kind == RecordType::KeyObject =>
+            {
+                RecordType::SrDocument
+            }
+            _ => return None,
         };
-        if !legacy_reclassified {
-            return None;
-        }
         let instance = self
             .record_index
-            .find_child(series, RecordType::Image, sop_instance)?;
+            .find_child(series, legacy_kind, sop_instance)?;
         let record = self.records.get(instance)?;
         (record.sop_class_uid().as_deref() == Some(sop_class)).then_some(instance)
     }
@@ -2346,6 +2387,33 @@ mod tests {
         file
     }
 
+    /// A Key Object Selection Document instance.
+    fn key_object_instance(
+        patient_id: &str,
+        study: &str,
+        series: &str,
+        instance_uid: &str,
+    ) -> DicomFile {
+        let mut file = sr_instance(patient_id, study, series, instance_uid);
+        file.dataset.insert_str(
+            Tag::SOP_CLASS_UID,
+            Vr::Ui,
+            crate::uids::KEY_OBJECT_SELECTION_DOCUMENT_STORAGE,
+        );
+        file.dataset.remove(&Tag::COMPLETION_FLAG);
+        file.dataset.remove(&Tag::VERIFICATION_FLAG);
+        let mut modifier = Dataset::new();
+        modifier.insert_str(Tag::RELATIONSHIP_TYPE, Vr::Cs, "HAS CONCEPT MOD");
+        modifier.insert_str(Tag::VALUE_TYPE, Vr::Cs, "CODE");
+        let mut child = Dataset::new();
+        child.insert_str(Tag::RELATIONSHIP_TYPE, Vr::Cs, "CONTAINS");
+        child.insert_str(Tag::VALUE_TYPE, Vr::Cs, "TEXT");
+        let sequence = file.dataset.insert_sequence(Tag::CONTENT_SEQUENCE);
+        sequence.push(modifier);
+        sequence.push(child);
+        file
+    }
+
     /// A Grayscale Softcopy Presentation State instance carrying every
     /// PRESENTATION directory key (ContentDescription is the Type 2 key).
     fn presentation_instance(
@@ -2828,6 +2896,81 @@ mod tests {
         assert_eq!(dir.records().len(), before, "no second IMAGE record");
         assert_eq!(again.instance, entry.instance, "the same leaf is returned");
         assert_eq!(dir.children(entry.series).len(), 1);
+    }
+
+    #[test]
+    fn the_same_instance_under_a_new_hierarchy_returns_its_existing_owner() {
+        let mut dir = DicomDirectory::new("MYFS");
+        let mut file = instance("P1", "1.2.3", "1.2.4", CT, "1.2.5");
+        let entry = dir.add_file_entry(&file, "IMG0001").unwrap();
+        let before_bytes = dir.to_bytes().unwrap();
+        let before_records = dir.records().len();
+
+        file.dataset.insert_str(tags::PATIENT_ID, Vr::Lo, "P2");
+        file.dataset
+            .insert_str(tags::STUDY_INSTANCE_UID, Vr::Ui, "2.2.3");
+        file.dataset
+            .insert_str(tags::SERIES_INSTANCE_UID, Vr::Ui, "2.2.4");
+        let again = dir.add_file_entry(&file, "IMG0001").unwrap();
+        assert_eq!(again, entry, "the existing owning hierarchy is returned");
+        assert_eq!(dir.records().len(), before_records);
+        assert_eq!(dir.find_patient("P2"), None, "no new hierarchy was created");
+        assert_eq!(
+            dir.to_bytes().unwrap(),
+            before_bytes,
+            "the directory is unchanged"
+        );
+    }
+
+    #[test]
+    fn legacy_key_object_sr_document_leaves_remain_idempotent() {
+        let file = key_object_instance("P1", "1.2.3", "1.2.4", "1.2.5");
+        let mut dir = DicomDirectory::new("MYFS");
+        let entry = dir.add_file_entry(&file, "KO0001").unwrap();
+        let mut bytes = dir.to_bytes().unwrap();
+        let header = [0x04u8, 0x00, 0x30, 0x14, b'C', b'S', 0x0e, 0x00];
+        let needle = b"KEY OBJECT DOC";
+        let position = bytes
+            .windows(header.len() + needle.len())
+            .rposition(|window| {
+                window.starts_with(&header) && window[header.len()..].starts_with(needle)
+            })
+            .expect("the KEY OBJECT DOC record type is present");
+        let replacement = [0x04u8, 0x00, 0x30, 0x14, b'C', b'S', 0x0c, 0x00]
+            .into_iter()
+            .chain(*b"SR DOCUMENT ");
+        bytes.splice(
+            position..position + header.len() + needle.len(),
+            replacement,
+        );
+
+        let mut legacy = DicomDirectory::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            legacy.records()[entry.instance].record_type(),
+            RecordType::SrDocument
+        );
+        let before_records = legacy.records().len();
+        let before_dump = legacy.records()[entry.instance].dataset.to_dump_string();
+        for file_id in ["KO0001", "NEWKO1"] {
+            let again = legacy.add_file_entry(&file, file_id).unwrap();
+            assert_eq!(again.instance, entry.instance, "{file_id}");
+            assert_eq!(legacy.records().len(), before_records, "{file_id}");
+            assert_eq!(
+                legacy.records()[entry.instance].dataset.to_dump_string(),
+                before_dump,
+                "{file_id}: the legacy leaf is untouched"
+            );
+        }
+
+        let mut other = file.clone();
+        other
+            .dataset
+            .insert_str(tags::SOP_INSTANCE_UID, Vr::Ui, "1.2.5.9");
+        let error = legacy
+            .add_file_entry(&other, "KO0001")
+            .expect_err("a different instance reusing the file ID is a duplicate");
+        assert!(error.to_string().contains("duplicate"), "{error}");
+        assert_eq!(legacy.records().len(), before_records);
     }
 
     #[test]

@@ -962,6 +962,12 @@ syntax list now also accepts Explicit VR Big Endian and Deflated Explicit VR Lit
 non-conformant A-ASSOCIATE-AC that lists several transfer syntaxes is tolerated by selecting the
 first proposed one. See `docs/changelog.md` for the complete list.
 
+`ServerOptions` and `ClientOptions` also gained `outbound_write_options` (default strict
+`WriteOptions::default()`) for outbound and relayed datasets. AE values are now validated and written
+as VM 1-n component-wise, charset delimiter resets are VR-aware, SR TABLE/reference checks are
+stricter, rendering preserves source frame metadata and PAR ordering, and C-STORE batching streams
+each non-transcoded instance.
+
 ### Behavior changes in 0.6.0
 
 `0.6.0` raises the workspace MSRV from Rust 1.89 to Rust 1.100.1 — the newest minor line with a

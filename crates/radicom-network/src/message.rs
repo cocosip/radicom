@@ -34,6 +34,7 @@ pub fn encode_command_set(command: &Command) -> Result<Vec<u8>> {
 /// Compatibility path for a caller that already holds the command `Dataset`;
 /// the send path uses [`encode_command_set`] instead.
 pub fn encode_command(dataset: &Dataset) -> Result<Vec<u8>> {
+    validate_command_dataset(dataset)?;
     let options = WriteOptions {
         keep_group_lengths: true,
         ..Default::default()
@@ -50,6 +51,25 @@ pub fn encode_command(dataset: &Dataset) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Rejects command-set values that violate the single-valued AE/UI rules
+/// before the generic writer's multi-valued normalization can accept them.
+fn validate_command_dataset(dataset: &Dataset) -> Result<()> {
+    for item in dataset.items() {
+        if let radicom::model::item::DicomItem::Element(element) = item {
+            if !matches!(
+                element.vr(),
+                radicom::model::vr::Vr::Ae | radicom::model::vr::Vr::Ui
+            ) {
+                continue;
+            }
+            if let radicom::model::element::ElementValue::Str(text) = element.value() {
+                crate::dimse::command_text_value(element.tag(), element.vr(), text)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decodes a command set.
 pub fn decode_command(bytes: &[u8]) -> Result<Dataset> {
     parse_dataset_bytes(bytes, &syntaxes::IMPLICIT_VR_LITTLE_ENDIAN).map_err(|e| {
@@ -62,9 +82,24 @@ pub fn decode_command(bytes: &[u8]) -> Result<Dataset> {
 
 /// Encodes a dataset under the negotiated syntax, dropping group lengths.
 pub fn encode_dataset(dataset: &Dataset, syntax: &TransferSyntax) -> Result<Vec<u8>> {
+    encode_dataset_with_options(dataset, syntax, &WriteOptions::default())
+}
+
+/// Encodes a dataset under the negotiated syntax using `options`.
+///
+/// Dataset group lengths are always dropped, regardless of
+/// `options.keep_group_lengths`. The network options default is the core
+/// writer's strict policy; a relay of a leniently parsed legacy dataset can
+/// configure [`WriteOptions::wrong_length_binary`] /
+/// [`WriteOptions::vr_normalization`].
+pub fn encode_dataset_with_options(
+    dataset: &Dataset,
+    syntax: &TransferSyntax,
+    options: &WriteOptions,
+) -> Result<Vec<u8>> {
     let options = WriteOptions {
         keep_group_lengths: false,
-        ..Default::default()
+        ..options.clone()
     };
     let mut out = Vec::new();
     write_dataset(dataset, syntax, options, &mut out).map_err(NetworkError::Io)?;
@@ -333,6 +368,38 @@ pub async fn write_message_streamed<W>(
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
+    write_message_streamed_with_options(
+        stream,
+        context_id,
+        command,
+        dataset,
+        syntax,
+        max_pdu,
+        max_pdvs_per_pdu,
+        max_command_pdv,
+        max_data_pdv,
+        WriteOptions::default(),
+    )
+    .await
+}
+
+/// [`write_message_streamed`] with caller-selected outbound writer options.
+#[allow(clippy::too_many_arguments)]
+pub async fn write_message_streamed_with_options<W>(
+    stream: &mut W,
+    context_id: u8,
+    command: bytes::Bytes,
+    dataset: Dataset,
+    syntax: std::sync::Arc<TransferSyntax>,
+    max_pdu: u32,
+    max_pdvs_per_pdu: usize,
+    max_command_pdv: Option<usize>,
+    max_data_pdv: Option<usize>,
+    options: WriteOptions,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
     let result = write_streamed_inner(
         stream,
         context_id,
@@ -343,6 +410,7 @@ where
         max_pdvs_per_pdu,
         max_command_pdv,
         max_data_pdv,
+        options,
     )
     .await;
     if result.is_err() {
@@ -364,6 +432,7 @@ async fn write_streamed_inner<W>(
     max_pdvs_per_pdu: usize,
     max_command_pdv: Option<usize>,
     max_data_pdv: Option<usize>,
+    options: WriteOptions,
 ) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
@@ -398,7 +467,7 @@ where
         });
         let options = WriteOptions {
             keep_group_lengths: false,
-            ..Default::default()
+            ..options
         };
         write_dataset(&dataset, &syntax, options, &mut framer)?;
         framer.finish()
@@ -948,6 +1017,145 @@ mod tests {
             let back = decode_dataset(&bytes, &syntax).unwrap();
             assert_eq!(back, ds, "round-trip under {}", syntax.uid());
         }
+    }
+
+    #[test]
+    fn outbound_write_options_control_lenient_relay_encoding() {
+        use radicom::io::dataset_builder::parse_dataset_bytes;
+        use radicom::io::writer::{VrNormalization, WrongLengthBinary};
+
+        // A standard tag stored with a non-dictionary VR (Séries as LO instead
+        // of SH): Normalize rewrites it, Preserve keeps the stored VR.
+        let mut wrong_vr = Vec::new();
+        wrong_vr.extend_from_slice(&0x0008u16.to_le_bytes());
+        wrong_vr.extend_from_slice(&0x0050u16.to_le_bytes());
+        wrong_vr.extend_from_slice(b"LO");
+        wrong_vr.extend_from_slice(&4u16.to_le_bytes());
+        wrong_vr.extend_from_slice(b"TEST");
+        let explicit = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let ds = parse_dataset_bytes(&wrong_vr, &explicit).unwrap();
+        let normalized = encode_dataset(&ds, &explicit).unwrap();
+        assert_eq!(
+            decode_dataset(&normalized, &explicit)
+                .unwrap()
+                .item(&Tag::new(0x0008, 0x0050))
+                .unwrap()
+                .vr(),
+            Vr::Sh
+        );
+        let preserve = WriteOptions {
+            vr_normalization: VrNormalization::Preserve,
+            ..Default::default()
+        };
+        let preserved = encode_dataset_with_options(&ds, &explicit, &preserve).unwrap();
+        assert_eq!(
+            decode_dataset(&preserved, &explicit)
+                .unwrap()
+                .item(&Tag::new(0x0008, 0x0050))
+                .unwrap()
+                .vr(),
+            Vr::Lo
+        );
+
+        // A leniently parsed explicit dataset whose US value has length 3.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x0028u16.to_le_bytes());
+        raw.extend_from_slice(&0x0010u16.to_le_bytes());
+        raw.extend_from_slice(b"US");
+        raw.extend_from_slice(&3u16.to_le_bytes());
+        raw.extend_from_slice(&[1, 2, 3, 0]);
+        let ds = parse_dataset_bytes(&raw, &explicit).unwrap();
+        let rows = Tag::new(0x0028, 0x0010);
+        assert_eq!(ds.item(&rows).unwrap().vr(), Vr::Us);
+        assert!(
+            encode_dataset(&ds, &explicit).is_err(),
+            "the default strict writer rejects the odd US length"
+        );
+        let lenient = WriteOptions {
+            wrong_length_binary: WrongLengthBinary::WriteAsUn,
+            ..Default::default()
+        };
+        let encoded = encode_dataset_with_options(&ds, &explicit, &lenient).unwrap();
+        let offset = encoded
+            .windows(4)
+            .position(|window| window == [0x28, 0x00, 0x10, 0x00])
+            .expect("Rows tag is encoded");
+        assert_eq!(&encoded[offset + 4..offset + 6], b"UN");
+        assert_eq!(
+            u32::from_le_bytes(encoded[offset + 8..offset + 12].try_into().unwrap()),
+            4
+        );
+        assert_eq!(&encoded[offset + 12..offset + 16], &[1, 2, 3, 0]);
+    }
+
+    #[tokio::test]
+    async fn streamed_relay_applies_outbound_write_options() {
+        use radicom::io::dataset_builder::parse_dataset_bytes;
+        use radicom::io::writer::WrongLengthBinary;
+
+        let explicit = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&0x0028u16.to_le_bytes());
+        raw.extend_from_slice(&0x0010u16.to_le_bytes());
+        raw.extend_from_slice(b"US");
+        raw.extend_from_slice(&3u16.to_le_bytes());
+        raw.extend_from_slice(&[1, 2, 3, 0]);
+        let ds = parse_dataset_bytes(&raw, &explicit).unwrap();
+        let options = WriteOptions {
+            wrong_length_binary: WrongLengthBinary::WriteAsUn,
+            ..Default::default()
+        };
+        let mut sink = FailOnce {
+            buf: Vec::new(),
+            fail_at: usize::MAX,
+            failed: false,
+        };
+        write_message_streamed_with_options(
+            &mut sink,
+            1,
+            bytes::Bytes::from_static(b"cmd"),
+            ds,
+            explicit.clone(),
+            16384,
+            4,
+            None,
+            None,
+            options,
+        )
+        .await
+        .unwrap();
+        let mut payload = Vec::new();
+        let mut offset = 0;
+        while offset < sink.buf.len() {
+            let end = offset
+                + 6
+                + u32::from_be_bytes(sink.buf[offset + 2..offset + 6].try_into().unwrap()) as usize;
+            let crate::pdu::Pdu::PData(pdata) = crate::pdu::decode(&sink.buf[offset..end]).unwrap()
+            else {
+                panic!("expected P-DATA");
+            };
+            for pdv in pdata.pdvs {
+                if !pdv.is_command {
+                    payload.extend_from_slice(&pdv.data);
+                }
+            }
+            offset = end;
+        }
+        let offset = payload
+            .windows(4)
+            .position(|window| window == [0x28, 0x00, 0x10, 0x00])
+            .expect("Rows tag is encoded");
+        assert_eq!(&payload[offset + 4..offset + 6], b"UN");
+        assert_eq!(&payload[offset + 12..offset + 16], &[1, 2, 3, 0]);
+        assert_eq!(
+            decode_dataset(&payload, &explicit)
+                .unwrap()
+                .get_element(Tag::new(0x0028, 0x0010))
+                .unwrap()
+                .vr(),
+            Vr::Us,
+            "the reader resolves a standard UN back through the dictionary"
+        );
     }
 
     #[test]

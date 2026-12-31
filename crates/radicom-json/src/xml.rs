@@ -29,6 +29,7 @@ use radicom::model::item::{DicomItem, DicomSequence};
 use radicom::model::tag::Tag;
 use radicom::model::vr::Vr;
 use radicom::{DataError, Error};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 /// Renders a dataset as an XML string (XML-01). A deferred value that cannot be
 /// read is an error. HTTP(S) bulk references produce WADO-RS Retrieve
@@ -171,19 +172,38 @@ fn write_values(out: &mut String, element: &DicomElement, depth: usize) -> Resul
     }
     Ok(())
 }
+/// Trims the even-length padding of a byte-backed text value without copying
+/// contiguous UTF-8 (the common parsed case).
+fn byte_backed_text(raw: &radicom::model::buffer::SharedBuffer) -> Result<Cow<'_, str>, Error> {
+    if let Some(bytes) = raw.as_slice() {
+        return Ok(match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(radicom::model::padding::trim_trailing_padding(text)),
+            Err(_) => {
+                let mut decoded = String::from_utf8_lossy(bytes).into_owned();
+                let len = radicom::model::padding::trim_trailing_padding(&decoded).len();
+                decoded.truncate(len);
+                Cow::Owned(decoded)
+            }
+        });
+    }
+    let bytes = raw.data()?;
+    let mut decoded = String::from_utf8_lossy(bytes.as_ref()).into_owned();
+    let len = radicom::model::padding::trim_trailing_padding(&decoded).len();
+    decoded.truncate(len);
+    Ok(Cow::Owned(decoded))
+}
+
 /// The text of every value component, `\`-joined.
-fn text_form(element: &DicomElement, vr: Vr) -> Result<String, Error> {
+fn text_form<'a>(element: &'a DicomElement, vr: Vr) -> Result<Cow<'a, str>, Error> {
     match element.value().as_buffer() {
         // A byte-backed string VR (parsed from the wire) is text, not a
         // sequence of one-byte units: decode it as a string.
-        Some(raw) if vr.is_string() => {
-            let bytes = raw.data()?;
-            let text = String::from_utf8_lossy(bytes.as_ref());
-            Ok(radicom::model::padding::trim_trailing_padding(&text).to_string())
-        }
+        Some(raw) if vr.is_string() => byte_backed_text(raw),
         // parsed binary VRs: render each unit as text so XML stays readable
-        Some(raw) => raw_units_text(raw, vr),
-        None => Ok(element.string_value().to_string()),
+        Some(raw) => raw_units_text(raw, vr).map(Cow::Owned),
+        None => Ok(Cow::Borrowed(
+            radicom::model::padding::trim_trailing_padding(element.string_value()),
+        )),
     }
 }
 
@@ -206,39 +226,84 @@ fn raw_units_text(raw: &radicom::model::buffer::SharedBuffer, vr: Vr) -> Result<
             ),
         }));
     }
-    let mut parts = Vec::new();
-    for chunk in bytes.chunks(unit) {
+    let mut text = String::new();
+    for (index, chunk) in bytes.chunks(unit).enumerate() {
         if chunk.len() < unit {
             break;
         }
-        let text = match vr {
-            Vr::Us => u16::from_ne_bytes([chunk[0], chunk[1]]).to_string(),
-            Vr::Ss => i16::from_ne_bytes([chunk[0], chunk[1]]).to_string(),
-            Vr::Ul => u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).to_string(),
-            Vr::Sl => i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).to_string(),
-            Vr::Sv if unit == 8 => i64::from_ne_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ])
-            .to_string(),
-            Vr::Uv if unit == 8 => u64::from_ne_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ])
-            .to_string(),
-            Vr::Fl => f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).to_string(),
-            Vr::Fd => f64::from_ne_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ])
-            .to_string(),
-            Vr::At if unit == 4 => format!(
-                "{:04X}{:04X}",
-                u16::from_ne_bytes([chunk[0], chunk[1]]),
-                u16::from_ne_bytes([chunk[2], chunk[3]])
-            ),
-            _ => String::from_utf8_lossy(chunk).into_owned(),
-        };
-        parts.push(text);
+        if index > 0 {
+            text.push('\\');
+        }
+        match vr {
+            Vr::Us => {
+                let _ = write!(text, "{}", u16::from_ne_bytes([chunk[0], chunk[1]]));
+            }
+            Vr::Ss => {
+                let _ = write!(text, "{}", i16::from_ne_bytes([chunk[0], chunk[1]]));
+            }
+            Vr::Ul => {
+                let _ = write!(
+                    text,
+                    "{}",
+                    u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                );
+            }
+            Vr::Sl => {
+                let _ = write!(
+                    text,
+                    "{}",
+                    i32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                );
+            }
+            Vr::Sv if unit == 8 => {
+                let _ = write!(
+                    text,
+                    "{}",
+                    i64::from_ne_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7]
+                    ])
+                );
+            }
+            Vr::Uv if unit == 8 => {
+                let _ = write!(
+                    text,
+                    "{}",
+                    u64::from_ne_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7]
+                    ])
+                );
+            }
+            Vr::Fl => {
+                let _ = write!(
+                    text,
+                    "{}",
+                    f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                );
+            }
+            Vr::Fd => {
+                let _ = write!(
+                    text,
+                    "{}",
+                    f64::from_ne_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7]
+                    ])
+                );
+            }
+            Vr::At if unit == 4 => {
+                let _ = write!(
+                    text,
+                    "{:04X}{:04X}",
+                    u16::from_ne_bytes([chunk[0], chunk[1]]),
+                    u16::from_ne_bytes([chunk[2], chunk[3]])
+                );
+            }
+            _ => text.push_str(&String::from_utf8_lossy(chunk)),
+        }
     }
-    Ok(parts.join("\\"))
+    Ok(text)
 }
 
 /// Writes PN as the Native DICOM Model shape (PS3.19 / PS3.18 F.3.1):
@@ -248,15 +313,10 @@ fn raw_units_text(raw: &radicom::model::buffer::SharedBuffer, vr: Vr) -> Result<
 fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> Result<(), Error> {
     let text = match element.value().as_buffer() {
         // drop the even-length padding a byte-backed VR may carry (FJ-D-08)
-        Some(raw) => {
-            let bytes = raw.data()?;
-            let text = String::from_utf8_lossy(bytes.as_ref());
-            radicom::model::padding::trim_trailing_padding(&text).to_string()
-        }
-        None => {
-            let text = element.string_value();
-            radicom::model::padding::trim_trailing_padding(text).to_string()
-        }
+        Some(raw) => byte_backed_text(raw)?,
+        None => Cow::Borrowed(radicom::model::padding::trim_trailing_padding(
+            element.string_value(),
+        )),
     };
     // an empty PN has no value at all: do not emit an empty <PersonName> (FJ-D-07)
     if text.is_empty() {
@@ -291,14 +351,17 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
             let Some(group_text) = group_iter.next() else {
                 break;
             };
-            let parts: Vec<&str> = group_text.split('^').collect();
-            if parts.len() > COMPONENTS.len() {
-                return Err(Error::Data(DataError::Other {
-                    message: format!(
-                        "{}: a PN group has at most five components (PS3.5 §6.2)",
-                        element.tag()
-                    ),
-                }));
+            let mut parts = [""; 5];
+            for (index, part) in group_text.split('^').enumerate() {
+                if index >= COMPONENTS.len() {
+                    return Err(Error::Data(DataError::Other {
+                        message: format!(
+                            "{}: a PN group has at most five components (PS3.5 §6.2)",
+                            element.tag()
+                        ),
+                    }));
+                }
+                parts[index] = part;
             }
             if !parts.iter().any(|p| !p.is_empty()) {
                 continue; // an absent group is omitted
@@ -306,7 +369,8 @@ fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> 
             indent(out, depth + 1);
             let _ = writeln!(out, "<{group}>");
             for (index, component) in COMPONENTS.iter().enumerate() {
-                if let Some(part) = parts.get(index).filter(|p| !p.is_empty()) {
+                let part = parts[index];
+                if !part.is_empty() {
                     indent(out, depth + 2);
                     let _ = writeln!(out, "<{component}>{}</{component}>", escape(part));
                 }
@@ -402,8 +466,25 @@ fn write_inline_binary(
     }
     indent(out, depth);
     out.push_str("<InlineBinary>");
-    // encode straight into the document: no intermediate base64 String
-    base64::engine::general_purpose::STANDARD.encode_string(buffer.data()?.as_ref(), out);
+    // Encode straight into the document: no intermediate base64 String. A
+    // lazy buffer is read in 12 KiB (3-byte aligned) ranges instead of being
+    // materialized whole; contiguous in-memory values stay zero-copy.
+    if let Some(bytes) = buffer.as_slice() {
+        base64::engine::general_purpose::STANDARD.encode_string(bytes, out);
+    } else if buffer.is_memory() {
+        base64::engine::general_purpose::STANDARD.encode_string(buffer.data()?.as_ref(), out);
+    } else {
+        const CHUNK: usize = 12 * 1024;
+        let size = buffer.size();
+        let mut scratch = vec![0u8; CHUNK];
+        let mut offset = 0u64;
+        while offset < size {
+            let take = (size - offset).min(CHUNK as u64) as usize;
+            buffer.get_byte_range(offset, &mut scratch[..take])?;
+            base64::engine::general_purpose::STANDARD.encode_string(&scratch[..take], out);
+            offset += take as u64;
+        }
+    }
     out.push_str("</InlineBinary>\n");
     Ok(())
 }
@@ -480,6 +561,70 @@ mod tests {
         let xml = dataset_to_xml(&ds).unwrap();
         assert!(xml.contains("<Value number=\"1\">1</Value>"), "{xml}");
         assert!(xml.contains("<Value number=\"2\">2</Value>"), "{xml}");
+    }
+
+    #[derive(Debug)]
+    struct RangeOnlyCountingBuffer {
+        bytes: Vec<u8>,
+        reads: std::sync::atomic::AtomicUsize,
+        bytes_read: std::sync::atomic::AtomicUsize,
+    }
+
+    impl radicom::model::buffer::ByteBuffer for RangeOnlyCountingBuffer {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn is_memory(&self) -> bool {
+            false
+        }
+
+        fn data(&self) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+            panic!("an inline binary must stream range reads, not materialize");
+        }
+
+        fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.bytes_read
+                .fetch_add(buf.len(), std::sync::atomic::Ordering::SeqCst);
+            let start = offset as usize;
+            buf.copy_from_slice(&self.bytes[start..start + buf.len()]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn inline_binary_streams_a_lazy_buffer_in_three_byte_aligned_ranges() {
+        use radicom::model::buffer::ByteBuffer as _;
+
+        let bytes: Vec<u8> = (0..(12 * 1024 * 2 + 5u32))
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let expected = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let buffer = Arc::new(RangeOnlyCountingBuffer {
+            bytes: bytes.clone(),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            bytes_read: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::PIXEL_DATA,
+            Vr::Ob,
+            buffer.clone(),
+        )));
+        let xml = dataset_to_xml(&ds).unwrap();
+        assert!(
+            xml.contains(&format!("<InlineBinary>{expected}</InlineBinary>")),
+            "streamed base64 must equal the one-shot encoding"
+        );
+        let reads = buffer.reads.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(reads, 3, "two full ranges plus the tail");
+        assert_eq!(
+            buffer.bytes_read.load(std::sync::atomic::Ordering::SeqCst),
+            bytes.len()
+        );
+        assert_eq!(buffer.size(), bytes.len() as u64);
     }
 
     #[test]

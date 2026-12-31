@@ -706,12 +706,14 @@ impl DecodedFrame {
     /// returned metadata then describes the **decoded** frame.
     pub fn decode(dataset: &Dataset, frame: u32) -> Result<Self, Error> {
         if dataset.transfer_syntax().is_encapsulated() {
+            let source_frames = PixelDataRef::from_dataset(dataset)?.number_of_frames();
             if let Some(streamed) = Self::decode_streamed(dataset, frame)? {
-                return Ok(streamed);
+                return Ok(streamed.with_source_position(frame, source_frames));
             }
             let (decoded, isolated) = decode_render_frame(dataset, frame)?;
-            let frame = if isolated { 0 } else { frame };
-            return Self::decode(&decoded, frame);
+            let decoded_frame = if isolated { 0 } else { frame };
+            let decoded = Self::decode(&decoded, decoded_frame)?;
+            return Ok(decoded.with_source_position(frame, source_frames));
         }
         let pixel = PixelDataRef::from_dataset(dataset)?;
         let layout = layout_of(&pixel)?;
@@ -724,6 +726,15 @@ impl DecodedFrame {
         let reader = FrameReader::new(buffer, layout);
         let info = ImageInfo::from_dataset(dataset, frame)?;
         Ok(DecodedFrame { reader, info })
+    }
+
+    /// Restores the source frame index and series frame count after an
+    /// isolated or cached decode, whose temporary dataset describes a single
+    /// frame.
+    pub(crate) fn with_source_position(mut self, frame: u32, frames: u32) -> Self {
+        self.info.frame = frame;
+        self.info.frames = frames;
+        self
     }
 
     /// Tries a codec's streaming decode; `None` means the codec has no streaming

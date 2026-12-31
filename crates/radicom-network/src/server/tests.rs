@@ -3010,12 +3010,19 @@ async fn loopback_c_move_without_a_destination_is_refused() {
         Some(crate::dimse::status::MOVE_DESTINATION_UNKNOWN)
     );
 
-    // A non-empty destination still has to be a valid 1..=16 byte AE title.
-    let bad = crate::cmove::CMoveRequest::study("1.2.3.4", "12345678901234567", 2);
+    // A non-empty destination still has to be a valid AE title. The strict
+    // encoder refuses to produce a malformed command, so corrupt the encoded
+    // value after encoding to exercise the server-side check.
+    let bad = crate::cmove::CMoveRequest::study("1.2.3.4", "1234567890123456", 2);
     let bad_identifier =
         crate::message::encode_dataset(&bad.identifier, &syntaxes::IMPLICIT_VR_LITTLE_ENDIAN)
             .unwrap();
-    let bad_command = command_bytes(&bad.to_command()).unwrap();
+    let mut bad_command = command_bytes(&bad.to_command()).unwrap();
+    let destination = bad_command
+        .windows(16)
+        .position(|window| window == b"1234567890123456")
+        .expect("encoded Move Destination");
+    bad_command[destination] = 0x01;
     for pdata in association
         .splitter
         .split_message(context_id, &bad_command, Some(&bad_identifier))
@@ -4566,7 +4573,7 @@ struct NServiceEcho;
 fn n_service_answer(
     request: &crate::nservice::NServiceRequest,
 ) -> crate::nservice::NServiceResponse {
-    if request.sop_instance_uid.as_deref() == Some("FAIL") {
+    if request.sop_instance_uid.as_deref() == Some("1.2.3.4.5") {
         crate::nservice::NServiceResponse::failure(
             request,
             crate::dimse::status::PROCESSING_FAILURE,
@@ -4656,7 +4663,7 @@ async fn assert_n_service_round_trip(request_field: CommandField, response_field
 
     let mut fail = crate::nservice::NServiceRequest::new(request_field, 2);
     fail.sop_class_uid = Some(COMMIT_SOP_CLASS.to_string());
-    fail.sop_instance_uid = Some("FAIL".to_string());
+    fail.sop_instance_uid = Some("1.2.3.4.5".to_string());
     if request_field == CommandField::NEventReportRq {
         fail.event_type_id = Some(1);
     }

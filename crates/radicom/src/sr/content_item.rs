@@ -65,6 +65,10 @@ pub mod tags {
     pub const NUMBER_OF_TABLE_ROWS: Tag = Tag::NUMBER_OF_TABLE_ROWS;
     /// (0040,A803) Number of Table Columns (UL) of a TABLE content item.
     pub const NUMBER_OF_TABLE_COLUMNS: Tag = Tag::NUMBER_OF_TABLE_COLUMNS;
+    /// (0040,A804) Table Row Number (UL) of a TABLE cell value.
+    pub const TABLE_ROW_NUMBER: Tag = Tag::TABLE_ROW_NUMBER;
+    /// (0040,A805) Table Column Number (UL) of a TABLE cell value.
+    pub const TABLE_COLUMN_NUMBER: Tag = Tag::TABLE_COLUMN_NUMBER;
     /// (0040,A808) Cell Values Sequence of a TABLE content item.
     pub const CELL_VALUES_SEQUENCE: Tag = Tag::CELL_VALUES_SEQUENCE;
     /// (0040,A050) ContinuityOfContent of a CONTAINER item.
@@ -740,8 +744,8 @@ impl TableValue {
 
     /// Checks the Type 1 attributes of Table C.18.10-1.
     fn validate(&self) -> Result<(), Error> {
-        self.dimension(tags::NUMBER_OF_TABLE_ROWS, "NumberOfTableRows")?;
-        self.dimension(tags::NUMBER_OF_TABLE_COLUMNS, "NumberOfTableColumns")?;
+        let rows = self.dimension(tags::NUMBER_OF_TABLE_ROWS, "NumberOfTableRows")?;
+        let columns = self.dimension(tags::NUMBER_OF_TABLE_COLUMNS, "NumberOfTableColumns")?;
         let cells = self
             .tabulated
             .try_get_sequence(tags::CELL_VALUES_SEQUENCE)
@@ -754,6 +758,89 @@ impl TableValue {
             return Err(Error::Data(DataError::Other {
                 message: "TABLE CellValuesSequence must hold at least one item".into(),
             }));
+        }
+        for (index, cell) in cells.items().iter().enumerate() {
+            self.validate_cell(cell, index, rows, columns)?;
+        }
+        Ok(())
+    }
+
+    fn validate_cell(
+        &self,
+        cell: &Dataset,
+        index: usize,
+        rows: u32,
+        columns: u32,
+    ) -> Result<(), Error> {
+        let position = |tag: crate::model::tag::Tag, name: &str, limit: u32| -> Result<(), Error> {
+            let element = cell.get_element(&tag).map_err(|_| {
+                invalid_table(format!(
+                    "TABLE cell {index} lacks {name} (PS3.3 Table C.18.10-1)"
+                ))
+            })?;
+            if element.vr() != Vr::Ul {
+                return Err(invalid_table(format!(
+                    "TABLE cell {index} {name} must be UL"
+                )));
+            }
+            if cell.value_count(&tag)? != 1 {
+                return Err(invalid_table(format!(
+                    "TABLE cell {index} {name} must have a single value"
+                )));
+            }
+            let value = cell.get_at::<u32>(&tag, 0)?;
+            if value == 0 || value > limit {
+                return Err(invalid_table(format!(
+                    "TABLE cell {index} {name} {value} is outside 1..={limit}"
+                )));
+            }
+            Ok(())
+        };
+        position(tags::TABLE_ROW_NUMBER, "TableRowNumber", rows)?;
+        position(tags::TABLE_COLUMN_NUMBER, "TableColumnNumber", columns)?;
+        let selector_vr_element = cell
+            .get_element(&crate::model::tag::Tag::SELECTOR_ATTRIBUTE_VR)
+            .map_err(|_| {
+                invalid_table(format!(
+                    "TABLE cell {index} lacks SelectorAttributeVR (PS3.3 Table C.18.10-1)"
+                ))
+            })?;
+        if selector_vr_element.vr() != Vr::Cs {
+            return Err(invalid_table(format!(
+                "TABLE cell {index} SelectorAttributeVR must be CS"
+            )));
+        }
+        if cell.value_count(&crate::model::tag::Tag::SELECTOR_ATTRIBUTE_VR)? != 1 {
+            return Err(invalid_table(format!(
+                "TABLE cell {index} SelectorAttributeVR must be single-valued"
+            )));
+        }
+        let selector_vr_text = cell
+            .try_get_str(crate::model::tag::Tag::SELECTOR_ATTRIBUTE_VR)
+            .unwrap_or_default();
+        let selector_vr_text = selector_vr_text.trim();
+        let code = selector_vr_text.as_bytes();
+        let selector_vr = if code.len() == 2 {
+            Vr::try_parse(&[code[0], code[1]])
+        } else {
+            None
+        }
+        .ok_or_else(|| {
+            invalid_table(format!(
+                "TABLE cell {index} SelectorAttributeVR `{selector_vr_text}` is not a VR code"
+            ))
+        })?;
+        let has_selector_value = cell.items().any(|item| {
+            let tag = item.tag();
+            tag.group() == 0x0072
+                && (0x005E..=0x0083).contains(&tag.element())
+                && item.vr() == selector_vr
+                && !item.is_empty_value()
+        });
+        if !has_selector_value {
+            return Err(invalid_table(format!(
+                "TABLE cell {index} lacks a non-empty selector value matching {selector_vr_text}"
+            )));
         }
         Ok(())
     }
@@ -783,6 +870,10 @@ impl TableValue {
         }
         Ok(value)
     }
+}
+
+fn invalid_table(message: String) -> Error {
+    Error::Data(DataError::Other { message })
 }
 
 /// A NUM measured value: a numeric value plus its measurement units.
@@ -901,6 +992,53 @@ impl ReferencedSop {
         self
     }
 
+    /// Validates the reference: both UIDs must be legal UIDs and frame/segment
+    /// numbers must be 1-based (PS3.3 C.18.4).
+    pub fn validate(&self) -> Result<(), Error> {
+        if !crate::model::uid::Uid::is_valid(&self.class_uid) {
+            return Err(Error::Data(DataError::Other {
+                message: format!(
+                    "ReferencedSOPClassUID `{}` is not a valid UID",
+                    self.class_uid
+                ),
+            }));
+        }
+        if !crate::model::uid::Uid::is_valid(&self.instance_uid) {
+            return Err(Error::Data(DataError::Other {
+                message: format!(
+                    "ReferencedSOPInstanceUID `{}` is not a valid UID",
+                    self.instance_uid
+                ),
+            }));
+        }
+        if let Some(frame) = self
+            .referenced_frame_numbers
+            .iter()
+            .find(|frame| **frame == 0)
+        {
+            return Err(Error::Data(DataError::Other {
+                message: format!("Referenced Frame Number {frame} is not 1-based"),
+            }));
+        }
+        if let Some(segment) = self
+            .referenced_segment_numbers
+            .iter()
+            .find(|segment| **segment == 0)
+        {
+            return Err(Error::Data(DataError::Other {
+                message: format!("Referenced Segment Number {segment} is not 1-based"),
+            }));
+        }
+        Ok(())
+    }
+
+    /// Validates the reference before writing its attributes.
+    pub fn try_write_into(&self, dataset: &mut Dataset) -> Result<(), Error> {
+        self.validate()?;
+        self.write_into(dataset);
+        Ok(())
+    }
+
     /// Writes ReferencedSOPClassUID / ReferencedSOPInstanceUID into `dataset`
     /// (an item of a ReferencedSOPSequence), plus the frame/segment numbers
     /// when present.
@@ -987,12 +1125,14 @@ impl ReferencedSop {
         } else {
             Vec::new()
         };
-        Ok(ReferencedSop {
+        let reference = ReferencedSop {
             class_uid: class_uid.trim().to_string(),
             instance_uid: instance_uid.trim().to_string(),
             referenced_frame_numbers,
             referenced_segment_numbers,
-        })
+        };
+        reference.validate()?;
+        Ok(reference)
     }
 }
 
@@ -1595,10 +1735,28 @@ pub(crate) fn has_value_of(dataset: &Dataset, value_type: ValueType) -> bool {
 
 /// Every value of a numeric element as `f64` (FL/UL/US/...).
 fn numbers(dataset: &Dataset, tag: crate::model::tag::Tag) -> Option<Vec<f64>> {
-    let count = dataset.value_count(&tag).ok()?;
+    let element = dataset.get_element(&tag).ok()?;
+    let count = element.count();
     let mut values = Vec::with_capacity(count);
-    for index in 0..count {
-        values.push(dataset.get_at::<f64>(&tag, index).ok()?);
+    let vr = element.vr();
+    if vr.is_string() {
+        let text = element.text_value();
+        if text.is_empty() {
+            return Some(values);
+        }
+        let separator = |c: char| c == '\\' && vr.is_multi_value();
+        for part in text.split(separator) {
+            let value = match vr {
+                Vr::Ds => crate::model::person_name::parse_ds(part).ok()?,
+                Vr::Is => crate::model::person_name::parse_is(part).ok()? as f64,
+                _ => part.trim().parse::<f64>().ok()?,
+            };
+            values.push(value);
+        }
+    } else {
+        for index in 0..count {
+            values.push(element.get(Some(index)).ok()?);
+        }
     }
     Some(values)
 }
@@ -2490,6 +2648,8 @@ mod tests {
         )
         .unwrap();
         let mut cell = Dataset::new();
+        cell.insert_value_with_vr(tags::TABLE_ROW_NUMBER, Vr::Ul, 1u32);
+        cell.insert_value_with_vr(tags::TABLE_COLUMN_NUMBER, Vr::Ul, 1u32);
         cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
         cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1.5\\2.5");
         let table = TableValue::new(2, 2, vec![cell]).unwrap();
@@ -2603,6 +2763,8 @@ mod tests {
     #[test]
     fn a_table_item_carries_its_tabulated_values() {
         let mut cell = Dataset::new();
+        cell.insert_value_with_vr(tags::TABLE_ROW_NUMBER, Vr::Ul, 1u32);
+        cell.insert_value_with_vr(tags::TABLE_COLUMN_NUMBER, Vr::Ul, 1u32);
         cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
         cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1.5\\2.5");
         let value = TableValue::new(2, 3, vec![cell.clone()]).unwrap();
@@ -2640,6 +2802,8 @@ mod tests {
     #[test]
     fn a_malformed_table_value_is_rejected_on_read() {
         let mut cell = Dataset::new();
+        cell.insert_value_with_vr(tags::TABLE_ROW_NUMBER, Vr::Ul, 1u32);
+        cell.insert_value_with_vr(tags::TABLE_COLUMN_NUMBER, Vr::Ul, 1u32);
         cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
         cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1");
         let value = TableValue::new(1, 1, vec![cell]).unwrap();
@@ -2675,6 +2839,52 @@ mod tests {
             .unwrap()
             .push(Dataset::new());
         assert!(ContentItem::from_dataset(two_items).table_value().is_none());
+    }
+
+    #[test]
+    fn table_cells_require_positions_and_selector_content() {
+        let valid_cell = || {
+            let mut cell = Dataset::new();
+            cell.insert_value_with_vr(tags::TABLE_ROW_NUMBER, Vr::Ul, 1u32);
+            cell.insert_value_with_vr(tags::TABLE_COLUMN_NUMBER, Vr::Ul, 1u32);
+            cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
+            cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1.5");
+            cell
+        };
+        assert!(TableValue::new(2, 2, vec![Dataset::new()]).is_err());
+        assert!(TableValue::new(2, 2, vec![valid_cell()]).is_ok());
+
+        for (tag, value) in [
+            (tags::TABLE_ROW_NUMBER, 0u32),
+            (tags::TABLE_ROW_NUMBER, 3),
+            (tags::TABLE_COLUMN_NUMBER, 0),
+            (tags::TABLE_COLUMN_NUMBER, 3),
+        ] {
+            let mut cell = valid_cell();
+            let label = format!("{tag} = {value}");
+            cell.insert_value_with_vr(tag, Vr::Ul, value);
+            assert!(TableValue::new(2, 2, vec![cell]).is_err(), "{label}");
+        }
+
+        let mut missing_position = valid_cell();
+        missing_position.remove(tags::TABLE_ROW_NUMBER);
+        assert!(TableValue::new(2, 2, vec![missing_position]).is_err());
+
+        let mut missing_selector_vr = valid_cell();
+        missing_selector_vr.remove(Tag::SELECTOR_ATTRIBUTE_VR);
+        assert!(TableValue::new(2, 2, vec![missing_selector_vr]).is_err());
+
+        let mut invalid_selector_vr = valid_cell();
+        invalid_selector_vr.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "XX");
+        assert!(TableValue::new(2, 2, vec![invalid_selector_vr]).is_err());
+
+        let mut mismatched_value = valid_cell();
+        mismatched_value.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "US");
+        assert!(TableValue::new(2, 2, vec![mismatched_value]).is_err());
+
+        let mut missing_value = valid_cell();
+        missing_value.remove(Tag::SELECTOR_DS_VALUE);
+        assert!(TableValue::new(2, 2, vec![missing_value]).is_err());
     }
 
     #[test]
@@ -2764,7 +2974,7 @@ mod tests {
         assert!(ReferencedSop::read_from(&wrong_segment_vr).is_err());
 
         // An empty segment list violates VM 1-n.
-        let mut empty_segments = base;
+        let mut empty_segments = base.clone();
         insert_bytes(
             &mut empty_segments,
             tags::REFERENCED_SEGMENT_NUMBER,
@@ -2772,6 +2982,22 @@ mod tests {
             Vec::new(),
         );
         assert!(ReferencedSop::read_from(&empty_segments).is_err());
+
+        // Segment 0 is not 1-based.
+        let invalid = ReferencedSop::new("1.2.3", "1.2.4").with_referenced_segment_numbers(vec![0]);
+        assert!(invalid.validate().is_err());
+        let mut zero_segment = base;
+        insert_bytes(
+            &mut zero_segment,
+            tags::REFERENCED_SEGMENT_NUMBER,
+            Vr::Us,
+            vec![0, 0],
+        );
+        assert!(ReferencedSop::read_from(&zero_segment).is_err());
+        assert!(ReferencedSop::new("1.2.3", "1.2.4")
+            .with_referenced_frame_numbers(vec![0])
+            .validate()
+            .is_err());
     }
 
     #[test]

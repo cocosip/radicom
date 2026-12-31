@@ -1,6 +1,6 @@
 //! Dataset-building parse observer (RD-02).
 
-use crate::encoding::charset::{charset_encoding, decode_multi_charset};
+use crate::encoding::charset::{charset_encoding, decode_multi_charset_for_vr};
 use crate::error::{DataError, Error};
 use crate::io::reader::{ParseContext, ParseObserver};
 use crate::model::buffer::SharedBuffer;
@@ -120,8 +120,8 @@ impl DatasetBuilder {
     }
 
     /// Decodes raw value bytes with the active charset (ENC-02).
-    fn decode_str(&self, bytes: &[u8], pn: bool) -> String {
-        decode_multi_charset(bytes, self.current_charset(), pn)
+    fn decode_str(&self, bytes: &[u8], vr: Vr) -> String {
+        decode_multi_charset_for_vr(bytes, self.current_charset(), vr)
     }
 }
 
@@ -166,7 +166,7 @@ impl ParseObserver for DatasetBuilder {
             let text = String::from_utf8_lossy(&buffer.data()?).into_owned();
             DicomElement::new_str(tag.clone(), vr, trim_value_padding(vr, text))
         } else if vr.is_string() {
-            let text = self.decode_str(&buffer.data()?, vr == Vr::Pn);
+            let text = self.decode_str(&buffer.data()?, vr);
             DicomElement::new_str(tag.clone(), vr, trim_value_padding(vr, text))
         } else {
             DicomElement::new_bytes(tag.clone(), vr, buffer)
@@ -298,13 +298,20 @@ impl ParseObserver for DatasetBuilder {
             // the fragment sequence was skipped at begin time
             return Ok(());
         };
-        if !self.fragment_wire_lengths.is_empty()
+        let wire_lengths = if !self.fragment_wire_lengths.is_empty()
             && self.fragment_wire_lengths.len() == frags.fragments().len()
         {
-            frags.set_wire_lengths(std::mem::take(&mut self.fragment_wire_lengths));
-        }
+            std::mem::take(&mut self.fragment_wire_lengths)
+        } else {
+            self.fragment_wire_lengths.clear();
+            Vec::new()
+        };
         if let Some(table) = self.fragment_offset_table.take() {
-            frags.set_offset_table(table);
+            if wire_lengths.is_empty() {
+                frags.set_offset_table(table);
+            } else {
+                frags.set_parsed_offset_table(table, &wire_lengths);
+            }
         }
         self.current().insert_or_update(DicomItem::Fragments(frags));
         Ok(())
@@ -321,8 +328,19 @@ impl ParseObserver for DatasetBuilder {
 /// ambiguous on the wire - that space is the padding - so nothing can tell it
 /// apart from a padded value.
 ///
-fn trim_value_padding(vr: Vr, text: String) -> String {
-    crate::model::padding::trim_string_padding(vr, &text).to_string()
+fn trim_value_padding(vr: Vr, mut text: String) -> String {
+    let trimmed = crate::model::padding::trim_string_padding(vr, &text);
+    if trimmed.len() == text.len() {
+        return text;
+    }
+    // Trailing padding (every VR except AE/UI with no leading blanks) keeps
+    // the start pointer: shorten the existing allocation instead of copying.
+    if trimmed.as_ptr() == text.as_ptr() {
+        text.truncate(trimmed.len());
+        text
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Convenience: parse a byte slice into a dataset. Deflated transfer
@@ -590,6 +608,37 @@ mod tests {
             "PID-1",
             "T1: dictionary VR"
         );
+    }
+
+    #[test]
+    fn t1_unknown_private_two_space_vr_uses_un_long_form() {
+        // A private tag with no dictionary row has no VR to borrow for the
+        // length width. T1's fallback is UN, whose explicit encoding uses the
+        // long form (reserved + 32-bit length), never the 16-bit form.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x0029u16.to_le_bytes());
+        bytes.extend_from_slice(&0x1001u16.to_le_bytes());
+        bytes.extend_from_slice(b"  ");
+        bytes.extend_from_slice(&[0, 0]);
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        let ds = parse(&bytes, &le());
+        match ds.item(&Tag::new(0x0029, 0x1001)) {
+            Some(crate::model::item::DicomItem::Element(element)) => {
+                assert_eq!(element.vr(), Vr::Un);
+                assert_eq!(
+                    element
+                        .value()
+                        .as_buffer()
+                        .unwrap()
+                        .data()
+                        .unwrap()
+                        .as_ref(),
+                    &[1, 2, 3, 4]
+                );
+            }
+            other => panic!("expected UN element, got {other:?}"),
+        }
     }
 
     #[test]

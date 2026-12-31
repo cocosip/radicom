@@ -398,8 +398,12 @@ impl StructuredReport {
     /// Saves with explicit-length sequences/items (fo-dicom behaviour).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         let bytes = self.file.to_bytes(&Self::write_options())?;
-        std::fs::write(path, bytes)
-            .map_err(|e| Error::File(crate::error::FileError::Other(format!("write: {e}"))))
+        std::fs::write(path, bytes).map_err(|e| {
+            Error::File(crate::error::FileError::Io {
+                kind: e.kind(),
+                message: format!("write: {e}"),
+            })
+        })
     }
 
     /// Writes the SR to any writer (fo-dicom's `Stream` overload), using the
@@ -1457,6 +1461,8 @@ mod tests {
 
     fn table_value() -> TableValue {
         let mut cell = Dataset::new();
+        cell.insert_value_with_vr(tags::TABLE_ROW_NUMBER, Vr::Ul, 1u32);
+        cell.insert_value_with_vr(tags::TABLE_COLUMN_NUMBER, Vr::Ul, 1u32);
         cell.insert_str(Tag::SELECTOR_ATTRIBUTE_VR, Vr::Cs, "DS");
         cell.insert_str(Tag::SELECTOR_DS_VALUE, Vr::Ds, "1.5\\2.5");
         TableValue::new(2, 2, vec![cell]).unwrap()

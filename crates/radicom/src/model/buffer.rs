@@ -368,11 +368,23 @@ impl ByteBuffer for RangeBuffer {
 
 /// Converts legacy MSB-first bytes on demand, before any frame slicing.
 #[derive(Debug)]
-pub(crate) struct BitReversedBuffer(pub(crate) SharedBuffer);
+pub(crate) struct BitReversedBuffer {
+    inner: SharedBuffer,
+    swapped: std::sync::OnceLock<Vec<u8>>,
+}
+
+impl BitReversedBuffer {
+    pub(crate) fn new(inner: SharedBuffer) -> Self {
+        Self {
+            inner,
+            swapped: std::sync::OnceLock::new(),
+        }
+    }
+}
 
 impl ByteBuffer for BitReversedBuffer {
     fn size(&self) -> u64 {
-        self.0.size()
+        self.inner.size()
     }
 
     fn is_memory(&self) -> bool {
@@ -380,15 +392,24 @@ impl ByteBuffer for BitReversedBuffer {
     }
 
     fn data(&self) -> io::Result<std::borrow::Cow<'_, [u8]>> {
-        let mut bytes = self.0.data()?.into_owned();
-        for byte in &mut bytes {
+        if let Some(swapped) = self.swapped.get() {
+            return Ok(std::borrow::Cow::Borrowed(swapped));
+        }
+        let mut swapped = self.inner.data()?.into_owned();
+        for byte in &mut swapped {
             *byte = byte.reverse_bits();
         }
-        Ok(std::borrow::Cow::Owned(bytes))
+        let cached = self.swapped.get_or_init(|| swapped);
+        Ok(std::borrow::Cow::Borrowed(cached))
     }
 
     fn get_byte_range(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        self.0.get_byte_range(offset, buf)?;
+        if let Some(swapped) = self.swapped.get() {
+            let range = checked_range(offset, buf.len(), self.size())?;
+            buf.copy_from_slice(&swapped[range]);
+            return Ok(());
+        }
+        self.inner.get_byte_range(offset, buf)?;
         for byte in buf {
             *byte = byte.reverse_bits();
         }

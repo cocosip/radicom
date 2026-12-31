@@ -481,6 +481,14 @@ fn encode_ae(value: &str) -> [u8; 16] {
     out
 }
 
+fn encode_ae_reserved(value: &str) -> [u8; 16] {
+    if validate_ae_title(value).is_ok() {
+        encode_ae(value)
+    } else {
+        [b' '; 16]
+    }
+}
+
 fn decode_associate(body: &[u8], is_rq: bool) -> Result<Associate> {
     if body.len() < 68 {
         return Err(NetworkError::protocol("A-ASSOCIATE body is truncated"));
@@ -624,7 +632,7 @@ fn decode_user_information(value: &[u8], is_rq: bool) -> Result<UserInformation>
                         .get(3 + uid_len)
                         .ok_or(NetworkError::protocol("role selection has no SCP role"))?;
                     out.role_selections.push(RoleSelection {
-                        sop_class: String::from_utf8_lossy(uid).to_string(),
+                        sop_class: decode_string(uid),
                         scu_role: scu != 0,
                         scp_role: scp != 0,
                     });
@@ -724,7 +732,7 @@ fn decode_extended_negotiation(raw: &[u8]) -> Result<ExtendedNegotiation> {
     ))?;
     let requested = raw[2 + uid_len..].to_vec();
     Ok(ExtendedNegotiation {
-        sop_class: String::from_utf8_lossy(uid).to_string(),
+        sop_class: decode_string(uid),
         requested,
         accepted: Vec::new(),
     })
@@ -739,7 +747,7 @@ fn decode_common_extended(raw: &[u8]) -> Result<CommonExtended> {
             .get(start..start + len)
             .ok_or(NetworkError::protocol(message))?;
         *offset = start + len;
-        Ok(String::from_utf8_lossy(uid).to_string())
+        Ok(decode_string(uid))
     };
     let sop_class_uid = read_uid(
         &mut offset,
@@ -920,17 +928,28 @@ fn decode_string(raw: &[u8]) -> String {
 fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
     let called_ae = trim_ae_title(&a.called_ae);
     let calling_ae = trim_ae_title(&a.calling_ae);
-    validate_ae_title(called_ae).map_err(|_| {
-        NetworkError::protocol("called AE title must contain 1..=16 printable ASCII bytes")
-    })?;
-    validate_ae_title(calling_ae).map_err(|_| {
-        NetworkError::protocol("calling AE title must contain 1..=16 printable ASCII bytes")
-    })?;
+    let (called_wire, calling_wire) = if is_rq {
+        validate_ae_title(called_ae).map_err(|_| {
+            NetworkError::protocol("called AE title must contain 1..=16 printable ASCII bytes")
+        })?;
+        validate_ae_title(calling_ae).map_err(|_| {
+            NetworkError::protocol("calling AE title must contain 1..=16 printable ASCII bytes")
+        })?;
+        (encode_ae(called_ae), encode_ae(calling_ae))
+    } else {
+        // PS3.8 Table 9-17: the AC AE-title fields are reserved. A peer's
+        // malformed request AE must not prevent the AC from being encoded: echo
+        // a valid title, otherwise encode the reserved all-space form.
+        (
+            encode_ae_reserved(called_ae),
+            encode_ae_reserved(calling_ae),
+        )
+    };
     let mut out = Vec::new();
     out.extend_from_slice(&a.protocol_version.to_be_bytes());
     out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&encode_ae(called_ae));
-    out.extend_from_slice(&encode_ae(calling_ae));
+    out.extend_from_slice(&called_wire);
+    out.extend_from_slice(&calling_wire);
     out.extend_from_slice(&[0u8; 32]);
 
     push_item(
@@ -1671,6 +1690,31 @@ mod tests {
     }
 
     #[test]
+    fn associate_ac_reserved_ae_fields_tolerate_a_malformed_request_title() {
+        let malformed = "MODALITY\u{FFFD}";
+        let assoc = Associate::new("SCP", malformed);
+        let bytes = super::encode(&Pdu::AssociateAc(assoc)).unwrap();
+        assert_eq!(&bytes[10..26], b"SCP             ");
+        assert_eq!(
+            &bytes[26..42],
+            b"                ",
+            "a reserved AC AE field that cannot be echoed is encoded as spaces"
+        );
+        match decode(&bytes).unwrap() {
+            Pdu::AssociateAc(back) => {
+                assert_eq!(back.called_ae, "SCP");
+                assert_eq!(back.calling_ae, "");
+            }
+            other => panic!("expected AssociateAc, got {other:?}"),
+        }
+
+        // A valid title is still echoed, as common peers expect.
+        let bytes = super::encode(&Pdu::AssociateAc(Associate::new("SCP", "SCU"))).unwrap();
+        assert_eq!(&bytes[10..26], b"SCP             ");
+        assert_eq!(&bytes[26..42], b"SCU             ");
+    }
+
+    #[test]
     fn an_oversized_associate_item_is_a_protocol_error() {
         // An item value that does not fit the 16-bit Item-length must be
         // refused, not written with a wrapped length (PS3.8 §9.3.2).
@@ -2348,6 +2392,40 @@ mod tests {
             &[1, 0],
             "SCU then SCP"
         );
+    }
+
+    #[test]
+    fn role_and_extended_uids_trim_trailing_padding() {
+        let mut padded_uid = STORAGE_CLASS.as_bytes().to_vec();
+        padded_uid.extend_from_slice(b" \0");
+        let uid_len = padded_uid.len() as u16;
+
+        let mut role = Vec::new();
+        role.extend_from_slice(&uid_len.to_be_bytes());
+        role.extend_from_slice(&padded_uid);
+        role.extend_from_slice(&[1, 0]);
+        let role_item = user_item(item::ROLE_SELECTION, &role);
+        let decoded = decode_user_information(&role_item, true).unwrap();
+        assert_eq!(decoded.role_selections[0].sop_class, STORAGE_CLASS);
+
+        let mut extended = Vec::new();
+        extended.extend_from_slice(&uid_len.to_be_bytes());
+        extended.extend_from_slice(&padded_uid);
+        extended.extend_from_slice(&[0, 1]);
+        let extended_item = user_item(item::SOP_CLASS_EXTENDED_NEGOTIATION, &extended);
+        let decoded = decode_user_information(&extended_item, true).unwrap();
+        assert_eq!(decoded.extended_negotiations[0].sop_class, STORAGE_CLASS);
+
+        let mut common = Vec::new();
+        common.extend_from_slice(&uid_len.to_be_bytes());
+        common.extend_from_slice(&padded_uid);
+        common.extend_from_slice(&uid_len.to_be_bytes());
+        common.extend_from_slice(&padded_uid);
+        common.extend_from_slice(&0u16.to_be_bytes());
+        let common_item = user_item(item::SOP_CLASS_COMMON_EXTENDED, &common);
+        let decoded = decode_user_information(&common_item, true).unwrap();
+        assert_eq!(decoded.common_extended[0].sop_class_uid, STORAGE_CLASS);
+        assert_eq!(decoded.common_extended[0].service_class_uid, STORAGE_CLASS);
     }
 
     #[test]

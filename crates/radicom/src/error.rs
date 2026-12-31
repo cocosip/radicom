@@ -116,6 +116,16 @@ pub enum FileError {
     /// A file failure reported as free-form text.
     #[error("{0}")]
     Other(String),
+    /// An underlying file-system I/O failure; `kind` preserves the error
+    /// classification for callers that distinguish resource failures from
+    /// malformed data.
+    #[error("{message}")]
+    Io {
+        /// The original [`std::io::ErrorKind`].
+        kind: std::io::ErrorKind,
+        /// Context and message.
+        message: String,
+    },
 }
 
 /// Parser failures carry the byte position where parsing failed.

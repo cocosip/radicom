@@ -20,8 +20,9 @@
 //! local coordinates.
 
 use super::engine::{
-    check_output_format, display_size, effective_info, output_is_color, render_identity_into,
-    scaled_dimension, valid_scale, write_band, RenderControl, RenderParams, RenderProgress,
+    check_output_format, display_dimensions, display_size, effective_info, output_is_color,
+    render_identity_into, scaled_dimension, valid_scale, write_band, RenderControl, RenderParams,
+    RenderProgress,
 };
 use super::frame::{shared_from_slice, FrameFormat, FrameLayout, FrameReader, PixelRect};
 use super::info::ImageInfo;
@@ -233,9 +234,8 @@ struct Plan {
     /// Pre-scale (post-rotation, pre-scale-factor) dimensions.
     a_width: u32,
     a_height: u32,
-    /// Source frame dimensions.
-    s_width: u32,
-    s_height: u32,
+    /// Vertical Pixel Aspect Ratio resampling grid (source rows -> display rows).
+    par: Stage,
 }
 
 impl Plan {
@@ -246,10 +246,11 @@ impl Plan {
         } else {
             0
         };
+        let (display_width, display_height) = display_dimensions(info);
         let (a_width, a_height) = if matches!(angle, 90 | 270) {
-            (info.height, info.width)
+            (display_height, display_width)
         } else {
-            (info.width, info.height)
+            (display_width, display_height)
         };
         Plan {
             angle,
@@ -259,8 +260,7 @@ impl Plan {
             dy: i64::from(transform.pan.y.round() as i32),
             a_width,
             a_height,
-            s_width: info.width,
-            s_height: info.height,
+            par: Stage::new(info.height, display_height),
         }
     }
 
@@ -286,52 +286,56 @@ impl Plan {
         Self::mirror(y, self.dy, self.a_height, self.flip_y)
     }
 
-    /// The source column of an output pixel, where the source rectangle reads.
-    ///
-    /// For 0/180 it follows the pre-scale column; for 90/270 the axes swap and it
-    /// follows the pre-scale row, which is why a rotated output row is a source
-    /// column (design §6.3).
-    fn source_column(&self, x: u32, y: u32) -> Option<u32> {
+    /// The pre-transform display coordinate of a target pixel, after pan,
+    /// flips and rotation. The vertical axis is the PAR-corrected display grid.
+    fn display_coords(&self, x: u32, y: u32) -> Option<(u32, u32)> {
         match self.angle {
-            90 | 270 => {
-                let mirrored = self.mirrored_row(y)?;
-                Some(if self.angle == 90 {
-                    mirrored
-                } else {
-                    self.a_height - 1 - mirrored
-                })
-            }
-            _ => {
-                let mirrored = self.mirrored_column(x)?;
-                Some(if self.angle == 180 {
-                    self.s_width - 1 - mirrored
-                } else {
-                    mirrored
-                })
-            }
+            90 => Some((
+                self.mirrored_row(y)?,
+                self.a_width - 1 - self.mirrored_column(x)?,
+            )),
+            270 => Some((
+                self.a_height - 1 - self.mirrored_row(y)?,
+                self.mirrored_column(x)?,
+            )),
+            180 => Some((
+                self.a_width - 1 - self.mirrored_column(x)?,
+                self.a_height - 1 - self.mirrored_row(y)?,
+            )),
+            _ => Some((self.mirrored_column(x)?, self.mirrored_row(y)?)),
         }
     }
 
-    /// The source row of an output pixel.
-    fn source_row(&self, x: u32, y: u32) -> Option<u32> {
-        match self.angle {
-            90 | 270 => {
-                let mirrored = self.mirrored_column(x)?;
-                Some(if self.angle == 90 {
-                    self.a_width - 1 - mirrored
-                } else {
-                    mirrored
-                })
-            }
-            _ => {
-                let mirrored = self.mirrored_row(y)?;
-                Some(if self.angle == 180 {
-                    self.s_height - 1 - mirrored
-                } else {
-                    mirrored
-                })
-            }
-        }
+    fn row_display_x(&self, y: u32) -> Option<u32> {
+        let mirrored = self.mirrored_row(y)?;
+        Some(match self.angle {
+            270 => self.a_height - 1 - mirrored,
+            _ => mirrored,
+        })
+    }
+
+    fn row_display_y(&self, y: u32) -> Option<u32> {
+        let mirrored = self.mirrored_row(y)?;
+        Some(match self.angle {
+            180 => self.a_height - 1 - mirrored,
+            _ => mirrored,
+        })
+    }
+
+    fn column_display_x(&self, x: u32) -> Option<u32> {
+        let mirrored = self.mirrored_column(x)?;
+        Some(match self.angle {
+            180 => self.a_width - 1 - mirrored,
+            _ => mirrored,
+        })
+    }
+
+    fn column_display_y(&self, x: u32) -> Option<u32> {
+        let mirrored = self.mirrored_column(x)?;
+        Some(match self.angle {
+            90 => self.a_width - 1 - mirrored,
+            _ => mirrored,
+        })
     }
 
     /// The source rectangle the pre-scale band `rows` x `columns` reads, or `None`
@@ -343,30 +347,41 @@ impl Plan {
     fn source_rect(&self, rows: (u32, u32), columns: (u32, u32)) -> Option<PixelRect> {
         let (row_low, row_high) = clip(rows, self.dy, self.a_height)?;
         let (column_low, column_high) = clip(columns, self.dx, self.a_width)?;
-        let (sx_low, sx_high, sy_low, sy_high) = if matches!(self.angle, 90 | 270) {
-            (
-                self.source_column(0, row_low)?,
-                self.source_column(0, row_high - 1)?,
-                self.source_row(column_low, 0)?,
-                self.source_row(column_high - 1, 0)?,
-            )
+        let (display_x_low, display_x_high, display_y_low, display_y_high) =
+            if matches!(self.angle, 90 | 270) {
+                (
+                    self.row_display_x(row_low)?,
+                    self.row_display_x(row_high - 1)?,
+                    self.column_display_y(column_low)?,
+                    self.column_display_y(column_high - 1)?,
+                )
+            } else {
+                (
+                    self.column_display_x(column_low)?,
+                    self.column_display_x(column_high - 1)?,
+                    self.row_display_y(row_low)?,
+                    self.row_display_y(row_high - 1)?,
+                )
+            };
+        let (sx_low, sx_high) = (
+            display_x_low.min(display_x_high),
+            display_x_low.max(display_x_high),
+        );
+        let (display_y_low, display_y_high) = (
+            display_y_low.min(display_y_high),
+            display_y_low.max(display_y_high),
+        );
+        let (sy_low, sy_high) = if self.par.active() {
+            self.par.read_range(display_y_low, display_y_high)
         } else {
-            (
-                self.source_column(column_low, 0)?,
-                self.source_column(column_high - 1, 0)?,
-                self.source_row(0, row_low)?,
-                self.source_row(0, row_high - 1)?,
-            )
+            (display_y_low, display_y_high)
         };
-        let (x, width) = (
-            sx_low.min(sx_high),
-            sx_low.max(sx_high) - sx_low.min(sx_high) + 1,
-        );
-        let (y, height) = (
-            sy_low.min(sy_high),
-            sy_low.max(sy_high) - sy_low.min(sy_high) + 1,
-        );
-        Some(PixelRect::new(x, y, width, height))
+        Some(PixelRect::new(
+            sx_low,
+            sy_low,
+            sx_high - sx_low + 1,
+            sy_high - sy_low + 1,
+        ))
     }
 }
 
@@ -609,9 +624,6 @@ fn fill_pre_scale_band(
         for pixel in target.as_chunks_mut::<4>().0 {
             *pixel = BLACK;
         }
-        let Some(mirrored) = plan.mirrored_row(y) else {
-            continue;
-        };
         let Some((image, rect)) = source else {
             continue;
         };
@@ -621,20 +633,24 @@ fn fill_pre_scale_band(
             .iter_mut()
             .zip(columns.0..columns.1)
         {
-            let Some(mirrored_column) = plan.mirrored_column(x) else {
+            let Some((display_x, display_y)) = plan.display_coords(x, y) else {
                 continue;
             };
-            let (source_x, source_y) = match plan.angle {
-                // A rotated output row is one source column (§6.3).
-                90 => (mirrored, plan.a_width - 1 - mirrored_column),
-                270 => (plan.a_height - 1 - mirrored, mirrored_column),
-                180 => (
-                    plan.s_width - 1 - mirrored_column,
-                    plan.s_height - 1 - mirrored,
-                ),
-                _ => (mirrored_column, mirrored),
-            };
-            *slot = source_pixel(image, rect, source_x, source_y);
+            let (first, second, weight, _) = plan.par.weights(display_y);
+            if !plan.par.active() {
+                *slot = source_pixel(image, rect, display_x, first as u32);
+                continue;
+            }
+            let top = source_pixel(image, rect, display_x, first as u32);
+            let bottom = source_pixel(image, rect, display_x, second as u32);
+            let first_weight = 1.0 - weight;
+            let second_weight = weight;
+            *slot = [
+                (first_weight * f64::from(top[0]) + second_weight * f64::from(bottom[0])) as u8,
+                (first_weight * f64::from(top[1]) + second_weight * f64::from(bottom[1])) as u8,
+                (first_weight * f64::from(top[2]) + second_weight * f64::from(bottom[2])) as u8,
+                0xFF,
+            ];
         }
     }
 }
@@ -723,14 +739,8 @@ mod tests {
         let plan = plan(4, 3, transform);
         assert_eq!((plan.a_width, plan.a_height), (3, 4));
         // Output (x, y) reads source (y, a_width - 1 - x).
-        assert_eq!(
-            (plan.source_column(0, 0), plan.source_row(0, 0)),
-            (Some(0), Some(2))
-        );
-        assert_eq!(
-            (plan.source_column(2, 2), plan.source_row(2, 2)),
-            (Some(2), Some(0))
-        );
+        assert_eq!(plan.display_coords(0, 0), Some((0, 2)));
+        assert_eq!(plan.display_coords(2, 2), Some((2, 0)));
         // Three of the four output rows read source columns 0..=2; the two
         // output columns read source rows 2 and 1.
         assert_eq!(
@@ -768,7 +778,10 @@ mod tests {
         assert_eq!(plan.mirrored_column(0), Some(3));
         assert_eq!(plan.mirrored_row(0), Some(2));
         assert_eq!(
-            (plan.source_column(0, 2), plan.source_row(3, 2)),
+            (
+                plan.display_coords(0, 2).map(|coords| coords.0),
+                plan.display_coords(3, 2).map(|coords| coords.1),
+            ),
             (Some(3), Some(0))
         );
     }

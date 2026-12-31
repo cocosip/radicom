@@ -18,6 +18,7 @@
 //! only GB 2312 assignments, even though its decoder accepts GBK extensions.
 
 use crate::error::{DataError, Error};
+use crate::model::vr::Vr;
 use encoding_rs::Encoding;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
@@ -245,6 +246,22 @@ fn dbcs_pair_len(enc_name: &str, b: u8, next: Option<u8>) -> Option<usize> {
 /// `first` is the encoding from SpecificCharacterSet; `pn` selects the PN
 /// reset positions.
 pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) -> String {
+    decode_multi_charset_impl(bytes, first, pn, true)
+}
+
+/// Decodes a value with the reset rules of `vr`: only multi-valued VRs reset
+/// at the `\` delimiter, and only PN also resets at `^`/`=`. Single-valued
+/// text VRs (LT/ST/UT) treat a literal backslash as ordinary text.
+pub fn decode_multi_charset_for_vr(bytes: &[u8], first: &'static Encoding, vr: Vr) -> String {
+    decode_multi_charset_impl(bytes, first, vr == Vr::Pn, vr.is_multi_value())
+}
+
+fn decode_multi_charset_impl(
+    bytes: &[u8],
+    first: &'static Encoding,
+    pn: bool,
+    reset_backslash: bool,
+) -> String {
     // Pure 7-bit ASCII decodes to itself in every DICOM character set — ASCII is
     // invariant everywhere these tables reach — so skip the segment scan and the
     // per-segment decoder calls. The 0x1B check
@@ -397,8 +414,10 @@ pub fn decode_multi_charset(bytes: &[u8], first: &'static Encoding, pn: bool) ->
         }
         // PS3.5 §6.1.2.5.3: the value-1 character set is active before any
         // control character other than ESC and before the value/PN delimiters.
-        let reset =
-            (b < 0x20 && b != 0x1B) || b == 0x7F || b == b'\\' || (pn && (b == b'^' || b == b'='));
+        let reset = (b < 0x20 && b != 0x1B)
+            || b == 0x7F
+            || (reset_backslash && b == b'\\')
+            || (pn && (b == b'^' || b == b'='));
         if reset {
             flush(
                 &mut out,
@@ -600,7 +619,18 @@ pub fn encode_multi_charset_with(
 ) -> Vec<u8> {
     // No declared term is known here, so Shift_JIS is treated as ISO_IR 13.
     let mode = if pn { PnMode::LowLevel } else { PnMode::Other };
-    encode_multi_charset_declared_impl(text, first, alternates, mode, first_designator, false, true)
+    encode_multi_charset_declared_impl(
+        text,
+        first,
+        alternates,
+        first_designator,
+        EncodeRules {
+            mode,
+            strict_ascii: false,
+            strict_jis_x_0201: true,
+            reset_backslash: true,
+        },
+    )
 }
 
 /// Writer entry point carrying the declared term's strictness.
@@ -615,6 +645,7 @@ pub fn encode_multi_charset_with(
 /// Value 1 can encode directly omits all ISO 2022 designators (PS3.5 §6.2.1);
 /// a legacy group that needs an alternate keeps the escape-emitting path so
 /// existing files still round-trip (the opt-in writer validation rejects it).
+#[cfg(test)]
 pub(crate) fn encode_multi_charset_declared(
     text: &str,
     first: &'static Encoding,
@@ -629,11 +660,52 @@ pub(crate) fn encode_multi_charset_declared(
         text,
         first,
         alternates,
-        mode,
         first_designator,
-        strict_ascii,
-        strict_jis_x_0201,
+        EncodeRules {
+            mode,
+            strict_ascii,
+            strict_jis_x_0201,
+            reset_backslash: true,
+        },
     )
+}
+
+/// VR-aware writer encoder: multi-valued VRs reset at `\`, while single-valued
+/// VRs (LT/ST/UT) keep a literal backslash inside the same charset segment.
+pub(crate) fn encode_multi_charset_declared_for_vr(
+    text: &str,
+    first: &'static Encoding,
+    alternates: &[&'static Encoding],
+    vr: Vr,
+    first_designator: Option<&'static [u8]>,
+    strict_ascii: bool,
+    strict_jis_x_0201: bool,
+) -> Vec<u8> {
+    let mode = if vr == Vr::Pn {
+        PnMode::Declared
+    } else {
+        PnMode::Other
+    };
+    encode_multi_charset_declared_impl(
+        text,
+        first,
+        alternates,
+        first_designator,
+        EncodeRules {
+            mode,
+            strict_ascii,
+            strict_jis_x_0201,
+            reset_backslash: vr.is_multi_value(),
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+struct EncodeRules {
+    mode: PnMode,
+    strict_ascii: bool,
+    strict_jis_x_0201: bool,
+    reset_backslash: bool,
 }
 
 /// How the shared declared encoder treats PN delimiters and the PS3.5 §6.2.1
@@ -662,11 +734,15 @@ fn encode_multi_charset_declared_impl(
     text: &str,
     first: &'static Encoding,
     alternates: &[&'static Encoding],
-    mode: PnMode,
     first_designator: Option<&'static [u8]>,
-    strict_ascii: bool,
-    strict_jis_x_0201: bool,
+    rules: EncodeRules,
 ) -> Vec<u8> {
+    let EncodeRules {
+        mode,
+        strict_ascii,
+        strict_jis_x_0201,
+        reset_backslash,
+    } = rules;
     if text.is_ascii() {
         return text.as_bytes().to_vec();
     }
@@ -676,7 +752,7 @@ fn encode_multi_charset_declared_impl(
 
     let mut bytes = Vec::with_capacity(text.len() + 8);
     let pn = mode.is_pn();
-    let segments = split_at_resets(text, pn);
+    let segments = split_at_resets(text, pn, reset_backslash);
     // PS3.5 §6.2.1: with a multi-valued SpecificCharacterSet, the alphabetic
     // (first `=`-delimited) group of each PN value uses Value 1 only and
     // carries no ISO 2022 designators, even when Value 1 is an ISO 2022 IR 100
@@ -817,12 +893,13 @@ fn pn_first_group_flags(
 /// the multi-value delimiter `\`, and (for PN) the `^` / `=` component
 /// delimiters. The delimiter itself starts the next segment so it is encoded
 /// in the value-1 repertoire and any alternate designation follows it.
-fn split_at_resets(text: &str, pn: bool) -> Vec<&str> {
+fn split_at_resets(text: &str, pn: bool, reset_backslash: bool) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut start = 0usize;
     for (i, c) in text.char_indices() {
-        let reset =
-            (c.is_control() && c != '\u{1B}') || c == '\\' || (pn && (c == '^' || c == '='));
+        let reset = (c.is_control() && c != '\u{1B}')
+            || (reset_backslash && c == '\\')
+            || (pn && (c == '^' || c == '='));
         if reset {
             segments.push(&text[start..i]);
             start = i;
@@ -1894,6 +1971,41 @@ mod tests {
         let mut redesigned = bytes.to_vec();
         redesigned.splice(7..7, [0x1B, 0x24, 0x29, 0x43]);
         assert_eq!(decode_multi_charset(&redesigned, ascii, false), "가\\가");
+    }
+
+    #[test]
+    fn single_value_text_vrs_keep_a_literal_backslash() {
+        let ascii = charset_encoding("ISO_IR 6");
+        let cyrillic = charset_encoding("ISO 2022 IR 144");
+        // ESC - L designates ISO 2022 IR 144; B6 is Ж and 5C is a literal
+        // backslash inside the same LT value (PS3.5 §6.1.2.5.3).
+        let bytes = [0x1B, 0x2D, 0x4C, 0xB6, 0x5C, 0xB6];
+        for vr in [Vr::Lt, Vr::St, Vr::Ut] {
+            assert_eq!(
+                decode_multi_charset_for_vr(&bytes, ascii, vr),
+                "Ж\\Ж",
+                "{vr:?}"
+            );
+            assert_eq!(
+                encode_multi_charset_declared_for_vr(
+                    "Ж\\Ж",
+                    ascii,
+                    &[cyrillic],
+                    vr,
+                    None,
+                    false,
+                    false
+                ),
+                bytes,
+                "{vr:?}"
+            );
+        }
+        // A multi-valued VR still resets at the separator.
+        assert_eq!(
+            decode_multi_charset_for_vr(&bytes, ascii, Vr::Lo),
+            "Ж\\¶",
+            "the second value stays in the first charset"
+        );
     }
 }
 

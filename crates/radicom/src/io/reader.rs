@@ -9,6 +9,7 @@
 //! keeps the `max_depth = 256` guard meaningful on the default 2 MiB thread
 //! stack.
 
+use crate::encoding::charset::{charset_encoding, decode_multi_charset_for_vr};
 use crate::error::{Error, ReaderError};
 use crate::io::byte_source::ByteSourceReader;
 use crate::model::buffer::{EmptyBuffer, EndianBuffer, EvenLengthBuffer, SharedBuffer};
@@ -172,6 +173,9 @@ pub struct DicomReader {
     /// An Item's own creator still overrides the inherited one for that Item
     /// and does not leak to its parent or siblings.
     pub inherit_private_creator: bool,
+    /// Encoding used for Private Creator text when no `(0008,0005)` is present,
+    /// matching the fallback encoding configured for text decoding.
+    pub fallback_encoding: Option<&'static encoding_rs::Encoding>,
 }
 
 impl Default for DicomReader {
@@ -183,6 +187,7 @@ impl Default for DicomReader {
             partial_on_eof: false,
             convert_wrong_length_to_un: false,
             inherit_private_creator: false,
+            fallback_encoding: None,
         }
     }
 }
@@ -194,6 +199,15 @@ impl Default for DicomReader {
 /// private tag clones a pointer instead of allocating a fresh creator.
 type PrivateCreators =
     HashMap<u16, Box<[Option<Arc<crate::model::private_creator::PrivateCreator>>; 256]>>;
+
+/// One private-creator assignment made while parsing an Item that inherits its
+/// parent's reservations: `(group, slot, previous)` lets the parser restore the
+/// parent table without cloning it on every nested Item.
+type PrivateCreatorUndo = (
+    u16,
+    usize,
+    Option<Arc<crate::model::private_creator::PrivateCreator>>,
+);
 
 /// What ends one nesting level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,6 +291,9 @@ struct Parser<'a, R: Read + Seek> {
     /// Set when `partial_on_eof` absorbed a truncated value.
     suspended: bool,
     private_creators: PrivateCreators,
+    /// Undo journals for nested Items when
+    /// `ReadOptions::inherit_private_creator` is enabled (one per active Item).
+    private_creator_journal: Vec<Vec<PrivateCreatorUndo>>,
     /// Dataset-scoped `(0028,0103) Pixel Representation`, used to resolve the
     /// dictionary's "US or SS" attributes (PS3.6). Saved/restored per Item.
     pixel_representation: Option<u16>,
@@ -289,6 +306,9 @@ struct Parser<'a, R: Read + Seek> {
     /// GE private syntax quirk: native Pixel Data OW words are big-endian
     /// even though the dataset transfer syntax is little-endian.
     swap_pixel_data: bool,
+    /// Active SpecificCharacterSet encoding per nesting level, used to decode
+    /// Private Creator text exactly like the dataset builder decodes elements.
+    charset_stack: Vec<&'static encoding_rs::Encoding>,
 }
 
 impl<'a, R: Read + Seek> Parser<'a, R> {
@@ -564,6 +584,28 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             }
         }
         tag
+    }
+
+    fn set_private_creator(
+        &mut self,
+        group: u16,
+        slot: usize,
+        creator: Arc<crate::model::private_creator::PrivateCreator>,
+    ) {
+        if !self.private_creator_journal.is_empty() {
+            let previous = self
+                .private_creators
+                .get(&group)
+                .and_then(|slots| slots[slot].clone());
+            if let Some(journal) = self.private_creator_journal.last_mut() {
+                journal.push((group, slot, previous));
+            }
+        }
+        let slots = self
+            .private_creators
+            .entry(group)
+            .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        slots[slot] = Some(creator);
     }
 
     /// VR determination with T1/T2 fallbacks; returns the VR and
@@ -958,6 +1000,24 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                 _ => {}
             }
         }
+        // Track the character set for this nesting level so Private Creator
+        // text is interned with the same decoding as the elements it binds.
+        if tag.group() == 0x0008
+            && tag.element() == 0x0005
+            && matches!(vr, Vr::Cs | Vr::Lo | Vr::Sh)
+        {
+            let data = buffer.data()?;
+            let value = String::from_utf8_lossy(&data);
+            let first = value.split('\\').next().unwrap_or("").trim();
+            let encoding = if first.is_empty() {
+                charset_encoding("ISO_IR 6")
+            } else {
+                charset_encoding(first)
+            };
+            if let Some(top) = self.charset_stack.last_mut() {
+                *top = encoding;
+            }
+        }
         // RD-05: private creator tracking
         if tag.is_private()
             && tag.is_private_creator_slot()
@@ -969,15 +1029,16 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             // Interned: the parser would otherwise allocate one copy per creator
             // element and again for every private-keyed tag it binds (B14).
             let data = buffer.data()?;
-            let raw = String::from_utf8_lossy(&data);
+            let encoding = self
+                .charset_stack
+                .last()
+                .copied()
+                .unwrap_or_else(|| charset_encoding("ISO_IR 6"));
+            let raw = decode_multi_charset_for_vr(&data, encoding, vr);
             let creator = crate::model::private_creator::PrivateCreator::intern(
                 crate::model::padding::trim_trailing_padding(&raw),
             );
-            let slots = self
-                .private_creators
-                .entry(group)
-                .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-            slots[element as usize] = Some(creator);
+            self.set_private_creator(group, element as usize, creator);
         }
         Ok(Step::Element {
             raw,
@@ -1156,7 +1217,10 @@ fn host_u16(buffer: &SharedBuffer) -> Result<Option<u16>, Error> {
 fn io_err_need(e: std::io::Error, position: u64, needed: u64) -> Error {
     match e.kind() {
         std::io::ErrorKind::UnexpectedEof => Error::Reader(ReaderError::Eof { position, needed }),
-        _ => Error::Reader(ReaderError::Other(e.to_string())),
+        kind => Error::Io(std::io::Error::new(
+            kind,
+            format!("at byte offset {position}: {e}"),
+        )),
     }
 }
 
@@ -1181,10 +1245,14 @@ impl DicomReader {
             stopped: false,
             suspended: false,
             private_creators: HashMap::new(),
+            private_creator_journal: Vec::new(),
             pixel_representation: None,
             bits_allocated: None,
             encapsulated: syntax.is_encapsulated(),
             swap_pixel_data: syntax.swap_pixel_data(),
+            charset_stack: vec![self
+                .fallback_encoding
+                .unwrap_or_else(|| charset_encoding("ISO_IR 6"))],
         };
         parser.parse_level(observer, stop, Mode::Top, 0)?;
         Ok(if parser.suspended {
@@ -1356,11 +1424,19 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         self.enter()?;
         // PS3.5 §7.8.1: private reservations belong to this Item alone.
         // An undeclared block stays unbound even if the parent uses it.
-        let parent_creators = if self.options.inherit_private_creator {
-            self.private_creators.clone()
+        let inherits_creators = self.options.inherit_private_creator;
+        let parent_creators = if inherits_creators {
+            self.private_creator_journal.push(Vec::new());
+            None
         } else {
-            std::mem::take(&mut self.private_creators)
+            Some(std::mem::take(&mut self.private_creators))
         };
+        let parent_charset = self
+            .charset_stack
+            .last()
+            .copied()
+            .unwrap_or_else(|| charset_encoding("ISO_IR 6"));
+        self.charset_stack.push(parent_charset);
         let saved_representation = self.pixel_representation;
         let saved_bits = self.bits_allocated;
         let inner = match defined {
@@ -1368,7 +1444,35 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             None => Mode::ItemDelimiter,
         };
         let end = self.parse_level(observer, stop, inner, pos)?;
-        self.private_creators = parent_creators;
+        if inherits_creators {
+            if let Some(journal) = self.private_creator_journal.pop() {
+                for (group, slot, previous) in journal.into_iter().rev() {
+                    match previous {
+                        Some(creator) => {
+                            let slots = self
+                                .private_creators
+                                .entry(group)
+                                .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                            slots[slot] = Some(creator);
+                        }
+                        None => {
+                            let empty = if let Some(slots) = self.private_creators.get_mut(&group) {
+                                slots[slot] = None;
+                                slots.iter().all(Option::is_none)
+                            } else {
+                                false
+                            };
+                            if empty {
+                                self.private_creators.remove(&group);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.private_creators = parent_creators.unwrap_or_default();
+        }
+        self.charset_stack.pop();
         // The per-Item dataset context holds for the top-level dataset only;
         // a value inside an Item must not change its parent's or siblings'.
         self.pixel_representation = saved_representation;
@@ -2334,6 +2438,37 @@ mod tests {
     }
 
     #[test]
+    fn private_creator_is_decoded_with_the_dataset_charset() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&explicit_element(0x0008, 0x0005, Vr::Cs, b"ISO_IR 100"));
+        bytes.extend_from_slice(&explicit_element(0x0029, 0x0010, Vr::Lo, b"ACM\xC9"));
+        bytes.extend_from_slice(&explicit_element(0x0029, 0x1001, Vr::Lo, b"X "));
+        let ds = read_with(&bytes, DicomReader::default()).expect("dataset parses");
+        assert_eq!(ds.get_str(Tag::new(0x0029, 0x0010)).unwrap(), "ACMÉ");
+        let bound = ds
+            .items()
+            .find(|item| item.tag().group() == 0x0029 && item.tag().element() == 0x1001)
+            .and_then(|item| item.tag().private_creator().map(|c| c.as_str().to_string()));
+        assert_eq!(
+            bound.as_deref(),
+            Some("ACMÉ"),
+            "private tag binding uses the decoded creator text"
+        );
+
+        let mut utf8 = Vec::new();
+        utf8.extend_from_slice(&explicit_element(0x0008, 0x0005, Vr::Cs, b"ISO_IR 192"));
+        utf8.extend_from_slice(&explicit_element(0x0029, 0x0010, Vr::Lo, b"ACM\xC3\x89 "));
+        utf8.extend_from_slice(&explicit_element(0x0029, 0x1001, Vr::Lo, b"Y "));
+        let ds = read_with(&utf8, DicomReader::default()).expect("dataset parses");
+        assert_eq!(ds.get_str(Tag::new(0x0029, 0x0010)).unwrap(), "ACMÉ");
+        let bound = ds
+            .items()
+            .find(|item| item.tag().group() == 0x0029 && item.tag().element() == 0x1001)
+            .and_then(|item| item.tag().private_creator().map(|c| c.as_str().to_string()));
+        assert_eq!(bound.as_deref(), Some("ACMÉ"));
+    }
+
+    #[test]
     fn a_value_overrunning_its_item_ends_the_item_at_its_declared_end() {
         // The item declares 12 bytes but its only element claims a 100-byte
         // value: the following (0020,000D) belongs to the parent dataset and
@@ -2680,8 +2815,52 @@ mod tests {
 
     #[test]
     fn non_eof_io_errors_map_to_a_typed_reader_error() {
-        let mapped = io_err(std::io::Error::other("boom"), 7);
-        assert!(matches!(mapped, Error::Reader(ReaderError::Other(_))));
+        let mapped = io_err(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "boom"),
+            7,
+        );
+        match mapped {
+            Error::Io(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                assert!(error.to_string().contains("byte offset 7"), "{error}");
+            }
+            other => panic!("expected Error::Io preserving the kind, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reader_preserves_the_source_io_error_kind() {
+        struct Denied;
+        impl std::io::Read for Denied {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated permission failure",
+                ))
+            }
+        }
+        impl std::io::Seek for Denied {
+            fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+                match from {
+                    std::io::SeekFrom::Start(position) => Ok(position),
+                    std::io::SeekFrom::End(0) => Ok(64),
+                    _ => Ok(0),
+                }
+            }
+        }
+        use crate::io::dataset_builder::DatasetBuilder;
+        let syntax = crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut source = ByteSourceReader::new(Denied, Endian::Little);
+        let mut builder = DatasetBuilder::with_transfer_syntax(syntax.clone());
+        let error = DicomReader::default()
+            .read(&mut source, &syntax, &mut builder, None)
+            .unwrap_err();
+        match error {
+            Error::Io(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied)
+            }
+            other => panic!("expected Error::Io, got {other:?}"),
+        }
     }
 
     #[test]

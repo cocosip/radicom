@@ -1663,6 +1663,10 @@ pub fn render_grayscale_frame(dataset: &Dataset, frame: u32) -> Result<RawImage,
     if matches!(pi, Pi::Monochrome1 | Pi::Monochrome2) {
         return render_frame(dataset, frame);
     }
+    // Legacy "window any single-sample data" fallback. This path is rare
+    // (non-monochrome PI with one sample per pixel); one metadata clone is
+    // accepted here instead of threading a PI override through the whole
+    // frame/render-parameter stack.
     let mut owned = dataset.clone();
     owned.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
     render_frame(&owned, frame)
@@ -2691,7 +2695,8 @@ impl DicomImage {
         for frame in frames {
             let (data, decode_frame, overlay_frame) = self.frame_source(frame)?;
             let dataset = data.as_dataset();
-            let decoded = DecodedFrame::decode(dataset, decode_frame)?;
+            let decoded = DecodedFrame::decode(dataset, decode_frame)?
+                .with_source_position(overlay_frame, self.number_of_frames());
             let (params, _) =
                 self.render_params(dataset, decoded.reader(), decode_frame, overlay_frame)?;
             let (effective, layout) =
@@ -2734,7 +2739,8 @@ impl DicomImage {
     ) -> Result<(RawImage, Option<GrayscaleRenderOptions>, ImageInfo), Error> {
         let (data, decoded_frame, overlay_frame) = self.frame_source(frame)?;
         let dataset = data.as_dataset();
-        let decoded = DecodedFrame::decode(dataset, decoded_frame)?;
+        let decoded = DecodedFrame::decode(dataset, decoded_frame)?
+            .with_source_position(overlay_frame, self.number_of_frames());
         let (params, options) =
             self.render_params(dataset, decoded.reader(), decoded_frame, overlay_frame)?;
         let image = render_to_image(decoded.reader(), decoded.info(), &params)?;
@@ -2918,7 +2924,8 @@ impl DicomImage {
         let frame = self.frame;
         let (data, decode_frame, overlay_frame) = self.frame_source(frame)?;
         let dataset = data.as_dataset();
-        let decoded = DecodedFrame::decode(dataset, decode_frame)?;
+        let decoded = DecodedFrame::decode(dataset, decode_frame)?
+            .with_source_position(overlay_frame, self.number_of_frames());
         let (params, _) =
             self.render_params(dataset, decoded.reader(), decode_frame, overlay_frame)?;
         match control {
@@ -2952,7 +2959,8 @@ impl DicomImage {
         let frame = self.frame;
         let (data, decode_frame, overlay_frame) = self.frame_source(frame)?;
         let dataset = data.as_dataset();
-        let decoded = DecodedFrame::decode(dataset, decode_frame)?;
+        let decoded = DecodedFrame::decode(dataset, decode_frame)?
+            .with_source_position(overlay_frame, self.number_of_frames());
         let (params, _) =
             self.render_params(dataset, decoded.reader(), decode_frame, overlay_frame)?;
         render_region_into(decoded.reader(), decoded.info(), &params, rect, sink)
@@ -3008,8 +3016,9 @@ impl DicomImage {
     ///
     /// Encapsulated frames share the render cache, so a decode is not repeated.
     pub fn decode_frame(&self, frame: u32) -> Result<DecodedFrame, Error> {
-        let (data, decode_frame, _) = self.frame_source(frame)?;
-        DecodedFrame::decode(data.as_dataset(), decode_frame)
+        let (data, decode_frame, overlay_frame) = self.frame_source(frame)?;
+        Ok(DecodedFrame::decode(data.as_dataset(), decode_frame)?
+            .with_source_position(overlay_frame, self.number_of_frames()))
     }
 
     /// Resolves the band-engine parameters for `frame`.
@@ -5772,6 +5781,99 @@ mod tests {
     }
 
     #[test]
+    fn multiframe_encapsulated_render_keeps_the_source_frame_metadata() {
+        use crate::model::transfer_syntax::syntaxes;
+        use crate::pixel::codec::{Codec, CodecParams, CodecRegistry};
+
+        struct EchoCodec;
+        impl Codec for EchoCodec {
+            fn name(&self) -> &str {
+                "echo"
+            }
+            fn transfer_syntax(&self) -> &'static crate::model::transfer_syntax::TransferSyntax {
+                &syntaxes::JPEG_PROCESS_1
+            }
+            fn encode(
+                &self,
+                src: &crate::pixel::PixelDataRef<'_>,
+                dst: &mut crate::pixel::PixelData<'_>,
+                _params: &CodecParams,
+            ) -> Result<(), Error> {
+                for index in 0..src.number_of_frames() {
+                    dst.add_frame(src.get_frame(index)?.data()?.as_ref())?;
+                }
+                Ok(())
+            }
+            fn decode(
+                &self,
+                src: &crate::pixel::PixelDataRef<'_>,
+                dst: &mut crate::pixel::PixelData<'_>,
+                params: &CodecParams,
+            ) -> Result<(), Error> {
+                self.encode(src, dst, params)
+            }
+        }
+        struct EchoRegistry;
+        impl CodecRegistry for EchoRegistry {
+            fn has_codec(&self, syntax: &crate::model::transfer_syntax::TransferSyntax) -> bool {
+                syntax.uid() == syntaxes::JPEG_PROCESS_1.uid()
+            }
+            fn can_transcode(
+                &self,
+                from: &crate::model::transfer_syntax::TransferSyntax,
+                to: &crate::model::transfer_syntax::TransferSyntax,
+            ) -> bool {
+                (!from.is_encapsulated() || self.has_codec(from))
+                    && (!to.is_encapsulated() || self.has_codec(to))
+            }
+            fn get_codec(
+                &self,
+                syntax: &crate::model::transfer_syntax::TransferSyntax,
+            ) -> Result<Arc<dyn Codec>, Error> {
+                if self.has_codec(syntax) {
+                    Ok(Arc::new(EchoCodec))
+                } else {
+                    Err(Error::Codec(crate::error::CodecError::NotRegistered(
+                        syntax.uid().to_string(),
+                    )))
+                }
+            }
+        }
+
+        let _guard = crate::pixel::codec::lock_registry();
+        crate::pixel::codec::set_codec_registry(Arc::new(EchoRegistry));
+        let mut ds = Dataset::new();
+        ds.insert_value(Tag::SAMPLES_PER_PIXEL, 1u16);
+        ds.insert_str(Tag::PHOTOMETRIC_INTERPRETATION, Vr::Cs, "MONOCHROME2");
+        ds.insert_value(Tag::ROWS, 2u16);
+        ds.insert_value(Tag::COLUMNS, 2u16);
+        ds.insert_value(Tag::BITS_ALLOCATED, 8u16);
+        ds.insert_value(Tag::BITS_STORED, 8u16);
+        ds.insert_value(Tag::HIGH_BIT, 7u16);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 0u16);
+        ds.insert_str(Tag::WINDOW_CENTER, Vr::Ds, "128");
+        ds.insert_str(Tag::WINDOW_WIDTH, Vr::Ds, "256");
+        ds.insert_str(Tag::NUMBER_OF_FRAMES, Vr::Is, "5");
+        ds.set_transfer_syntax(syntaxes::JPEG_PROCESS_1.clone());
+        {
+            let mut pixel = crate::pixel::PixelData::create_new(&mut ds).unwrap();
+            for frame in 0..5u8 {
+                pixel.add_frame(vec![frame * 50 + 10; 4]).unwrap();
+            }
+        }
+        let mut image = DicomImage::from_dataset(&ds).unwrap();
+        image.set_frame(3);
+        let rendered = image.render_with_info().unwrap();
+        assert_eq!(rendered.info.frame, 3);
+        assert_eq!(rendered.info.frames, 5);
+        assert_eq!((rendered.width(), rendered.height()), (2, 2));
+        let decoded = image.decode_frame(3).unwrap();
+        assert_eq!(decoded.info().frame, 3);
+        assert_eq!(decoded.info().frames, 5);
+        crate::pixel::codec::reset_codec_registry();
+    }
+
+    #[test]
     fn ybr_with_four_samples_is_rejected() {
         // PS3.3 C.7.6.3.1.2: YBR is three-sample. With four samples the frame
         // length check still passes and the chroma reads reinterpret the extra
@@ -8020,6 +8122,19 @@ mod tests {
             )
             .unwrap();
         }
+        let (display_width, display_height) = engine::display_dimensions(info);
+        let source = if (display_width, display_height) != (info.width, info.height) {
+            let bytes = bilinear_bgra32(
+                source.as_bytes(),
+                info.width as usize,
+                info.height as usize,
+                display_width as usize,
+                display_height as usize,
+            );
+            RawImage::new(display_width, display_height, bytes)
+        } else {
+            source
+        };
         let image = if params.transform.changes_pixels() {
             params.transform.apply_to(&source)
         } else {
@@ -8170,6 +8285,48 @@ mod tests {
                         transform.flip_y,
                         transform.pan
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_geometry_matches_the_reference_with_pixel_aspect_ratio() {
+        let scales = [(1.0, 1.0), (1.25, 1.0), (1.0, 0.75), (0.5, 1.5)];
+        for ratio in ["2\\1", "1\\2"] {
+            let mut ds = gray_image(
+                4,
+                3,
+                8,
+                &[0, 20, 40, 60, 80, 100, 120, 140, 160, 180, 200, 220],
+                Some(128.0),
+                Some(256.0),
+            );
+            ds.insert_str(Tag::PIXEL_ASPECT_RATIO, Vr::Is, ratio);
+            let decoded = DecodedFrame::decode(&ds, 0).unwrap();
+            let mut params = RenderParams::from_dataset(&ds, 0).unwrap();
+            for rotation in [0, 90, 180, 270] {
+                for (flip_x, flip_y) in [(false, false), (true, true)] {
+                    for pan in [Point2 { x: 0.0, y: 0.0 }, Point2 { x: 1.0, y: -2.0 }] {
+                        for (first, second) in scales {
+                            params.transform = SpatialTransform {
+                                scale: first,
+                                rotation,
+                                flip_x,
+                                flip_y,
+                                pan,
+                            };
+                            params.scale = second;
+                            let expected =
+                                geometry_reference(decoded.reader(), decoded.info(), &params);
+                            let actual = engine_image(&ds, &params);
+                            assert_eq!(
+                                actual.as_bytes(),
+                                expected.as_bytes(),
+                                "PAR {ratio} rotation {rotation} flips {flip_x}/{flip_y} pan {pan:?} scale {first}/{second}"
+                            );
+                        }
+                    }
                 }
             }
         }

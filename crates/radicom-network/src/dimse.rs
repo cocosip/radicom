@@ -763,12 +763,56 @@ fn write_us(out: &mut Vec<u8>, tag: Tag, value: u16) -> Result<()> {
 /// error, as it is for the generic writer under the command set's implicit
 /// ISO-IR 6 (PS3.7 §6.3).
 fn write_text(out: &mut Vec<u8>, tag: Tag, vr: Vr, text: &str) -> Result<()> {
-    if !text.is_ascii() {
-        return Err(NetworkError::protocol(
-            "command set text requires the default character repertoire",
-        ));
+    let value = command_text_value(&tag, vr, text)?;
+    write_command_element(out, tag, vr, value.as_bytes())
+}
+
+/// Canonicalizes and validates a command-set text value exactly as the
+/// generic writer does for the same tag, except that command AE/UI fields are
+/// single-valued (PS3.7 Table E.1-1).
+pub(crate) fn command_text_value<'a>(_tag: &Tag, vr: Vr, text: &'a str) -> Result<&'a str> {
+    match vr {
+        Vr::Ae => {
+            if text.is_empty() {
+                return Ok("");
+            }
+            let value = trim_ae_title(text);
+            if value.is_empty() || value.contains('\\') {
+                return Err(NetworkError::protocol(
+                    "command set AE title is invalid (single-valued 1..=16 printable ASCII)",
+                ));
+            }
+            radicom::validation::validate_single(Vr::Ae, value).map_err(|_| {
+                NetworkError::protocol(
+                    "command set AE title is invalid (single-valued 1..=16 printable ASCII)",
+                )
+            })?;
+            Ok(value)
+        }
+        Vr::Ui => {
+            let value = trim_uid(text);
+            if value.is_empty() {
+                return Ok("");
+            }
+            if value.contains('\\') {
+                return Err(NetworkError::protocol(
+                    "command set UID is invalid (single-valued valid UID)",
+                ));
+            }
+            radicom::validation::validate_single(Vr::Ui, value).map_err(|_| {
+                NetworkError::protocol("command set UID is invalid (single-valued valid UID)")
+            })?;
+            Ok(value)
+        }
+        _ => {
+            if !text.is_ascii() || text.contains('\0') {
+                return Err(NetworkError::protocol(
+                    "command set text requires the default character repertoire",
+                ));
+            }
+            Ok(text)
+        }
     }
-    write_command_element(out, tag, vr, text.as_bytes())
 }
 
 /// Truncates an error comment to the LO length limit of 64 bytes.
@@ -1741,6 +1785,70 @@ mod tests {
                     "{field:?} preset {preset}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn direct_and_generic_command_encoding_share_ae_and_ui_rules() {
+        let mut padded = Command::request(CommandField::CMoveRq, 7);
+        padded.affected_sop_class_uid = Some(" 1.2.840.10008.5.1.4.1.2.2.2\0".into());
+        padded.affected_sop_instance_uid = Some("1.2.3\0".into());
+        padded.move_destination = Some(" DEST ".into());
+        padded.move_originator_ae_title = Some("ORIG\0".into());
+        let direct = direct_bytes(&padded);
+        let generic = crate::message::encode_command(&padded.to_dataset()).unwrap();
+        assert_eq!(direct, generic, "normalized AE/UI bytes match");
+        let back =
+            Command::from_dataset(&crate::message::decode_command(&direct).unwrap()).unwrap();
+        assert_eq!(back.move_destination.as_deref(), Some("DEST"));
+        assert_eq!(back.move_originator_ae_title.as_deref(), Some("ORIG"));
+        assert_eq!(
+            back.affected_sop_class_uid.as_deref(),
+            Some("1.2.840.10008.5.1.4.1.2.2.2")
+        );
+        assert_eq!(back.affected_sop_instance_uid.as_deref(), Some("1.2.3"));
+
+        type CommandMutation = fn(&mut Command);
+        let invalid_cases: Vec<(&str, CommandMutation)> = vec![
+            ("backslash AE", |command| {
+                command.move_destination = Some("A\\B".into())
+            }),
+            ("all-blank AE", |command| {
+                command.move_destination = Some("   ".into())
+            }),
+            ("overlong AE", |command| {
+                command.move_destination = Some("ABCDEFGHIJKLMNOPQ".into())
+            }),
+            ("embedded NUL AE", |command| {
+                command.move_destination = Some("DE\0ST".into())
+            }),
+            ("invalid UID", |command| {
+                command.affected_sop_instance_uid = Some("not-a-uid".into())
+            }),
+            ("multi-valued UID", |command| {
+                command.affected_sop_instance_uid = Some("1.2.3\\1.2.4".into())
+            }),
+        ];
+        for (label, apply) in invalid_cases {
+            let mut command = Command::request(CommandField::CMoveRq, 7);
+            apply(&mut command);
+            let mut out = vec![0xAA, 0xBB];
+            assert!(
+                matches!(
+                    command.encode_into(&mut out),
+                    Err(NetworkError::Protocol(_))
+                ),
+                "{label}: direct encoder must reject the value"
+            );
+            assert_eq!(
+                out,
+                [0xAA, 0xBB],
+                "{label}: failed encode leaves `out` untouched"
+            );
+            assert!(
+                crate::message::encode_command(&command.to_dataset()).is_err(),
+                "{label}: generic encoder must reject the same value"
+            );
         }
     }
 

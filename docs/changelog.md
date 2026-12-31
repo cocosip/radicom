@@ -18,6 +18,12 @@
 - `ServerOptions::convert_wrong_length_to_un` and `ClientOptions::convert_wrong_length_to_un`
   (default `false`) thread the pydicom-compatible wrong-length conversion through every received
   dataset decode path.
+- `ServerOptions::outbound_write_options` and `ClientOptions::outbound_write_options` (default
+  `WriteOptions::default()`) select the core writer policy for every outbound or relayed dataset,
+  including streamed C-STORE; dataset group lengths are still dropped on the wire. A legacy relay can
+  opt into `VrNormalization::Preserve` / `WrongLengthBinary::WriteAsUn`.
+- `message::encode_dataset_with_options` and `message::write_message_streamed_with_options` expose the
+  same per-call writer options to callers outside the server builders.
 - `radicom::model::padding` centralizes DICOM string padding rules (`trim_ae_title`, `trim_uid`,
   `trim_trailing_padding`, `trim_string_padding`) for the reader, writer, validation, JSON/XML and
   network layers.
@@ -50,6 +56,38 @@
 - AE titles are trimmed of insignificant leading/trailing spaces and NULs across dataset values,
   PDU decode/encode, command sets, SCP called-AE comparison, hosting configuration and validation.
   PDU encoding now rejects an over-long or non-printable title instead of silently truncating it.
+- AE is now handled as VM 1-n on validation and writing: every component is trimmed and checked
+  (non-empty, not all-blank, 1..=16 printable ASCII, no backslash) while an entirely empty field stays
+  empty. A non-empty multi-valued UI field rejects empty components. Byte-backed AE/UI values follow
+  the same rules, and a write is refused before any bytes if one fails.
+- Delimiter/charset resets are VR-aware: single-valued `LT`/`ST`/`UT` keep a literal backslash in the
+  same charset segment, multi-valued VRs reset at `\`, and `PN` also resets at `^`/`=`. Private creator
+  text is decoded with the active (or fallback) charset before interning.
+- Render PAR ordering now matches the reference geometry (PAR scales display height before rotation and
+  output scale) in both the fused and reference paths, and encapsulated multi-frame rendering preserves
+  the requested source frame index and total frame count in `ImageInfo`.
+- SR TABLE cells are validated (row/column numbers in range, `SelectorAttributeVR` CS and legal,
+  matching non-empty selector value) and referenced frame/segment numbers are 1-based on read and
+  validation.
+- Legacy DICOMDIRs that stored a Key Object Selection Document under an `SR DOCUMENT` leaf still match
+  when the same instance is restaged as `KEY OBJECT DOC` (matching SOP Class UID).
+- A malformed request AE title no longer blocks encoding an A-ASSOCIATE-AC: reserved AC AE fields echo a
+  valid title and otherwise write 16 spaces. Role-selection/extended-negotiation UIDs trim trailing
+  space/NUL padding.
+- Direct command encoding shares the dataset writer's AE/UI canonicalization and single-value rules.
+  An incoming N-EVENT-REPORT on the SCU side is checked against the accepted presentation context and
+  the peer's SCP role (including rejecting the Verification context).
+- Anonymization validates retained/shifted stored DT with the single-value stored rule, so a DT range is
+  not mistaken for a UTC offset.
+- Writer measurement now caches materialized string encodings (normalized AE/UI, non-ASCII charset text)
+  while pure-ASCII values stay borrowed zero-copy; string padding trimming reuses the decoded allocation,
+  SR numeric reads parse one text buffer, validation avoids per-group/per-component vectors, the
+  `inherit_private_creator` reader no longer clones its table per Item, and `BitReversedBuffer` caches
+  its byte-reversed view.
+- Native XML `<InlineBinary>` streams lazy buffers in 3-byte-aligned 12 KiB ranges instead of
+  materializing the whole value; byte-backed text and numeric rendering avoid extra temporary strings.
+- `send_c_store_batch` streams each non-transcoded queued instance through the bounded framer instead of
+  materializing a whole-instance payload; encapsulated transcodes avoid an unused whole-dataset clone.
 
 ### Fixed
 
@@ -67,6 +105,9 @@
   without `DICM` no longer fail with "bad meta VR" or "cannot determine the transfer syntax".
 - Odd-length fragments combined with a non-empty Basic Offset Table no longer fail frame lookup
   with "offset table entry is not even"; the written BOT matches the padded fragment stream.
+- Parsed Basic Offset Tables written against declared wire lengths are translated to the padded item
+  starts used by frame extraction and by the writer; direct setters and mutations keep the padded
+  coordinates and clear the declared-content sidecar.
 - Preserve an empty Basic Offset Table when appending frames. Avoid caching every intermediate
   pixel buffer and reuse fragment offsets for multi-frame reads.
 - Write native Pixel Data as OW when decompressing to Implicit VR Little Endian. Apply GE private

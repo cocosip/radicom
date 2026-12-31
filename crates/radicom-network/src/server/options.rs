@@ -31,6 +31,12 @@ pub struct ServerOptions {
     /// transfer syntaxes fo-dicom supports by default.
     pub supported_transfer_syntaxes: Vec<String>,
     /// Whether offered order or this server's order wins during negotiation.
+    ///
+    /// The default [`SyntaxPriority::Offered`](crate::association::SyntaxPriority::Offered)
+    /// takes the peer's offered order, so a peer offering Deflated Explicit VR
+    /// Little Endian first negotiates it. With `Preferred`, the default
+    /// `supported_transfer_syntaxes` order wins (uncompressed syntaxes first,
+    /// deflated last).
     pub syntax_priority: crate::association::SyntaxPriority,
     /// How long to wait for the peer's A-ASSOCIATE-RQ.
     pub association_timeout: Duration,
@@ -70,6 +76,15 @@ pub struct ServerOptions {
     /// (pydicom's `convert_wrong_length_to_UN`). Default `false`: such a value
     /// keeps its VR and fails when a strict writer tries to re-encode it.
     pub convert_wrong_length_to_un: bool,
+    /// Core writer options for datasets this endpoint sends or relays.
+    ///
+    /// The default is [`radicom::io::writer::WriteOptions::default()`] (strict
+    /// VR normalization and fixed-width length checks). A relay that forwards
+    /// legacy data parsed leniently can set
+    /// `vr_normalization: VrNormalization::Preserve` and/or
+    /// `wrong_length_binary: WrongLengthBinary::WriteAsUn`; dataset group
+    /// lengths are always dropped on the wire regardless of this value.
+    pub outbound_write_options: radicom::io::writer::WriteOptions,
     /// How long an SCP-issued request waits for the peer's response (H2/M8).
     ///
     /// Applies to reverse C-STORE sub-operations and to N-EVENT-REPORT requests
@@ -195,6 +210,7 @@ impl Default for ServerOptions {
             ignore_unsupported_syntax_change: false,
             fallback_encoding: None,
             convert_wrong_length_to_un: false,
+            outbound_write_options: radicom::io::writer::WriteOptions::default(),
             request_timeout: None,
             progress_timeout: Some(Duration::from_secs(60)),
             write_timeout: Some(Duration::from_secs(60)),
@@ -290,6 +306,14 @@ pub struct ClientOptions {
     /// whole multiple of its VR unit as `UN`, preserving its raw bytes
     /// (pydicom's `convert_wrong_length_to_UN`). Default `false`.
     pub convert_wrong_length_to_un: bool,
+    /// Core writer options for datasets this SCU sends or relays.
+    ///
+    /// The default is [`radicom::io::writer::WriteOptions::default()`] (strict
+    /// VR normalization and fixed-width length checks). Relaying legacy data
+    /// parsed leniently can set `vr_normalization: VrNormalization::Preserve`
+    /// and/or `wrong_length_binary: WrongLengthBinary::WriteAsUn`; dataset group
+    /// lengths are always dropped on the wire regardless of this value.
+    pub outbound_write_options: radicom::io::writer::WriteOptions,
     /// Temporary-file spool for incoming reverse C-STORE instances (C-GET).
     ///
     /// The received instance is staged to `dir` (OS temp when `None`) and parsed
@@ -339,6 +363,7 @@ impl Default for ClientOptions {
             ignore_unsupported_syntax_change: false,
             fallback_encoding: None,
             convert_wrong_length_to_un: false,
+            outbound_write_options: radicom::io::writer::WriteOptions::default(),
             reverse_spool: Some(crate::assembler::SpoolConfig::default()),
             common_extended: Vec::new(),
             role_selections: Vec::new(),

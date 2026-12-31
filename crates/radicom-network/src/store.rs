@@ -367,6 +367,14 @@ fn body_decode_error(error: radicom::Error) -> NetworkError {
         {
             NetworkError::Io(io_error)
         }
+        radicom::Error::File(radicom::error::FileError::Io { kind, message })
+            if !matches!(
+                kind,
+                std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof
+            ) =>
+        {
+            NetworkError::Io(std::io::Error::new(kind, message))
+        }
         error => NetworkError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             error.to_string(),
@@ -1434,6 +1442,17 @@ mod tests {
                 NetworkError::Io(io_error) => assert_eq!(io_error.kind(), kind),
                 other => panic!("expected the preserved Io error for {kind:?}, got {other:?}"),
             }
+            let error = body_decode_error(radicom::Error::File(radicom::error::FileError::Io {
+                kind,
+                message: "file io".into(),
+            }));
+            match error {
+                NetworkError::Io(io_error) => {
+                    assert_eq!(io_error.kind(), kind);
+                    assert!(io_error.to_string().contains("file io"));
+                }
+                other => panic!("expected the preserved FileError::Io for {kind:?}, got {other:?}"),
+            }
         }
         for error in [
             radicom::Error::Io(std::io::Error::new(
@@ -1448,6 +1467,10 @@ mod tests {
             radicom::Error::Reader(radicom::error::ReaderError::Eof {
                 position: 1,
                 needed: 4,
+            }),
+            radicom::Error::File(radicom::error::FileError::Io {
+                kind: std::io::ErrorKind::InvalidData,
+                message: "malformed file".into(),
             }),
         ] {
             match body_decode_error(error) {

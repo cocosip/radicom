@@ -407,7 +407,7 @@ impl Anonymizer {
                 .try_get_str(Tag::VERIFICATION_DATE_TIME)
                 .and_then(|dt| {
                     if self.options.contains(AnonOption::RetainLongFullDates) {
-                        crate::validation::validate_single(Vr::Dt, &dt).ok()?;
+                        crate::validation::validate_stored_temporal(Vr::Dt, &dt).ok()?;
                         Some(dt)
                     } else if self.options.contains(AnonOption::RetainLongModifDates) {
                         shift_dt(&dt)
@@ -707,7 +707,7 @@ fn shift_modified_date_time(dataset: &Dataset, tag: &Tag, vr: Vr) -> Option<Stri
 /// Shift local wall time while retaining DT precision and the UTC offset.
 fn shift_dt(text: &str) -> Option<String> {
     let text = text.trim();
-    crate::validation::validate_single(Vr::Dt, text).ok()?;
+    crate::validation::validate_stored_temporal(Vr::Dt, text).ok()?;
     let (year, month, day) = parse_ymd(text.get(..8)?)?;
     let rest = &text[8..];
     let (time, offset) = rest.split_at(rest.find(['+', '-']).unwrap_or(rest.len()));
@@ -1769,6 +1769,42 @@ mod tests {
         plain.insert_str(Tag::STUDY_DATE, Vr::Da, "20240101");
         Anonymizer::basic().anonymize_in_place(&mut plain).unwrap();
         assert_eq!(plain.try_get_str(Tag::STUDY_DATE).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn stored_dt_ranges_are_not_treated_as_utc_offsets() {
+        let range = "20240101120000-20240102120000";
+        let options =
+            AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::RetainLongModifDates);
+        let mut ds = Dataset::new();
+        ds.insert_str(Tag::ACQUISITION_DATE_TIME, Vr::Dt, range);
+        Anonymizer::with_profile(SecurityProfile::basic(), options)
+            .anonymize_in_place(&mut ds)
+            .unwrap();
+        assert_eq!(
+            ds.get_str(Tag::ACQUISITION_DATE_TIME).unwrap(),
+            "19000101000000",
+            "an invalid stored DT falls back to the dummy value"
+        );
+
+        let full = AnonOptions::BASIC_PROFILE | AnonOptions::bit(AnonOption::RetainLongFullDates);
+        let mut sr = Dataset::new();
+        sr.insert_str(Tag::MODALITY, Vr::Cs, "SR");
+        let mut observer = Dataset::new();
+        observer.insert_str(Tag::VERIFICATION_DATE_TIME, Vr::Dt, range);
+        sr.insert_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE)
+            .push(observer);
+        Anonymizer::with_profile(SecurityProfile::basic(), full)
+            .anonymize_in_place(&mut sr)
+            .unwrap();
+        let observer = &sr
+            .try_get_sequence(Tag::VERIFYING_OBSERVER_SEQUENCE)
+            .unwrap()
+            .items()[0];
+        assert_eq!(
+            observer.get_str(Tag::VERIFICATION_DATE_TIME).unwrap(),
+            "19000101000000"
+        );
     }
 
     /// Days since 1-1-1 in the proleptic Gregorian calendar; independent of the

@@ -479,14 +479,14 @@ macro_rules! pixel_read_methods {
                 let data_start = item_start + 8;
                 let declared_size = item_end.saturating_sub(data_start);
                 let fragment = &fragments[position];
-                let stored_size = layout
+                let content_size = layout
                     .exposed_size(position)
                     .unwrap_or_else(|| fragment.size());
                 let whole = end >= item_end;
                 let take = if whole {
-                    declared_size.min(stored_size)
+                    declared_size.min(content_size)
                 } else {
-                    end.saturating_sub(data_start).min(stored_size)
+                    end.saturating_sub(data_start).min(content_size)
                 };
                 if take == 0 {
                     if !whole {
@@ -494,7 +494,10 @@ macro_rules! pixel_read_methods {
                     }
                     continue;
                 }
-                if take == stored_size {
+                let buffer_size = layout
+                    .stored_size(position)
+                    .unwrap_or_else(|| fragment.size());
+                if take == buffer_size {
                     parts.push(fragment.clone());
                 } else {
                     parts.push(Arc::new(RangeBuffer::new(fragment.clone(), 0, take)));
@@ -2288,6 +2291,83 @@ mod tests {
             pd.get_frame(0).unwrap().data().unwrap().as_ref(),
             &[1, 2, 3, 0]
         );
+        assert_eq!(
+            pd.get_frame(1).unwrap().data().unwrap().as_ref(),
+            &[4, 5, 6, 7, 8, 9]
+        );
+    }
+
+    #[test]
+    fn mutating_odd_fragments_keeps_the_offset_table_aligned() {
+        use crate::io::dataset_builder::parse_dataset_bytes;
+        use crate::io::writer::{DicomWriter, WriteOptions};
+
+        let fixture = || {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&0x0028u16.to_le_bytes());
+            bytes.extend_from_slice(&0x0008u16.to_le_bytes());
+            bytes.extend_from_slice(b"IS");
+            bytes.extend_from_slice(&2u16.to_le_bytes());
+            bytes.extend_from_slice(b"2 ");
+            bytes.extend_from_slice(&0x7FE0u16.to_le_bytes());
+            bytes.extend_from_slice(&0x0010u16.to_le_bytes());
+            bytes.extend_from_slice(b"OB");
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            bytes.extend_from_slice(&0xE000u16.to_le_bytes());
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&11u32.to_le_bytes());
+            for fragment in [&[1u8, 2, 3][..], &[4u8, 5, 6, 7][..], &[8u8, 9][..]] {
+                bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+                bytes.extend_from_slice(&0xE000u16.to_le_bytes());
+                bytes.extend_from_slice(&(fragment.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(fragment);
+            }
+            bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            bytes.extend_from_slice(&0xE0DDu16.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+            parse_dataset_bytes(&bytes, &syntax).unwrap()
+        };
+
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let mut ds = fixture();
+        let Some(DicomItem::Fragments(mut f)) = ds.remove(&PIXEL_DATA) else {
+            panic!("fragments");
+        };
+        assert_eq!(
+            f.offset_table(),
+            &[0, 12],
+            "parsed offsets use padded items"
+        );
+        f.push_fragment(Arc::new(MemoryBuffer::from(vec![9u8, 10])));
+        assert_eq!(f.offset_table(), &[0, 12, 34]);
+        ds.insert_or_update(DicomItem::Fragments(f));
+        let pd = PixelDataRef::from_dataset(&ds).unwrap();
+        assert_eq!(
+            pd.get_frame(1).unwrap().data().unwrap().as_ref(),
+            &[4, 5, 6, 7, 8, 9]
+        );
+        let mut out = Vec::new();
+        DicomWriter::new(WriteOptions::default())
+            .write_dataset(&ds, &syntax, &mut out)
+            .unwrap();
+        let back = parse_dataset_bytes(&out, &syntax).unwrap();
+        let pd = PixelDataRef::from_dataset(&back).unwrap();
+        assert_eq!(
+            pd.get_frame(1).unwrap().data().unwrap().as_ref(),
+            &[4, 5, 6, 7, 8, 9]
+        );
+
+        let mut ds = fixture();
+        let Some(DicomItem::Fragments(mut f)) = ds.remove(&PIXEL_DATA) else {
+            panic!("fragments");
+        };
+        f.set_offset_table(vec![0, 12]);
+        ds.insert_or_update(DicomItem::Fragments(f));
+        let pd = PixelDataRef::from_dataset(&ds).unwrap();
         assert_eq!(
             pd.get_frame(1).unwrap().data().unwrap().as_ref(),
             &[4, 5, 6, 7, 8, 9]

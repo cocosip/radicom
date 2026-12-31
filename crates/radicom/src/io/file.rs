@@ -603,7 +603,7 @@ impl DicomFile {
         let normalized = DicomElement::new_bytes(
             Tag::PIXEL_DATA,
             element.vr(),
-            Arc::new(BitReversedBuffer(buffer.clone())),
+            Arc::new(BitReversedBuffer::new(buffer.clone())),
         );
         self.dataset.try_insert_or_update(normalized)?;
         self.invalidate_received_spool();
@@ -653,7 +653,7 @@ impl DicomFile {
             let mut window = (&mut *reader).take(limit.saturating_add(1));
             window
                 .read_to_end(&mut head)
-                .map_err(|e| Error::File(FileError::Other(format!("read: {e}"))))?;
+                .map_err(|e| io_context_err("read", e))?;
         }
         if head.len() as u64 <= limit {
             let mut file = Self::parse_raw(&head, options)?;
@@ -665,7 +665,7 @@ impl DicomFile {
         // guard and deletes it. Only a successful parse transfers it into the
         // returned file's `backing` field.
         let spill = crate::model::buffer::TempFileSpill::from_temp_file(path.clone(), len)
-            .map_err(|e| Error::File(FileError::Other(format!("spool: {e}"))))?;
+            .map_err(|e| io_context_err("spool", e))?;
         let mut file = Self::open_with_options(&path, options)?;
         // a stream has no path of its own: the spool is an implementation detail
         file.source = None;
@@ -824,7 +824,7 @@ impl DicomFile {
                 counted
                     .inner
                     .write_all(&[0])
-                    .map_err(|e| Error::File(FileError::Other(format!("write: {e}"))))?;
+                    .map_err(|e| io_context_err("write", e))?;
             }
         } else {
             DicomWriter::new(options.clone()).write_dataset(&self.dataset, &syntax, out)?;
@@ -847,7 +847,7 @@ impl DicomFile {
         }
         out.write_all(&self.preamble)
             .and_then(|()| out.write_all(b"DICM"))
-            .map_err(|e| Error::File(FileError::Other(format!("write: {e}"))))?;
+            .map_err(|e| io_context_err("write", e))?;
         let meta = self.refreshed_meta()?;
         // PS3.10 Table 7.1-1: (0002,0000) File Meta Information Group Length is
         // Type 1 (required), so always recalculate it for the meta group whatever
@@ -1046,6 +1046,7 @@ fn parse_windowed_body(
         partial_on_eof,
         convert_wrong_length_to_un: options.convert_wrong_length_to_un,
         inherit_private_creator: options.inherit_private_creator,
+        fallback_encoding: options.fallback_encoding,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
@@ -1155,6 +1156,7 @@ fn parse_slice_with_window(
         partial_on_eof,
         convert_wrong_length_to_un: options.convert_wrong_length_to_un,
         inherit_private_creator: options.inherit_private_creator,
+        fallback_encoding: options.fallback_encoding,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
@@ -1708,7 +1710,7 @@ fn spool_stream<R: Read>(
 ) -> Result<(PathBuf, u64), Error> {
     let dir = temp_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
     let (path, mut file) = crate::io::temp::create_unique_file(&dir, "radicom-stream", "tmp")
-        .map_err(|e| Error::File(FileError::Other(format!("spool create: {e}"))))?;
+        .map_err(|e| io_context_err("spool create", e))?;
     let result = (|| -> Result<u64, Error> {
         file.write_all(head).map_err(spool_err)?;
         let mut len = head.len() as u64;
@@ -1735,14 +1737,21 @@ fn spool_stream<R: Read>(
 
 /// Maps a stream/copy failure while spooling (M2).
 fn spool_err(e: std::io::Error) -> Error {
-    Error::File(FileError::Other(format!("spool: {e}")))
+    io_context_err("spool", e)
+}
+
+fn io_context_err(context: &str, e: std::io::Error) -> Error {
+    Error::File(FileError::Io {
+        kind: e.kind(),
+        message: format!("{context}: {e}"),
+    })
 }
 
 fn file_err(path: &Path, action: &str, e: std::io::Error) -> Error {
-    Error::File(FileError::Other(format!(
-        "{action} {}: {e}",
-        path.display()
-    )))
+    Error::File(FileError::Io {
+        kind: e.kind(),
+        message: format!("{action} {}: {e}", path.display()),
+    })
 }
 
 fn attach(e: Error, path: &Path) -> Error {

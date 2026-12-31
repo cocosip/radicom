@@ -269,17 +269,12 @@ pub(crate) fn load_overlays(
 
 /// The output dimensions after transform and scale.
 pub fn display_size(info: &ImageInfo, params: &RenderParams) -> Result<(u32, u32), Error> {
+    let (display_width, display_height) = display_dimensions(info);
     let angle = params.transform.rotation.rem_euclid(360);
-    // Pixel Aspect Ratio is the vertical/horizontal pixel size ratio; correct
-    // the displayed height before rotation (PS3.3 C.7.6.3.1.7).
-    let display_height = match info.pixel_aspect_ratio {
-        Some(ratio) if valid_scale(ratio) => scaled_dimension(info.height, ratio),
-        _ => info.height,
-    };
     let (mut width, mut height) = if matches!(angle, 90 | 270) {
-        (display_height, info.width)
+        (display_height, display_width)
     } else {
-        (info.width, display_height)
+        (display_width, display_height)
     };
     width = scaled_dimension(width, params.transform.scale);
     height = scaled_dimension(height, params.transform.scale);
@@ -289,6 +284,19 @@ pub fn display_size(info: &ImageInfo, params: &RenderParams) -> Result<(u32, u32
         return Err(unsupported("the render output has zero width or height"));
     }
     Ok((width, height))
+}
+
+/// The pre-transform display dimensions after Pixel Aspect Ratio correction.
+///
+/// PS3.3 C.7.6.3.1.7 makes the ratio vertical/horizontal pixel size, so it
+/// scales the displayed height before rotation, transform scale and render
+/// scale.
+pub(super) fn display_dimensions(info: &ImageInfo) -> (u32, u32) {
+    let height = match info.pixel_aspect_ratio {
+        Some(ratio) if valid_scale(ratio) => scaled_dimension(info.height, ratio),
+        _ => info.height,
+    };
+    (info.width, height)
 }
 
 /// The effective metadata and whole-frame layout a render is about to use.

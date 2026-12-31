@@ -190,6 +190,8 @@ pub struct Association {
     fallback_encoding: Option<&'static str>,
     /// Reinterpret wrong-length fixed-width binary values as UN on receive.
     convert_wrong_length_to_un: bool,
+    /// Core writer options for outbound datasets and relayed responses.
+    outbound_write_options: radicom::io::writer::WriteOptions,
     max_materialized_length: u64,
     /// Reports this association's connection open/close to the client metrics.
     _connection: crate::observability::ConnectionGuard,
@@ -552,6 +554,7 @@ impl Association {
             ignore_unsupported_syntax_change: options.ignore_unsupported_syntax_change,
             fallback_encoding: options.fallback_encoding,
             convert_wrong_length_to_un: options.convert_wrong_length_to_un,
+            outbound_write_options: options.outbound_write_options,
             max_materialized_length: options
                 .reverse_spool
                 .as_ref()
@@ -778,9 +781,13 @@ impl Association {
     ) -> Result<()> {
         let command_bytes = bytes::Bytes::from(crate::message::encode_command_set(command)?);
         let payload = match dataset {
-            Some(dataset) => Some(bytes::Bytes::from(crate::message::encode_dataset(
-                dataset, syntax,
-            )?)),
+            Some(dataset) => Some(bytes::Bytes::from(
+                crate::message::encode_dataset_with_options(
+                    dataset,
+                    syntax,
+                    &self.outbound_write_options,
+                )?,
+            )),
             None => None,
         };
         let pdus = self
@@ -804,11 +811,11 @@ impl Association {
                 if command.field != CommandField::NEventReportRq {
                     return Ok(false);
                 }
-                if self.contexts.by_id(unit.context_id).is_none() {
-                    return Err(NetworkError::protocol(
-                        "N-EVENT-REPORT on an unaccepted presentation context",
-                    ));
-                }
+                // PS3.7 §10.1 / association role rules: the request must match
+                // its accepted context and the peer's SCP role, and a DIMSE-N
+                // request cannot use the Verification context.
+                self.contexts
+                    .validate_request(unit.context_id, &command, false)?;
                 if command.no_dataset {
                     self.answer_event_report(unit.context_id, &command, None)
                         .await?;
@@ -1428,7 +1435,13 @@ impl Association {
         let syntax = transfer_syntax_of(transfer_syntax)?;
         let command = bytes::Bytes::from(command_bytes(command)?);
         let dataset = dataset
-            .map(|dataset| crate::message::encode_dataset(dataset, &syntax))
+            .map(|dataset| {
+                crate::message::encode_dataset_with_options(
+                    dataset,
+                    &syntax,
+                    &self.outbound_write_options,
+                )
+            })
             .transpose()?
             .map(bytes::Bytes::from);
         let pdus = self
@@ -1722,8 +1735,11 @@ impl Association {
             let transcoder = transcoder_for(&mut self.transcoder_cache, &source, &target);
             match transcoder.transcode_dataset(dataset) {
                 Ok(transcoded) => {
-                    let payload =
-                        bytes::Bytes::from(crate::message::encode_dataset(&transcoded, &target)?);
+                    let payload = bytes::Bytes::from(crate::message::encode_dataset_with_options(
+                        &transcoded,
+                        &target,
+                        &self.outbound_write_options,
+                    )?);
                     let pdus = self.splitter.split_message_bytes(
                         context_id,
                         command_bytes,
@@ -1750,7 +1766,7 @@ impl Association {
         };
         let max_pdu = self.splitter.max_pdu();
         let max_pdvs = self.splitter.max_pdvs_per_pdu();
-        crate::message::write_message_streamed(
+        crate::message::write_message_streamed_with_options(
             &mut self.stream,
             context_id,
             command_bytes,
@@ -1760,6 +1776,7 @@ impl Association {
             max_pdvs,
             self.splitter.max_command_pdv(),
             self.splitter.max_data_pdv(),
+            self.outbound_write_options.clone(),
         )
         .await?;
         self.finish_c_store(
@@ -1835,8 +1852,11 @@ impl Association {
             let transcoder = transcoder_for(&mut self.transcoder_cache, &source, &target);
             match transcoder.transcode_dataset(dataset) {
                 Ok(transcoded) => {
-                    let payload =
-                        bytes::Bytes::from(crate::message::encode_dataset(&transcoded, &target)?);
+                    let payload = bytes::Bytes::from(crate::message::encode_dataset_with_options(
+                        &transcoded,
+                        &target,
+                        &self.outbound_write_options,
+                    )?);
                     let pdus = self.splitter.split_message_bytes(
                         context_id,
                         command_bytes,
@@ -1854,7 +1874,7 @@ impl Association {
                 }
             }
         };
-        crate::message::write_message_streamed(
+        crate::message::write_message_streamed_with_options(
             &mut self.stream,
             context_id,
             command_bytes,
@@ -1864,6 +1884,7 @@ impl Association {
             self.splitter.max_pdvs_per_pdu(),
             self.splitter.max_command_pdv(),
             self.splitter.max_data_pdv(),
+            self.outbound_write_options.clone(),
         )
         .await?;
         Ok((message_id, context_id))
@@ -1985,32 +2006,68 @@ impl Association {
                         self.plan_c_store(files[next], None, None)?;
                     let dataset = &files[next].dataset;
                     let source = dataset.transfer_syntax();
-                    let payload = if source.uid() == target.uid() {
-                        bytes::Bytes::from(crate::message::encode_dataset(dataset, &target)?)
+                    if source.uid() == target.uid() {
+                        // Stream each item through the same bounded framer as
+                        // the single-request path instead of materializing the
+                        // whole instance in a Bytes buffer.
+                        crate::message::write_message_streamed_with_options(
+                            &mut self.stream,
+                            context_id,
+                            command,
+                            dataset.clone(),
+                            target,
+                            self.splitter.max_pdu(),
+                            self.splitter.max_pdvs_per_pdu(),
+                            self.splitter.max_command_pdv(),
+                            self.splitter.max_data_pdv(),
+                            self.outbound_write_options.clone(),
+                        )
+                        .await?;
                     } else {
                         let transcoder =
                             transcoder_for(&mut self.transcoder_cache, &source, &target);
-                        match transcoder.transcode_dataset(dataset) {
-                            Ok(transcoded) => bytes::Bytes::from(crate::message::encode_dataset(
-                                &transcoded,
-                                &target,
-                            )?),
+                        let payload = match transcoder.transcode_dataset(dataset) {
+                            Ok(transcoded) => {
+                                bytes::Bytes::from(crate::message::encode_dataset_with_options(
+                                    &transcoded,
+                                    &target,
+                                    &self.outbound_write_options,
+                                )?)
+                            }
                             // L3: as-is in the instance's own syntax
-                            Err(_) if self.ignore_unsupported_syntax_change => bytes::Bytes::from(
-                                crate::message::encode_dataset(dataset, &source)?,
-                            ),
+                            Err(_) if self.ignore_unsupported_syntax_change => {
+                                crate::message::write_message_streamed_with_options(
+                                    &mut self.stream,
+                                    context_id,
+                                    command,
+                                    dataset.clone(),
+                                    source,
+                                    self.splitter.max_pdu(),
+                                    self.splitter.max_pdvs_per_pdu(),
+                                    self.splitter.max_command_pdv(),
+                                    self.splitter.max_data_pdv(),
+                                    self.outbound_write_options.clone(),
+                                )
+                                .await?;
+                                inflight.insert(message_id, next);
+                                self.pending.insert(message_id);
+                                next += 1;
+                                continue;
+                            }
                             Err(error) => {
                                 return Err(NetworkError::Io(std::io::Error::new(
                                     std::io::ErrorKind::InvalidData,
                                     error.to_string(),
                                 )))
                             }
-                        }
-                    };
-                    let pdus =
-                        self.splitter
-                            .split_message_bytes(context_id, command, Some(payload))?;
-                    write_pdata_batch(&mut self.stream, pdus).await?;
+                        };
+                        let pdus = self.splitter.split_message_bytes(
+                            context_id,
+                            command,
+                            Some(payload),
+                        )?;
+                        write_pdata_batch(&mut self.stream, pdus).await?;
+                    }
                     inflight.insert(message_id, next);
                     self.pending.insert(message_id);
                     next += 1;
@@ -2154,10 +2211,13 @@ impl Association {
             while next < prepared.len() || !inflight.is_empty() {
                 while next < prepared.len() && inflight.len() < window {
                     let (request, syntax, context_id) = &prepared[next];
-                    let payload = bytes::Bytes::from(crate::message::encode_dataset(
-                        &request.identifier,
-                        syntax,
-                    )?);
+                    let payload = bytes::Bytes::from(
+                        crate::message::encode_dataset_with_options(
+                            &request.identifier,
+                            syntax,
+                            &self.outbound_write_options,
+                        )?,
+                    );
                     let pdus = self.splitter.split_message_bytes(
                         *context_id,
                         bytes::Bytes::from(command_bytes(&request.to_command())?),
@@ -2372,9 +2432,10 @@ impl Association {
 
         let message_id = request.message_id;
         let command = bytes::Bytes::from(command_bytes(&request.to_command())?);
-        let identifier = bytes::Bytes::from(crate::message::encode_dataset(
+        let identifier = bytes::Bytes::from(crate::message::encode_dataset_with_options(
             &request.identifier,
             &syntax,
+            &self.outbound_write_options,
         )?);
         let pdus = self
             .splitter
@@ -2547,9 +2608,10 @@ impl Association {
 
         let message_id = request.message_id;
         let command = bytes::Bytes::from(command_bytes(&request.to_command())?);
-        let identifier = bytes::Bytes::from(crate::message::encode_dataset(
+        let identifier = bytes::Bytes::from(crate::message::encode_dataset_with_options(
             &request.identifier,
             &syntax,
+            &self.outbound_write_options,
         )?);
         let pdus = self
             .splitter
@@ -2698,9 +2760,10 @@ impl Association {
 
         let message_id = request.message_id;
         let command = bytes::Bytes::from(command_bytes(&request.to_command())?);
-        let identifier = bytes::Bytes::from(crate::message::encode_dataset(
+        let identifier = bytes::Bytes::from(crate::message::encode_dataset_with_options(
             &request.identifier,
             &syntax,
+            &self.outbound_write_options,
         )?);
         let pdus = self
             .splitter
@@ -3265,9 +3328,13 @@ impl Association {
         self.contexts.validate_request(context_id, &command, true)?;
         let command_bytes = bytes::Bytes::from(crate::message::encode_command_set(&command)?);
         let payload = match &request.dataset {
-            Some(dataset) => Some(bytes::Bytes::from(crate::message::encode_dataset(
-                dataset, &target,
-            )?)),
+            Some(dataset) => Some(bytes::Bytes::from(
+                crate::message::encode_dataset_with_options(
+                    dataset,
+                    &target,
+                    &self.outbound_write_options,
+                )?,
+            )),
             None => None,
         };
         for pdata in self
@@ -3782,6 +3849,129 @@ mod role_selection_tests {
             association.release().await.unwrap();
             peer.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn event_report_on_verification_context_is_rejected_by_the_scu() {
+        use crate::dimse::{status, Command, CommandField};
+        use crate::pdu::{Associate, PData, Pdv};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let Some(Pdu::AssociateRq(rq)) = read_pdu(&mut stream).await.unwrap() else {
+                panic!("expected an A-ASSOCIATE-RQ");
+            };
+            let mut ac = Associate::new(rq.called_ae.clone(), rq.calling_ae.clone());
+            ac.application_context = rq.application_context.clone();
+            ac.presentation_contexts = rq
+                .presentation_contexts
+                .iter()
+                .map(|pc| {
+                    let mut accepted = pc.clone();
+                    accepted.transfer_syntaxes.truncate(1);
+                    accepted.result = 0;
+                    accepted
+                })
+                .collect();
+            ac.user_information = rq.user_information.clone();
+            write_pdu(&mut stream, &Pdu::AssociateAc(ac)).await.unwrap();
+
+            let Some(Pdu::PData(pdata)) = read_pdu(&mut stream).await.unwrap() else {
+                panic!("expected the C-ECHO request");
+            };
+            let echo_pdv = pdata
+                .pdvs
+                .into_iter()
+                .find(|pdv| pdv.is_command)
+                .expect("C-ECHO command PDV");
+            let echo =
+                Command::from_dataset(&crate::message::decode_command(&echo_pdv.data).unwrap())
+                    .unwrap();
+
+            let mut event = Command::request(CommandField::NEventReportRq, 42);
+            event.affected_sop_class_uid = Some(sop_class::VERIFICATION.into());
+            event.affected_sop_instance_uid = Some("1.2.3.4".into());
+            event.event_type_id = Some(1);
+            event.no_dataset = true;
+            let bytes = crate::message::encode_command_set(&event).unwrap();
+            write_pdu(
+                &mut stream,
+                &Pdu::PData(PData {
+                    pdvs: vec![Pdv {
+                        context_id: 1,
+                        is_command: true,
+                        is_last: true,
+                        data: bytes.into(),
+                    }],
+                }),
+            )
+            .await
+            .unwrap();
+
+            let event_response =
+                tokio::time::timeout(Duration::from_millis(200), read_pdu(&mut stream))
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+                    .flatten()
+                    .and_then(|pdu| match pdu {
+                        Pdu::PData(pdata) => pdata
+                            .pdvs
+                            .into_iter()
+                            .find(|pdv| pdv.is_command)
+                            .and_then(|pdv| crate::message::decode_command(&pdv.data).ok())
+                            .and_then(|ds| Command::from_dataset(&ds).ok()),
+                        _ => None,
+                    })
+                    .filter(|response| response.field == CommandField::NEventReportRsp);
+
+            let mut echo_response = Command::response(&echo, status::SUCCESS).unwrap();
+            echo_response.no_dataset = true;
+            let bytes = crate::message::encode_command_set(&echo_response).unwrap();
+            let _ = write_pdu(
+                &mut stream,
+                &Pdu::PData(PData {
+                    pdvs: vec![Pdv {
+                        context_id: 1,
+                        is_command: true,
+                        is_last: true,
+                        data: bytes.into(),
+                    }],
+                }),
+            )
+            .await;
+            event_response
+        });
+
+        let mut association = Association::open(
+            addr,
+            "SCU",
+            "SCP",
+            vec![verification_context()],
+            ClientOptions::default(),
+        )
+        .await
+        .unwrap();
+        let echo = tokio::time::timeout(
+            Duration::from_secs(3),
+            association.send_c_echo(sop_class::VERIFICATION),
+        )
+        .await
+        .expect("the C-ECHO exchange completes");
+        assert!(
+            echo.is_err(),
+            "an N-EVENT-REPORT on the Verification context must be a protocol error"
+        );
+        let event_response = tokio::time::timeout(Duration::from_secs(3), peer)
+            .await
+            .expect("peer completes")
+            .unwrap();
+        assert!(
+            event_response.is_none(),
+            "no N-EVENT-REPORT response may be sent for the invalid context"
+        );
     }
 }
 

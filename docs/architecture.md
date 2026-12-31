@@ -213,6 +213,14 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   `encode_multi_charset_with` apply the strict repertoire instead.
 - An unrecognized term falls back to `windows-1252` (never fails to decode); `is_known_charset`
   exposes the detection so a caller can report the fallback.
+- Delimiter resets are VR-aware (PS3.5 §6.1.2.5.3): only multi-valued VRs reset to Value 1 at `\`;
+  single-valued `LT`/`ST`/`UT` treat a backslash as literal text in the same charset segment, and
+  `PN` also resets at `^` and `=`. Reader and writer share the rule through
+  `decode_multi_charset_for_vr` / `encode_multi_charset_declared_for_vr`.
+- Private Creator text is decoded with the active `SpecificCharacterSet` (or the configured fallback
+  encoding) and has its trailing padding trimmed before interning, so a legacy creator encoded in a
+  declared non-default repertoire keeps its identity; validation and writing still require the stored
+  creator value to be in the Default Character Repertoire (PS3.5 §7.8.1).
 
 ---
 
@@ -236,6 +244,10 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   odd length of the entire field including delimiters and only on the final UID. UC allows ESC
   (ISO 2022 escapes) and rejects every other C0 control, including TAB, and DEL.
   Control characters below 0x20 (except the allowed escapes) and DEL (0x7F) are rejected in text VRs.
+  AE is VM 1-n: every `\`-separated component has its surrounding spaces/NULs trimmed, must be
+  non-empty and not all-blank, at most 16 printable Default Character Repertoire bytes, and contain no
+  backslash. An entirely empty AE field is the only empty form accepted. A non-empty multi-valued UI
+  field requires every component to be a valid UID (no empty component).
 - DA, TM and DT **ranges must be ordered**: `20240307-20240305` and `120000-090000` are validation
   errors. DA (always full precision), complete (`HHMMSS`) TM and complete DT components are ordered;
   components of different precision are not comparable (`0900` may mean `09:00:xx`) and are accepted.
@@ -283,6 +295,9 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   the error. The fallible form is the only form.
 - `as_slice()` is the zero-copy fast path for a value that is already contiguous in memory, and returns
   `None` otherwise. `copy_to()` keeps its signature and streams a value out without materialising it.
+- Underlying filesystem failures surface as `FileError::Io { kind, message }`, preserving the original
+  `std::io::ErrorKind` so callers and the network layer can distinguish a resource failure (disk full,
+  permission, `FileTooLarge`) from malformed DICOM data (`FileError::InvalidFormat`/`Other`).
 - **`FileWindow` is a region on disk, not loaded content.** Any path that promises not to read large
   values must not call `data()`. A failed read from a `FileWindow` or a `StreamWindow` (the temp-file
   spill) returns a real `io::Error` instead of panicking; the `StreamWindow` spill error is sticky,
@@ -312,7 +327,10 @@ With the default, the VR stays typed and validation/serialization report the mal
 
 T1 and T2 also apply to the file-meta scanner and the bare-dataset probe. A group-0002 element with
 blank VR bytes (`"  "`, T1) takes its length-field width from the group-0002 dictionary VR; an
-unrecognised VR (T2) is read with the implicit 32-bit length layout. A bare dataset is probed by
+unrecognised VR (T2) is read with the implicit 32-bit length layout. When T1 encounters an unknown
+or private tag with no dictionary VR, the fallback VR is `UN` and the explicit header therefore uses
+the `UN` long form (reserved + 32-bit length); a short-form length with no VR annotation cannot be
+inferred and stays a malformed stream. A bare dataset is probed by
 walking consecutive element headers under the four candidate syntaxes (Implicit/Explicit VR, little
 and big endian) and selecting the candidate whose headers stay consistent longest; ties keep the
 implicit little-endian reading. A legacy 128-byte preamble without the `DICM` magic is probed at
@@ -353,11 +371,15 @@ A fragment sequence's `FFFE,E0DD` item delimiter **must consume its 4-byte lengt
 the `FFFE,E000` item branch does. Breaking out without consuming it desynchronises the stream for every
 remaining element.
 
-An odd-length fragment is exposed padded to even for consumers, but its declared wire length is also
-kept. A Basic Offset Table written against the declared lengths (for example entry `11` after an odd
-3-byte fragment) is matched against the wire layout; frame extraction slices the exposed padded
-buffer back to the declared bytes. On write the odd fragment is padded to even and the Basic Offset
-Table entries are re-based to the padded item offsets, so the written table and fragments agree.
+An odd-length parsed fragment is exposed padded to even for consumers, but its declared wire content
+length is kept in a sidecar. A Basic Offset Table written against the declared wire lengths (for
+example entry `11` after an odd 3-byte fragment) is translated to the padded item starts the
+in-memory/writer layout uses; the padded layout computes each fragment's start from its exposed item
+size while frame extraction slices the exposed buffer back to the declared content length. Installing
+an offset table directly (`set_offset_table`) takes padded coordinates and clears the sidecar; any
+fragment or table mutation clears the sidecar and rebuilds the lazy layout. On write the odd fragment
+is padded to even and the table entries are re-based to the padded item offsets, so the written table,
+wire items and extracted frames agree.
 
 Deflated datasets are decompressed with a hard ceiling of `ReadOptions::max_inflated_bytes`
 (`DEFAULT_MAX_INFLATED_BYTES`, 1 GiB): a small deflate stream can expand enormously, so the reader stops
@@ -404,22 +426,31 @@ in memory where it is and adopt a spooled one (deleting it with the instance).
   (`PixelRepresentation` for `US`/`SS`, `BitsAllocated`/encapsulated syntax for `OB`/`OW`). Private
   tags are not normalized, and an unsafe conversion is a typed error. `VrNormalization::Preserve`
   keeps the source VR for legacy byte/semantic round-trips; fixed-width unit checks still apply.
+  Binary normalization additionally requires matching `byte_swap_size`, so an `AT`/word value is never
+  reinterpreted with a different endian-swap unit while being normalized.
 - `WriteOptions::wrong_length_binary` defaults to `WrongLengthBinary::Reject`: a fixed-width binary
   value (`AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`, `OF`, `OL`, `OV`, `OW`) whose
   byte length is not a whole multiple of its VR unit is rejected instead of being zero-padded into a
   different value. `WrongLengthBinary::WriteAsUn` writes the raw bytes under `UN` (even-padded).
   The write and length-measurement paths apply the same check.
-- String padding is normalized on write: AE values have insignificant leading/trailing spaces and
-  NULs trimmed, are limited to 16 printable ASCII bytes (no backslash), and all-blank AE writes as
-  the empty value; UI surrounding spaces/NULs are trimmed, the remaining UID components are
-  validated, and the value is NUL-padded; an embedded NUL in another string VR is rejected. Byte-
-  backed AE/UI values are normalized the same way. The read path accepts one legacy NUL pad on
-  string VRs and trims surrounding spaces/NULs on UI and both ends on AE.
+- String padding is normalized on write: AE is VM 1-n, so each `\`-separated component has
+  insignificant leading/trailing spaces and NULs trimmed, must be non-empty, not all-blank, at most 16
+  printable ASCII bytes and free of backslash; multi-valued AE stays multi-valued, while an entirely
+  empty AE field is written only when it is truly empty. UI has its surrounding spaces/NULs trimmed,
+  every component of a non-empty multi-valued UID validated, and the value NUL-padded; an embedded NUL
+  in another string VR is rejected. Byte-backed AE/UI values are normalized the same way. The read path
+  accepts one legacy NUL pad on string VRs and trims surrounding spaces/NULs on UI and both ends on AE.
+- Native `Pixel Data` with `Bits Allocated <= 8` may carry an odd byte count; the writer pads it to an
+  even word boundary once and declares the padded length. Wider native samples still require a whole
+  VR-unit multiple, and an encapsulated fragment is padded (and its basic offset table re-based) the
+  same way without endian swapping.
 - Every value is measured once per write: the writer walks the dataset into a `Measured` tree
   (`total`/`vl` per element, payload per item) and the write phase consumes it. An enclosing
   sequence therefore never re-measures a nested value, and a lazy (file-window) buffer is sized
   once instead of once per nesting level. Header and body use the same number, so a length that
-  disagrees with its body is structurally impossible.
+  disagrees with its body is structurally impossible. Text whose measurement had to encode it
+  (normalized AE/UI, non-ASCII charset text) is cached in that tree so it is not encoded a second time;
+  pure-ASCII text stays borrowed from the dataset and is emitted zero-copy.
 - A data-set-level `FFFE` item (what the reader's T5 tolerance preserves) is refused on write:
   PS3.5 §7.5 defines those tags only as the Value of an `SQ` and encodes them implicit VR, so
   there is no data-set encoding and emitting one would desynchronize every reader. The caller
@@ -497,6 +528,10 @@ Changing it breaks `radicom-codecs`.
   a stream codec (MPEG-*), an unknown syntax, a single frame, or an embedded overlay — keeps the
   whole-image path. Both paths write the same bytes, including the source's whole per-frame
   functional group sequence.
+- A transcoder never clones the whole dataset merely to start: encapsulated sources are read in place
+  (the per-frame/per-pass helpers clone only the metadata they need) and native sources are cloned
+  once for overlay extraction, so the extra whole-dataset copy that used to precede every transcode is
+  gone.
 - Frame-size math must handle 1-bit packing, YBR 4:2:2 and 4:2:0 chroma subsampling, and multi-frame
   slicing. Single-bit samples pack **continuously** across row boundaries (PS3.5 Annex D), so one frame
   is `ceil(rows * columns * samples / 8)` bytes — not `rows * ceil(columns / 8)`. Multi-frame 1-bit data
@@ -565,6 +600,9 @@ Changing it breaks `radicom-codecs`.
   `WindowSource`) and `RenderedImage { info, image }`. `DicomImage::info` never reads pixels;
   `render_with_info` reports the window/rescale/invert that was actually applied and the decoded frame's
   `ImageInfo` (the same value a sink receives), including the codec-decoded photometric interpretation.
+  For an encapsulated multi-frame source, `render_with_info` and `decode_frame` preserve the requested
+  source frame's index and total frame count in `info.frame`/`info.frames`, even when a per-frame
+  decoder returns the isolated frame as index 0.
 - `DicomImage` also exposes `decode_frame`, `render_region_into` and `save`. Regions are in final
   output coordinates; `ImageLayout.origin` carries the tile position and `row(y)` is region-local.
   The `ImageInfo` a sink receives always describes the source frame; for a region render the
@@ -598,7 +636,9 @@ Changing it breaks `radicom-codecs`.
   `from_histogram` and `from_bit_range` are explicit factories, not part of the dataset chain.
 - `DicomImage::is_grayscale()` is true only for `MONOCHROME1`/`MONOCHROME2`; PALETTE COLOR has one sample
   per pixel but is colour data and returns false. Pixel Aspect Ratio `(0028,0034)` (vertical/horizontal)
-  scales the displayed height before rotation; translation/pan still work in output pixels.
+  scales the displayed height before rotation and before the output scale; translation/pan still work
+  in output pixels. The fused band path and the reference geometry apply the same PAR transform
+  ordering, so they differ only in memory use, not pixels.
 - 1-bit samples are stored values 0/1 and go through the same window/VOI LUT mapping as other monochrome
   data: an explicit window or VOI LUT is honoured (a VOI LUT can map bit 0/1 to arbitrary grey levels),
   while the automatic 0..1 window still produces black and white.
@@ -700,7 +740,8 @@ identical, so command goldens and existing callers are unaffected.
   PDV length is 32-bit.
 - UL items use exact byte lengths, without dataset-style even padding. UID values are not NUL-padded.
 - Protocol Version is a bit field: bit 0 must be set; other bits are ignored. AC AE-title fields are
-  reserved and are not validated against the request.
+  reserved and are not validated against the request; when an AC is encoded, a valid AE title is echoed
+  and a malformed one is written as 16 spaces, so a bad peer title never prevents encoding the AC.
 - An A-ASSOCIATE-RJ body is `reserved (1) + result (1) + source (1) + reason (1)`.
 - Presentation context layout is uniform: `id (1) + reserved (1) + result (1) + reserved (1)`. The RQ
   writes result = 0; only the AC carries a real result. **Writing the result at offset 1 instead of 2
@@ -711,7 +752,8 @@ identical, so command goldens and existing callers are unaffected.
   the C-MOVE push and C-GET reverse-store push use it; a transcoded store still materialises its output,
   which is inherent. Each streamed PDU carries one PDV; the final PDV ("last" bit) is only known at the
   end, so the tail is held back until the writer finishes. A failure mid-stream sends A-ABORT, so the
-  association must be dropped afterwards.
+  association must be dropped afterwards. `send_c_store_batch` streams each non-transcoded queued item
+  through the same framer instead of materializing a whole-instance payload before writing it.
 - An A-ASSOCIATE-AC carries `result` plus **one** transfer syntax per context — mandatory by PS3.8
   Table 9-18 even when the context is rejected, where the value is not significant and is not tested
   by the receiver. It carries no abstract syntax; the client refills it from its RQ by context id. A
@@ -722,7 +764,9 @@ identical, so command goldens and existing callers are unaffected.
 - AE titles in A-ASSOCIATE and command sets trim insignificant leading/trailing spaces and NUL
   padding on read. PDU encoding validates the 1..=16 printable ASCII rule instead of silently
   truncating an over-long title. Command-set UIDs and AE fields are trimmed on decode, so a
-  NUL-padded C-MOVE destination is not rejected as an unknown AE.
+  NUL-padded C-MOVE destination is not rejected as an unknown AE. Role-selection, extended-negotiation
+  and common-extended-negotiation UIDs also trim trailing space/NUL padding, so a padded SOP Class UID
+  does not mis-key its context.
 - User-information sub-items:
   - Role selection (`0x54`): `uid_len (u16) + uid + scu (1) + scp (1)`.
     Roles describe the association requestor; without a selection for a SOP class, the requestor
@@ -761,6 +805,10 @@ identical, so command goldens and existing callers are unaffected.
 - A command set cannot declare a character set (PS3.7 §6.3): its text uses the default repertoire, so a
   non-ASCII Error Comment (for example a localized OS error) is downgraded to `?` and then truncated to the
   64-byte LO limit instead of failing the encoding and aborting the association.
+- Direct command encoding and the generic dataset writer share the same AE/UI rules: a command-set AE
+  or UI value is single-valued (a `\`-separated multi-value or an empty AE component is a protocol
+  error), AE components are trimmed/validated as 1..=16 printable ASCII without backslash, and UIDs are
+  trimmed/validated without spaces or embedded NULs.
 - In the command field, bit 15 marks a response; a response's command field is the request value plus
   `0x8000`.
 - An unrecognised command field must answer Processing Failure or send A-ABORT — **never panic**.
@@ -778,6 +826,11 @@ identical, so command goldens and existing callers are unaffected.
   threaded into every received dataset decode path (C-STORE, C-FIND/C-MOVE/C-GET identifiers,
   N-services and reverse C-STORE). With it enabled, a malformed fixed-width binary value arrives as
   `UN` with its raw bytes preserved.
+- `ServerOptions` and `ClientOptions` also expose `outbound_write_options` (default
+  `WriteOptions::default()`, strict normalization and length checks). Every outbound and relayed
+  dataset — requests, responses, streamed stores and transcoded output — uses it, while dataset group
+  lengths are always dropped on the wire. A relay of leniently parsed legacy data can opt into
+  `VrNormalization::Preserve` and/or `WrongLengthBinary::WriteAsUn` without weakening the default.
 - A C-STORE without a Dataset and a C-FIND without an Identifier are answered with Processing Failure
   and never reach the provider: PS3.7 D.3.3.1 makes those data sets part of the request, and answering
   Success for an instance that was never sent (or for a query with no keys) is worse than failing.
@@ -791,6 +844,10 @@ identical, so command goldens and existing callers are unaffected.
 - The default `ServerOptions::supported_transfer_syntaxes` accepts Implicit VR Little Endian,
   Explicit VR Little Endian, Explicit VR Big Endian and Deflated Explicit VR Little Endian, matching
   the transfer syntaxes fo-dicom supports by default. An explicit non-empty list replaces it.
+  `syntax_priority` defaults to `SyntaxPriority::Offered`, so the peer's offered order chooses; with
+  `SyntaxPriority::Preferred` the default list order above wins (deflated last, after Explicit VR Big
+  Endian). A peer that offers Deflated first therefore negotiates it under the default; configure
+  `Preferred` or an explicit list to keep uncompressed syntaxes preferred.
 - Hosted-server and SCU AE titles trim leading/trailing spaces and NULs before validation and
   comparison; the SCP compares the called AE after the same normalization.
 
@@ -812,6 +869,10 @@ identical, so command goldens and existing callers are unaffected.
   requestor role. Reuse requires an accepted presentation context and the applicable role for
   every request. An SCP-only association must be renegotiated for a subsequent SCU operation.
   Single and mixed N-service requests offer Implicit VR Little Endian as a fallback.
+  An incoming N-EVENT-REPORT on the SCU side is validated against its accepted presentation context
+  and the peer's SCP role with the same request-validation rules as the SCP side; a report on the
+  Verification context or on a context/role that was not negotiated is a protocol error and is not
+  answered.
 - **The client reads the socket only while an operation is in flight.** A report the SCP pushes after the
   last response therefore stays unread until the next request or `release()`. Both answer it: an
   operation's read loop dispatches pushed requests, and `release()` first drains whatever already arrived,
@@ -927,6 +988,11 @@ identical, so command goldens and existing callers are unaffected.
   PN permits at most three `=`-separated groups with up to five `^`-separated components each.
   A literal CR in text is written as the numeric character reference `&#xD;` because XML 1.0 §2.11
   normalizes literal line endings to LF; LF and TAB stay literal.
+- `<InlineBinary>` streams a lazy value through 12 KiB (3-byte aligned) `get_byte_range` reads and
+  base64-encodes each range straight into the document, so a deferred buffer is never materialized
+  whole; contiguous in-memory values still use a zero-copy slice. Byte-backed text values borrow their
+  trimmed UTF-8 instead of copying, and byte-backed numeric VRs format directly into one string without
+  per-unit temporary strings.
 - A private data element is written as `gggg00ee` with its `privateCreator` attribute; one without a
   creator is an error. A `<Fragment>` has no Native XML representation and is a typed error.
 - PN uses the three groups (Alphabetic / Ideographic / Phonetic).
@@ -981,7 +1047,9 @@ identical, so command goldens and existing callers are unaffected.
   (same-instance idempotence across hierarchies, FEAT-14). Otherwise it is a leaf collision and is
   rejected before any PATIENT/STUDY/SERIES record is created, leaving the directory unchanged.
   Re-adding an already indexed instance under the same hierarchy stays idempotent, and a same-UID
-  instance under a new hierarchy creates nothing when the file ID is already owned.
+  instance under a new hierarchy creates nothing when the file ID is already owned. Legacy directories
+  that indexed a Key Object Selection Document as an `SR DOCUMENT` leaf still match when the same
+  instance is restaged as a `KEY OBJECT DOC` leaf (the stored Referenced SOP Class UID must agree).
 - `DicomDirectory::save` is atomic: the encoded directory is written to a unique sibling temporary file,
   flushed, and renamed over the destination; failures clean up the temporary file. The layout scan
   recognises SV/UV as long-header VRs alongside OV/UN.
@@ -1033,9 +1101,14 @@ identical, so command goldens and existing callers are unaffected.
   waveform channels). Point counts and the closed POLYGON are checked at construction (C.18.6–C.18.9).
   SCOORD carries optional Pixel Origin Interpretation `(0048,0301)` (`FRAME`/`VOLUME`, C.18.6 only);
   IMAGE/COMPOSITE references carry Referenced Frame Number `(0008,1160, IS, 1-n)` and Referenced Segment
-  Number `(0062,000B, US, 1-n)`. TABLE wraps the single Tabulated Values Sequence item (C.18.10) with
+  Number `(0062,000B, US, 1-n)`, both 1-based: a zero is rejected by `ReferencedSop::validate` and by
+  `ReferencedSop::read_from`, so malformed references cannot be imported. TABLE wraps the single
+  Tabulated Values Sequence item (C.18.10) with
   NumberOfTableRows/Columns (UL, ≥ 1) and a non-empty Cell Values Sequence; cell-level selector
-  attributes are preserved but not deeply validated.
+  attributes are validated: every cell carries single-valued UL TableRowNumber and TableColumnNumber
+  within `1..=rows`/`1..=columns`, single-valued CS SelectorAttributeVR naming a legal VR code, and a
+  non-empty selector value element in group `0072` (`005E..=0083`) whose VR matches the declared
+  selector VR. Additional selector attributes round-trip unchanged.
 - `StructuredReport::validate` checks common SR document attributes (identity, instance/content date/time,
   study/series identity including a present, nonempty `SeriesNumber` (PS3.3 C.17-1), Type 2
   patient/study/equipment fields), completion/verification and the conditional verifying observers.
@@ -1099,7 +1172,10 @@ identical, so command goldens and existing callers are unaffected.
   (PS3.15 E.3.6 mutual exclusion) returned before any modification. When RetainLongFullDates is in
   effect `(0028,0303)` is written as `UNMODIFIED`; when RetainLongModifDates is in effect it is written as
   `MODIFIED`, including on an options-only run. The Basic Profile without either retention option
-  writes `REMOVED` even when the input had a different declaration.
+  writes `REMOVED` even when the input had a different declaration. Stored DT values are validated
+  with the single-value stored-temporal rule (`validate_stored_temporal`), not query-range validation,
+  so a range is never mistaken for a UTC offset; an invalid stored DT follows the normal dummy/shift
+  fallback instead of producing a corrupt date.
 - Verified SR documents retain anonymous observer items, required content dates and times,
   and required Type 2 reference sequences.
 - UID replacement must stay consistent **within one anonymizer instance**, otherwise references break.
@@ -1135,6 +1211,10 @@ identical, so command goldens and existing callers are unaffected.
 - Parse errors must carry position information (`ReaderError::Eof { position, needed }`) so malformed
   files can be located.
 - Write path errors and read path errors stay distinguishable, because only the read path is tolerant.
+- Filesystem failures keep their original classification through `FileError::Io { kind, message }`
+  (`ErrorKind::FileTooLarge` for an inflated-size cap, permission/disk/`UnexpectedEof` for stream
+  failures), so the network receive paths can answer `0xA700` for resource failures while malformed
+  data stays `0xC000`/`InvalidData`.
 
 ---
 

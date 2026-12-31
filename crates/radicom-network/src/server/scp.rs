@@ -1433,9 +1433,13 @@ where
     ) -> Result<()> {
         let command_bytes = bytes::Bytes::from(command_bytes(command)?);
         let payload = match dataset {
-            Some(dataset) => Some(bytes::Bytes::from(crate::message::encode_dataset(
-                dataset, syntax,
-            )?)),
+            Some(dataset) => Some(bytes::Bytes::from(
+                crate::message::encode_dataset_with_options(
+                    dataset,
+                    syntax,
+                    &self.options.outbound_write_options,
+                )?,
+            )),
             None => None,
         };
         // Owned bytes handed straight to the splitter: each PDV is a shared
@@ -1782,7 +1786,7 @@ where
                 // PDUs through a bounded channel
                 let max_pdu = self.splitter.max_pdu();
                 let max_pdvs = self.splitter.max_pdvs_per_pdu();
-                crate::message::write_message_streamed(
+                crate::message::write_message_streamed_with_options(
                     self.stream,
                     context_id,
                     command,
@@ -1792,12 +1796,16 @@ where
                     max_pdvs,
                     self.splitter.max_command_pdv(),
                     self.splitter.max_data_pdv(),
+                    self.options.outbound_write_options.clone(),
                 )
                 .await?;
             }
             Some(transcoded) => {
-                let payload =
-                    bytes::Bytes::from(crate::message::encode_dataset(&transcoded, &send_syntax)?);
+                let payload = bytes::Bytes::from(crate::message::encode_dataset_with_options(
+                    &transcoded,
+                    &send_syntax,
+                    &self.options.outbound_write_options,
+                )?);
                 // one vectored write for the whole sub-operation (NET-12)
                 let pdus = self
                     .splitter

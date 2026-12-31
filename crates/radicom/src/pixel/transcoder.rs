@@ -104,34 +104,38 @@ impl Transcoder {
     ///
     /// The input is never mutated: every path works on a clone.
     pub fn transcode_dataset(&self, ds: &Dataset) -> Result<Dataset, Error> {
-        let mut source = ds.clone();
         if !ds.contains(&PIXEL_DATA) {
-            source.set_transfer_syntax(self.to.clone());
-            return Ok(source);
+            let mut out = ds.clone();
+            out.set_transfer_syntax(self.to.clone());
+            return Ok(out);
         }
         self.validate_pixel_data_read(ds)?;
-        if !self.from.is_encapsulated() {
+        let mut out = if !self.from.is_encapsulated() {
+            // Native sources need one owned copy because overlay extraction
+            // rewrites metadata in place. Encapsulated sources only read the
+            // input, so no extra whole-dataset clone is made for them.
+            let mut source = ds.clone();
             extract_overlays(&mut source)?;
-        }
-        let mut out = match (self.from.is_encapsulated(), self.to.is_encapsulated()) {
-            (false, false) => {
+            if !self.to.is_encapsulated() {
                 let frames = self.read_frames(&source)?;
-                let mut out = source;
-                out.set_transfer_syntax(self.to.clone());
-                out.remove(PIXEL_DATA);
-                out.remove(Tag::NUMBER_OF_FRAMES);
-                let mut pixel = PixelData::create_new(&mut out)?;
+                source.set_transfer_syntax(self.to.clone());
+                source.remove(PIXEL_DATA);
+                source.remove(Tag::NUMBER_OF_FRAMES);
+                let mut pixel = PixelData::create_new(&mut source)?;
                 for frame in frames {
                     pixel.add_frame_buffer(frame)?;
                 }
-                out
+                source
+            } else {
+                self.encode_dataset(&source)?
             }
-            (true, false) => self.decode_to_uncompressed(&source)?,
-            (false, true) => self.encode_dataset(&source)?,
-            (true, true) => match self.decode_encode_fused(&source)? {
+        } else if !self.to.is_encapsulated() {
+            self.decode_to_uncompressed(ds)?
+        } else {
+            match self.decode_encode_fused(ds)? {
                 Some(out) => out,
-                None => self.encode_dataset(&self.decode_to_uncompressed(&source)?)?,
-            },
+                None => self.encode_dataset(&self.decode_to_uncompressed(ds)?)?,
+            }
         };
         out.set_transfer_syntax(self.to.clone());
         // (7FE0,0001)/(7FE0,0002) describe the *original* fragment layout, and
