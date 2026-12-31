@@ -38,6 +38,10 @@ pub struct DatasetBuilder {
     /// order (H1, fo-dicom `FallbackEncodings`). Empty means the default
     /// repertoire (ISO-IR 6).
     fallback_encodings: Vec<&'static encoding_rs::Encoding>,
+    /// Declared wire length of each fragment in the open fragment sequence,
+    /// parallel to that sequence's fragments. Used to match a Basic Offset
+    /// Table written with odd (non-conformant) fragment lengths.
+    fragment_wire_lengths: Vec<u64>,
 }
 
 impl Default for DatasetBuilder {
@@ -77,6 +81,7 @@ impl DatasetBuilder {
             fragment_offset_table: None,
             charset_stack: vec![first],
             fallback_encodings: fallback,
+            fragment_wire_lengths: Vec::new(),
         }
     }
 
@@ -138,9 +143,8 @@ impl ParseObserver for DatasetBuilder {
         // as-is instead of being re-labelled CS and decoded as text.
         if tag.group() == 0x0008 && tag.element() == 0x0005 {
             if matches!(vr, Vr::Cs | Vr::Lo | Vr::Sh) {
-                let text = String::from_utf8_lossy(&buffer.data()?)
-                    .trim_end_matches([' ', '\0'])
-                    .to_string();
+                let text = String::from_utf8_lossy(&buffer.data()?).into_owned();
+                let text = trim_value_padding(vr, text);
                 let enc = Self::charset_of(&text).unwrap_or_else(|| charset_encoding("ISO_IR 6"));
                 if let Some(top) = self.charset_stack.last_mut() {
                     *top = enc;
@@ -250,6 +254,7 @@ impl ParseObserver for DatasetBuilder {
         self.fragment_offset_table = Some(offset_table);
         self.fragment_stack
             .push(DicomFragmentSequence::new(tag.clone(), vr));
+        self.fragment_wire_lengths.clear();
         Ok(())
     }
 
@@ -257,6 +262,21 @@ impl ParseObserver for DatasetBuilder {
         if let Some(f) = self.fragment_stack.last_mut() {
             // the wire's own offset table replaces any computed one
             f.push_fragment_raw(buffer);
+        }
+        Ok(())
+    }
+
+    fn on_fragment_with_length(
+        &mut self,
+        ctx: &ParseContext,
+        buffer: SharedBuffer,
+        declared_length: u64,
+    ) -> Result<(), Error> {
+        if let Some(f) = self.fragment_stack.last_mut() {
+            f.push_fragment_raw(buffer);
+            self.fragment_wire_lengths.push(declared_length);
+        } else {
+            return self.on_fragment(ctx, buffer);
         }
         Ok(())
     }
@@ -278,6 +298,11 @@ impl ParseObserver for DatasetBuilder {
             // the fragment sequence was skipped at begin time
             return Ok(());
         };
+        if !self.fragment_wire_lengths.is_empty()
+            && self.fragment_wire_lengths.len() == frags.fragments().len()
+        {
+            frags.set_wire_lengths(std::mem::take(&mut self.fragment_wire_lengths));
+        }
         if let Some(table) = self.fragment_offset_table.take() {
             frags.set_offset_table(table);
         }
@@ -295,12 +320,9 @@ impl ParseObserver for DatasetBuilder {
 /// (A value whose content ends in a single space at even length is inherently
 /// ambiguous on the wire - that space is the padding - so nothing can tell it
 /// apart from a padded value.
-fn trim_value_padding(vr: Vr, mut text: String) -> String {
-    let pad = vr.padding() as char;
-    if text.ends_with(pad) {
-        text.pop();
-    }
-    text
+///
+fn trim_value_padding(vr: Vr, text: String) -> String {
+    crate::model::padding::trim_string_padding(vr, &text).to_string()
 }
 
 /// Convenience: parse a byte slice into a dataset. Deflated transfer

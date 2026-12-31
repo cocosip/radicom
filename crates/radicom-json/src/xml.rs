@@ -178,9 +178,8 @@ fn text_form(element: &DicomElement, vr: Vr) -> Result<String, Error> {
         // sequence of one-byte units: decode it as a string.
         Some(raw) if vr.is_string() => {
             let bytes = raw.data()?;
-            Ok(String::from_utf8_lossy(bytes.as_ref())
-                .trim_end_matches(['\0', ' '])
-                .to_string())
+            let text = String::from_utf8_lossy(bytes.as_ref());
+            Ok(radicom::model::padding::trim_trailing_padding(&text).to_string())
         }
         // parsed binary VRs: render each unit as text so XML stays readable
         Some(raw) => raw_units_text(raw, vr),
@@ -249,13 +248,15 @@ fn raw_units_text(raw: &radicom::model::buffer::SharedBuffer, vr: Vr) -> Result<
 fn write_person_name(out: &mut String, element: &DicomElement, depth: usize) -> Result<(), Error> {
     let text = match element.value().as_buffer() {
         // drop the even-length padding a byte-backed VR may carry (FJ-D-08)
-        Some(raw) => String::from_utf8_lossy(raw.data()?.as_ref())
-            .trim_end_matches(['\0', ' '])
-            .to_string(),
-        None => element
-            .string_value()
-            .trim_end_matches(['\0', ' '])
-            .to_string(),
+        Some(raw) => {
+            let bytes = raw.data()?;
+            let text = String::from_utf8_lossy(bytes.as_ref());
+            radicom::model::padding::trim_trailing_padding(&text).to_string()
+        }
+        None => {
+            let text = element.string_value();
+            radicom::model::padding::trim_trailing_padding(text).to_string()
+        }
     };
     // an empty PN has no value at all: do not emit an empty <PersonName> (FJ-D-07)
     if text.is_empty() {

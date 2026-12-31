@@ -262,7 +262,7 @@ where
         };
 
     if let Some(expected) = options.called_ae_title.as_deref() {
-        if request.called_ae != expected {
+        if !crate::pdu::ae_titles_match(&request.called_ae, expected) {
             tracing::warn!(
                 target: crate::LOG_TARGET,
                 called_ae = %request.called_ae,
@@ -318,6 +318,8 @@ where
         vec![
             syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.uid().into(),
             syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid().into(),
+            syntaxes::EXPLICIT_VR_BIG_ENDIAN.uid().into(),
+            syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN.uid().into(),
         ]
     } else {
         options.supported_transfer_syntaxes.clone()
@@ -794,13 +796,15 @@ async fn decode_body_offloaded(
     syntax: Arc<radicom::model::transfer_syntax::TransferSyntax>,
     fallback: Option<&'static str>,
     max_materialized_length: u64,
+    convert_wrong_length_to_un: bool,
 ) -> Result<Dataset> {
     tokio::task::spawn_blocking(move || {
-        crate::store::decode_body_with_fallback_limited(
+        crate::store::decode_body_with_fallback_limited_options(
             &body,
             &syntax,
             fallback,
             max_materialized_length,
+            convert_wrong_length_to_un,
         )
     })
     .await
@@ -1616,6 +1620,7 @@ where
                                 syntax.clone(),
                                 self.options.fallback_encoding,
                                 self.options.store_spool.max_message_length,
+                                self.options.convert_wrong_length_to_un,
                             )
                             .await?;
                             return Ok((command, Some(dataset)));
@@ -2074,12 +2079,14 @@ pub async fn execute_c_store<P: ServiceProvider>(
     let spool_syntax = syntax.clone();
     let fallback = options.fallback_encoding;
     let max_materialized_length = options.store_spool.max_message_length;
+    let convert_wrong_length_to_un = options.convert_wrong_length_to_un;
     let instance = match tokio::task::spawn_blocking(move || {
-        sink.materialize_body_with_fallback_limited(
+        sink.materialize_body_with_fallback_limited_options(
             &body,
             &spool_syntax,
             fallback,
             max_materialized_length,
+            convert_wrong_length_to_un,
         )
     })
     .await
@@ -2169,6 +2176,7 @@ pub async fn execute_c_find<P: ServiceProvider>(
         syntax.clone(),
         options.fallback_encoding,
         options.store_spool.max_message_length,
+        options.convert_wrong_length_to_un,
     )
     .await
     {
@@ -2293,6 +2301,7 @@ pub async fn execute_n_service<P: ServiceProvider>(
             syntax.clone(),
             options.fallback_encoding,
             options.store_spool.max_message_length,
+            options.convert_wrong_length_to_un,
         )
         .await
         {
@@ -2519,6 +2528,7 @@ where
                 syntax.clone(),
                 serving.options.fallback_encoding,
                 serving.options.store_spool.max_message_length,
+                serving.options.convert_wrong_length_to_un,
             )
             .await
             {

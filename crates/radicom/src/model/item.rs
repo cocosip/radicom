@@ -96,6 +96,12 @@ struct FragmentOffsets {
     /// Lazily built padded item offsets for the trimmed fragment stream.
     /// Shared with clones and cleared on mutation so cache reads stay cheap.
     layout: OnceLock<Arc<FragmentLayout>>,
+    /// Declared wire lengths when the sequence came from a parser. A
+    /// non-conformant odd fragment is exposed padded, so its wire offset in a
+    /// Basic Offset Table differs from the padded layout by one byte.
+    wire_lengths: Option<Vec<u64>>,
+    /// Lazily built item offsets from the declared wire lengths.
+    wire_layout: OnceLock<Arc<FragmentLayout>>,
 }
 
 /// Padded item offsets for a fragment sequence's trimmed fragments.
@@ -105,27 +111,44 @@ pub(crate) struct FragmentLayout {
     starts: Vec<u64>,
     /// Total byte length of the trimmed fragment stream.
     stream_len: u64,
+    /// Exposed (padded) byte length of each trimmed fragment.
+    exposed_sizes: Vec<u64>,
 }
 
 impl FragmentLayout {
     fn build(fragments: &[SharedBuffer]) -> Self {
-        let mut starts = Vec::with_capacity(fragments.len());
+        let sizes: Vec<u64> = fragments.iter().map(|fragment| fragment.size()).collect();
+        Self::build_with(&sizes, &sizes, true)
+    }
+
+    /// Layout from the declared wire lengths: no per-fragment even padding.
+    fn build_wire(fragments: &[SharedBuffer], lengths: &[u64]) -> Self {
+        let sizes: Vec<u64> = fragments.iter().map(|fragment| fragment.size()).collect();
+        Self::build_with(&sizes, lengths, false)
+    }
+
+    fn build_with(exposed: &[u64], lengths: &[u64], pad: bool) -> Self {
+        let mut starts = Vec::with_capacity(exposed.len());
+        let mut exposed_sizes = Vec::with_capacity(exposed.len());
         let mut cursor = 0u64;
         let mut trimmed_count = 0usize;
         let mut trimmed_stream_len = 0u64;
-        for (index, fragment) in fragments.iter().enumerate() {
-            let size = fragment.size();
+        for (index, &exposed_size) in exposed.iter().enumerate() {
             starts.push(cursor);
-            cursor += 8 + size + size % 2;
-            if size > 0 {
+            exposed_sizes.push(exposed_size);
+            let declared = lengths.get(index).copied().unwrap_or(exposed_size);
+            cursor += 8 + declared + if pad { declared % 2 } else { 0 };
+            if exposed_size > 0 {
                 trimmed_count = index + 1;
                 trimmed_stream_len = cursor;
             }
         }
         starts.truncate(trimmed_count);
+        exposed_sizes.truncate(trimmed_count);
         FragmentLayout {
             starts,
             stream_len: trimmed_stream_len,
+            exposed_sizes,
         }
     }
 
@@ -139,6 +162,10 @@ impl FragmentLayout {
 
     pub(crate) fn fragment_count(&self) -> usize {
         self.starts.len()
+    }
+
+    pub(crate) fn exposed_size(&self, index: usize) -> Option<u64> {
+        self.exposed_sizes.get(index).copied()
     }
 }
 
@@ -154,6 +181,8 @@ impl DicomFragmentSequence {
                 table: Vec::new(),
                 next_offset: 0,
                 layout: OnceLock::new(),
+                wire_lengths: None,
+                wire_layout: OnceLock::new(),
             }),
         }
     }
@@ -207,6 +236,7 @@ impl DicomFragmentSequence {
             offsets.next_offset += 8 + fragment.size() + fragment.size() % 2;
         }
         self.fragments.push(fragment);
+        self.invalidate_wire_layout();
         self.invalidate_fragment_layout();
     }
 
@@ -215,6 +245,7 @@ impl DicomFragmentSequence {
     /// [`set_offset_table`](Self::set_offset_table) installs afterwards.
     pub fn push_fragment_raw(&mut self, fragment: SharedBuffer) {
         self.fragments.push(fragment);
+        self.invalidate_wire_layout();
         self.invalidate_fragment_layout();
     }
 
@@ -231,6 +262,12 @@ impl DicomFragmentSequence {
         self.invalidate_fragment_layout();
     }
 
+    /// Records the declared wire lengths of parsed fragments.
+    pub(crate) fn set_wire_lengths(&mut self, lengths: Vec<u64>) {
+        self.offsets.wire_lengths = Some(lengths);
+        let _ = self.offsets.wire_layout.take();
+    }
+
     /// Padded item offsets for the trimmed fragments, built lazily once and
     /// reused by clones until the sequence is mutated.
     pub(crate) fn fragment_layout(&self) -> &FragmentLayout {
@@ -242,6 +279,57 @@ impl DicomFragmentSequence {
     /// The already-built layout, if any, without forcing cache construction.
     pub(crate) fn cached_fragment_layout(&self) -> Option<&FragmentLayout> {
         self.offsets.layout.get().map(Arc::as_ref)
+    }
+
+    /// Layout matching the declared wire offsets (used for Basic Offset Table
+    /// lookup); falls back to the padded layout for programmatically built
+    /// fragment sequences.
+    pub(crate) fn offset_table_layout(&self) -> &FragmentLayout {
+        self.wire_layout().unwrap_or_else(|| self.fragment_layout())
+    }
+
+    /// The Basic Offset Table translated to the padded layout this writer
+    /// emits. For a sequence parsed with odd fragment lengths, an entry points
+    /// at the wire boundary, which shifts once the odd fragment is written with
+    /// its required even length padding.
+    pub(crate) fn offset_table_for_write(&self) -> Vec<u32> {
+        let Some(wire) = self.wire_layout() else {
+            return self.offsets.table.clone();
+        };
+        let mut padded_starts = Vec::with_capacity(self.fragments.len());
+        let mut cursor = 0u64;
+        for fragment in &self.fragments {
+            padded_starts.push(cursor);
+            let size = fragment.size();
+            cursor += 8 + size + size % 2;
+        }
+        self.offsets
+            .table
+            .iter()
+            .map(|&offset| {
+                let mapped = wire
+                    .starts()
+                    .iter()
+                    .position(|&start| start == u64::from(offset))
+                    .and_then(|index| padded_starts.get(index).copied())
+                    .unwrap_or(u64::from(offset));
+                u32::try_from(mapped).unwrap_or(offset)
+            })
+            .collect()
+    }
+
+    fn wire_layout(&self) -> Option<&FragmentLayout> {
+        let lengths = self.offsets.wire_lengths.as_ref()?;
+        Some(
+            self.offsets
+                .wire_layout
+                .get_or_init(|| Arc::new(FragmentLayout::build_wire(&self.fragments, lengths))),
+        )
+    }
+
+    fn invalidate_wire_layout(&mut self) {
+        self.offsets.wire_lengths = None;
+        let _ = self.offsets.wire_layout.take();
     }
 
     fn invalidate_fragment_layout(&mut self) {

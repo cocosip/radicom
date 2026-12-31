@@ -130,6 +130,10 @@ pub struct ReadOptions {
     /// as `InlineBinary`) instead of failing as malformed. Off by default: the
     /// reader stays lenient, while validation and the serializers remain strict.
     pub convert_wrong_length_to_un: bool,
+    /// Let sequence Items inherit the enclosing dataset's private creator
+    /// reservations (pydicom's `inherit_private_creator`-style legacy
+    /// tolerance). Default `false`: PS3.5 §7.8.1 scopes reservations to the Item.
+    pub inherit_private_creator: bool,
     /// Stream input up to this many bytes is parsed from memory; anything larger
     /// is spooled to a temporary file and parsed with the file's lazy value
     /// windows, so the whole instance is never held in RAM (M2, default 8 MiB).
@@ -162,6 +166,7 @@ impl Default for ReadOptions {
             large_object_size: 64 * 1024,
             fallback_encoding: None,
             convert_wrong_length_to_un: false,
+            inherit_private_creator: false,
             stream_spool_threshold: 8 * 1024 * 1024,
             max_inflated_bytes: crate::io::reader::DEFAULT_MAX_INFLATED_BYTES,
             deflated_memory_limit: 128 * 1024 * 1024,
@@ -381,9 +386,17 @@ impl DicomFile {
         file.read_exact(&mut head)
             .map_err(|e| file_err(path, "read", e))?;
         let mut preamble = [0u8; 128];
+        let starts_with_meta =
+            |bytes: &[u8]| bytes.len() >= 2 && u16::from_le_bytes([bytes[0], bytes[1]]) == 0x0002;
         let (mut format, meta_start) = if head_len >= 132 && &head[128..132] == b"DICM" {
             preamble.copy_from_slice(&head[..128]);
             (FileFormat::Dicom3, 132u64)
+        } else if starts_with_meta(&head) {
+            (FileFormat::Dicom3NoPreamble, 0u64)
+        } else if head_len >= 130 && starts_with_meta(&head[128..]) {
+            // Legacy 128-byte preamble without the "DICM" magic.
+            preamble.copy_from_slice(&head[..128]);
+            (FileFormat::Dicom3NoPreamble, 128u64)
         } else {
             (FileFormat::Dicom3NoFileMetaInfo, 0u64)
         };
@@ -400,7 +413,7 @@ impl DicomFile {
             format = FileFormat::Dicom3NoPreamble;
         }
 
-        let dataset_offset = meta_start + meta_len;
+        let mut dataset_offset = meta_start + meta_len;
         let syntax = match file_meta
             .try_get_str(Tag::TRANSFER_SYNTAX_UID)
             .and_then(|uid| crate::model::transfer_syntax::parse(uid.trim()).ok())
@@ -408,7 +421,22 @@ impl DicomFile {
             Some(syntax) => syntax,
             None => {
                 let probe = read_probe(&mut file, dataset_offset, file_len);
-                dataset_syntax(&probe, file_len - dataset_offset)?
+                match dataset_syntax(&probe, file_len - dataset_offset) {
+                    Ok(syntax) => syntax,
+                    Err(error) if meta_len == 0 && meta_start == 0 && file_len >= 136 => {
+                        let alt = read_probe(&mut file, 128, file_len);
+                        match dataset_syntax(&alt, file_len - 128) {
+                            Ok(syntax) => {
+                                preamble.copy_from_slice(&head[..128]);
+                                dataset_offset = 128;
+                                format = FileFormat::Dicom3NoFileMetaInfo;
+                                syntax
+                            }
+                            Err(_) => return Err(error),
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         };
 
@@ -597,7 +625,7 @@ impl DicomFile {
     /// bitstreams, embedded overlays and lossy history.
     /// Signed instances and extended offset tables are not supported.
     pub fn replace_pixel_data(source: &[u8], replacement: &Dataset) -> Result<Vec<u8>, Error> {
-        let (_, meta, body) = detect(source)?;
+        let (_, meta, body, _) = detect(source)?;
         let meta = meta.ok_or_else(|| {
             Error::other("replacing Pixel Data requires file meta with a Transfer Syntax UID")
         })?;
@@ -647,9 +675,9 @@ impl DicomFile {
 
     /// Parses a complete file image already in memory.
     fn parse_raw(raw: &[u8], options: &ReadOptions) -> Result<Self, Error> {
-        let (format, meta_bytes, dataset_bytes) = detect(raw)?;
+        let (format, meta_bytes, dataset_bytes, has_preamble) = detect(raw)?;
         let mut preamble = [0u8; 128];
-        if format == FileFormat::Dicom3 {
+        if has_preamble {
             preamble.copy_from_slice(&raw[..128]);
         }
 
@@ -884,8 +912,13 @@ impl DicomFile {
         // The media storage SOP class must describe the dataset's own SOP, never
         // a guessed secondary-capture default; an inconsistent meta group is an
         // error, and a dataset with no SOP class cannot build a file (review #8).
-        let dataset_sop_class = self.dataset.try_get_str(Tag::SOP_CLASS_UID);
-        let existing_sop_class = meta.try_get_str(Tag::MEDIA_STORAGE_SOP_CLASS_UID);
+        let dataset_sop_class = self
+            .dataset
+            .try_get_str(Tag::SOP_CLASS_UID)
+            .map(|value| crate::model::padding::trim_uid(&value).to_string());
+        let existing_sop_class = meta
+            .try_get_str(Tag::MEDIA_STORAGE_SOP_CLASS_UID)
+            .map(|value| crate::model::padding::trim_uid(&value).to_string());
         match (dataset_sop_class, existing_sop_class) {
             (Some(class), Some(existing)) => {
                 if existing != class.as_str() {
@@ -909,8 +942,11 @@ impl DicomFile {
         // UID above. Only filling it when absent left a stale instance UID after a
         // re-save that changed (e.g. regenerated) the dataset's SOPInstanceUID.
         match (
-            self.dataset.try_get_str(Tag::SOP_INSTANCE_UID),
-            meta.try_get_str(Tag::MEDIA_STORAGE_SOP_INSTANCE_UID),
+            self.dataset
+                .try_get_str(Tag::SOP_INSTANCE_UID)
+                .map(|value| crate::model::padding::trim_uid(&value).to_string()),
+            meta.try_get_str(Tag::MEDIA_STORAGE_SOP_INSTANCE_UID)
+                .map(|value| crate::model::padding::trim_uid(&value).to_string()),
         ) {
             (Some(instance), Some(existing)) => {
                 if existing != instance.as_str() {
@@ -942,7 +978,7 @@ impl DicomFile {
 }
 
 /// Raw file split: format, optional meta bytes, dataset bytes (FILE-03).
-type Split<'a> = (FileFormat, Option<&'a [u8]>, &'a [u8]);
+type Split<'a> = (FileFormat, Option<&'a [u8]>, &'a [u8], bool);
 
 /// Maps the file-level read policy to the parser's large-value policy.
 fn policy_of(read: FileReadOption) -> LargeValuePolicy {
@@ -1009,6 +1045,7 @@ fn parse_windowed_body(
         large_policy: policy_of(options.read),
         partial_on_eof,
         convert_wrong_length_to_un: options.convert_wrong_length_to_un,
+        inherit_private_creator: options.inherit_private_creator,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
@@ -1117,6 +1154,7 @@ fn parse_slice_with_window(
         large_policy: policy_of(options.read),
         partial_on_eof,
         convert_wrong_length_to_un: options.convert_wrong_length_to_un,
+        inherit_private_creator: options.inherit_private_creator,
         ..DicomReader::default()
     };
     let mut builder = DatasetBuilder::with_transfer_syntax_and_fallback(
@@ -1221,8 +1259,6 @@ fn read_meta_block(
 enum MetaStep {
     /// Fewer bytes than a full element header are buffered.
     Incomplete,
-    /// The two bytes where the VR belongs are not a VR.
-    BadVr,
     /// The declared value length overflows the address space (CORE-22).
     Overflow,
     /// The header is complete but the value runs past the buffer.
@@ -1232,7 +1268,9 @@ enum MetaStep {
 /// End offset of the group-0002 element at `pos` in `buf`.
 ///
 /// Group-0002 elements are always Explicit VR Little Endian, so the header can
-/// be walked without a transfer syntax. The single walker is shared by the
+/// be walked without a transfer syntax. A blank VR (T1) uses the group-0002
+/// dictionary VR and an unrecognised VR (T2) falls back to the implicit 32-bit
+/// length, matching the main reader. The single walker is shared by the
 /// streaming [`scan_meta`] (which turns every failure into "read more") and the
 /// in-memory [`split_meta`] (which reports it), so the two paths cannot disagree
 /// about where the meta group ends.
@@ -1240,17 +1278,51 @@ fn meta_element_end(buf: &[u8], pos: usize) -> Result<usize, MetaStep> {
     if pos + 8 > buf.len() {
         return Err(MetaStep::Incomplete);
     }
-    let vr = Vr::try_parse(&[buf[pos + 4], buf[pos + 5]]).ok_or(MetaStep::BadVr)?;
-    let (len, header) = if vr.is_16bit_length() {
-        (u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize, 8)
-    } else {
-        if pos + 12 > buf.len() {
-            return Err(MetaStep::Incomplete);
+    let code = [buf[pos + 4], buf[pos + 5]];
+    let (len, header) = match Vr::try_parse(&code) {
+        Some(vr) => {
+            if vr.is_16bit_length() {
+                (u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize, 8)
+            } else {
+                if pos + 12 > buf.len() {
+                    return Err(MetaStep::Incomplete);
+                }
+                (
+                    u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]])
+                        as usize,
+                    12,
+                )
+            }
         }
-        (
-            u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]) as usize,
-            12,
-        )
+        None if code == [0x20, 0x20] => {
+            // T1: two spaces stand in for the VR; the group-0002 dictionary
+            // VR decides whether the length field is 16- or 32-bit.
+            let tag = Tag::new(
+                u16::from_le_bytes([buf[pos], buf[pos + 1]]),
+                u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]),
+            );
+            let vr = meta_dictionary_vr(&tag);
+            if vr.is_16bit_length() {
+                (u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize, 8)
+            } else {
+                if pos + 12 > buf.len() {
+                    return Err(MetaStep::Incomplete);
+                }
+                (
+                    u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]])
+                        as usize,
+                    12,
+                )
+            }
+        }
+        None => {
+            // T2: the two bytes are the head of a 32-bit implicit length.
+            (
+                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]])
+                    as usize,
+                8,
+            )
+        }
     };
     let end = pos
         .checked_add(header)
@@ -1260,6 +1332,19 @@ fn meta_element_end(buf: &[u8], pos: usize) -> Result<usize, MetaStep> {
         return Err(MetaStep::Truncated);
     }
     Ok(end)
+}
+
+fn meta_dictionary_vr(tag: &Tag) -> Vr {
+    crate::model::dictionary::dictionary()
+        .find_entry(tag)
+        .and_then(|entry| {
+            if entry.keyword == "Unknown" {
+                None
+            } else {
+                entry.vrs.first().copied()
+            }
+        })
+        .unwrap_or(Vr::Un)
 }
 
 /// Walks group-0002 elements (always Explicit VR LE) over `buf`.
@@ -1301,16 +1386,47 @@ fn detect(raw: &[u8]) -> Result<Split<'_>, Error> {
     // Dicom3: preamble + DICM magic
     if raw.len() >= 132 && &raw[128..132] == b"DICM" {
         let (meta, dataset) = split_meta(&raw[132..])?;
-        return Ok((FileFormat::Dicom3, meta, dataset));
+        return Ok((FileFormat::Dicom3, meta, dataset, true));
     }
     // otherwise the file starts with the meta group or the dataset
-    let (meta, dataset) = split_meta(raw)?;
-    let format = if meta.is_some() {
-        FileFormat::Dicom3NoPreamble
-    } else {
-        FileFormat::Dicom3NoFileMetaInfo
-    };
-    Ok((format, meta, dataset))
+    let primary = split_meta(raw);
+    if let Ok((meta, dataset)) = &primary {
+        if meta.is_some() {
+            return Ok((FileFormat::Dicom3NoPreamble, *meta, dataset, false));
+        }
+    }
+    // A legacy 128-byte preamble without "DICM" (or with a bad header at
+    // offset 0): try the same layout at offset 128. Keep the preamble bytes so
+    // a re-save preserves them.
+    if raw.len() >= 136 {
+        if let Ok((meta, dataset)) = split_meta(&raw[128..]) {
+            if meta.is_some() {
+                return Ok((FileFormat::Dicom3NoPreamble, meta, dataset, true));
+            }
+            // A legacy preamble followed directly by a bare dataset: use it
+            // only when offset 0 does not look like a valid dataset.
+            let primary_ok = match &primary {
+                Ok((_, primary_dataset)) => {
+                    dataset_syntax(primary_dataset, primary_dataset.len() as u64).is_ok()
+                }
+                Err(_) => false,
+            };
+            if !primary_ok && dataset_syntax(dataset, dataset.len() as u64).is_ok() {
+                return Ok((FileFormat::Dicom3NoFileMetaInfo, None, dataset, true));
+            }
+        }
+    }
+    match primary {
+        Ok((meta, dataset)) => {
+            let format = if meta.is_some() {
+                FileFormat::Dicom3NoPreamble
+            } else {
+                FileFormat::Dicom3NoFileMetaInfo
+            };
+            Ok((format, meta, dataset, false))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Splits leading group 0002 elements from the dataset that follows.
@@ -1335,11 +1451,6 @@ fn split_meta(raw: &[u8]) -> Result<(Option<&[u8]>, &[u8]), Error> {
         pos = match meta_element_end(raw, pos) {
             Ok(end) => end,
             Err(MetaStep::Incomplete) => break,
-            Err(MetaStep::BadVr) => {
-                return Err(Error::File(FileError::InvalidFormat(format!(
-                    "bad meta VR at offset {pos}"
-                ))))
-            }
             Err(MetaStep::Overflow) => {
                 return Err(Error::File(FileError::InvalidFormat(
                     "meta group element length overflows the address space".into(),
@@ -1380,72 +1491,69 @@ fn split_meta(raw: &[u8]) -> Result<(Option<&[u8]>, &[u8]), Error> {
 /// into an empty dataset. Instead, each plausible syntax is checked against the
 /// first element header; an unparsable bare dataset is an explicit error.
 fn dataset_syntax(dataset: &[u8], total_len: u64) -> Result<Arc<TransferSyntax>, Error> {
-    let explicit = looks_explicit(dataset);
-    // Probe little endian first: the format is only known after the dataset has
-    // been parsed, so an ACR-NEMA big-endian order here would never be reached.
-    // The two-header plausibility check below still finds a big-endian file.
-    // A plausible VR can still be an implicit length whose bytes happen to
-    // spell a VR, so try the implicit syntaxes if both explicit probes fail.
+    // Walk the first elements under each candidate syntax and pick the one
+    // whose headers stay structurally consistent longest. This handles T1/T2
+    // explicit fallbacks as well as the case where an implicit length happens
+    // to spell a VR: a wrong candidate desynchronises within one or two
+    // elements. Ties keep the implicit little-endian reading, which is the
+    // least assumptive choice for an all-T2 stream whose bytes are identical
+    // to an implicit dataset.
     let candidates = [
-        (&*syntaxes::EXPLICIT_VR_LITTLE_ENDIAN, true),
-        (&*syntaxes::EXPLICIT_VR_BIG_ENDIAN, true),
-        (&*syntaxes::IMPLICIT_VR_LITTLE_ENDIAN, false),
-        (&*syntaxes::IMPLICIT_VR_BIG_ENDIAN, false),
+        &*syntaxes::IMPLICIT_VR_LITTLE_ENDIAN,
+        &*syntaxes::IMPLICIT_VR_BIG_ENDIAN,
+        &*syntaxes::EXPLICIT_VR_LITTLE_ENDIAN,
+        &*syntaxes::EXPLICIT_VR_BIG_ENDIAN,
     ];
-    for (syntax, requires_explicit) in candidates {
-        if requires_explicit && !explicit {
-            continue;
+    let mut best: Option<(usize, &Arc<TransferSyntax>)> = None;
+    for syntax in candidates {
+        let score = fit_elements(dataset, syntax, total_len);
+        if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, syntax));
         }
-        if first_elements_fit(dataset, syntax, total_len) {
-            return Ok(Arc::clone(syntax));
-        }
+    }
+    if let Some((_, syntax)) = best {
+        return Ok(Arc::clone(syntax));
     }
     Err(Error::File(FileError::InvalidFormat(
         "cannot determine the transfer syntax of a dataset without file meta information".into(),
     )))
 }
 
-/// True when the first two element headers under `syntax` are structurally
-/// consistent with the available byte count. `total_len` is the whole dataset
-/// length (the `dataset` slice may be only a bounded probe).
-///
-/// One element is not enough to tell the byte orders apart: a `UL`/`OW` element
-/// whose value is equal under both readings has an ambiguous header, and a
-/// little-endian parse of big-endian bytes then accepts a VR and a length that
-/// happen to fit. Checking the element that follows doubles the evidence, which
-/// is what a zero-length first element (0002,0000 pairs) leaves as the only clue.
-fn first_elements_fit(dataset: &[u8], syntax: &TransferSyntax, total_len: u64) -> bool {
-    if dataset.len() < 8 || total_len < 8 {
-        return false;
-    }
-    let Some(first) = element_end(dataset, 0, syntax, total_len) else {
-        return false;
-    };
-    let Some(end) = first else {
-        // An undefined-length element must be followed by an item delimiter
-        // in this byte order. Without this check a big-endian SQ header is
-        // accepted as little-endian (its 0xFFFFFFFF length is ambiguous) and
-        // the item tag is then misread as a regular element.
-        let Some(body) = element_body_start(dataset, 0, syntax) else {
-            return false;
-        };
-        return item_delimiter_at(dataset, body, syntax);
-    };
-    // Compare in `u64`: narrowing `total_len` to `usize` truncates on a 32-bit
-    // target and would make a wrong syntax look plausible (CORE-22).
-    if end as u64 >= total_len || end.saturating_add(8) > dataset.len() {
-        return true; // nothing follows, or the probe stops before it
-    }
-    match element_end(dataset, end, syntax, total_len) {
-        None => false,
-        Some(None) => {
-            let Some(body) = element_body_start(dataset, end, syntax) else {
-                return false;
-            };
-            item_delimiter_at(dataset, body, syntax)
+/// Number of consecutive element headers that stay structurally consistent
+/// under `syntax`, capped so probing a large bare dataset stays cheap.
+fn fit_elements(dataset: &[u8], syntax: &TransferSyntax, total_len: u64) -> usize {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    for _ in 0..64 {
+        if pos as u64 >= total_len || dataset.len() < pos + 8 {
+            break;
         }
-        Some(Some(_)) => true,
+        // Group 0000 is the command group and never appears in a stored data
+        // set. Without this guard a wrong explicit-VR candidate can parse a
+        // run of zero bytes (inside a binary value) as endless empty elements.
+        if read_u16(dataset, pos, syntax.endian()) == 0 {
+            break;
+        }
+        match element_end(dataset, pos, syntax, total_len) {
+            None => break,
+            Some(None) => {
+                if let Some(body) = element_body_start(dataset, pos, syntax) {
+                    if item_delimiter_at(dataset, body, syntax) {
+                        count += 1;
+                    }
+                }
+                break;
+            }
+            Some(Some(end)) => {
+                if end <= pos {
+                    break;
+                }
+                count += 1;
+                pos = end;
+            }
+        }
     }
+    count
 }
 
 /// Offset of the value field of the element at `at`, or `None` when the header
@@ -1455,7 +1563,19 @@ fn element_body_start(dataset: &[u8], at: usize, syntax: &TransferSyntax) -> Opt
         return None;
     }
     if syntax.is_explicit_vr() {
-        let vr = Vr::try_parse(&[dataset[at + 4], dataset[at + 5]])?;
+        let code = [dataset[at + 4], dataset[at + 5]];
+        let vr = match Vr::try_parse(&code) {
+            Some(vr) => vr,
+            None if code == [0x20, 0x20] => {
+                let endian = syntax.endian();
+                meta_dictionary_vr(&Tag::new(
+                    read_u16(dataset, at, endian),
+                    read_u16(dataset, at + 2, endian),
+                ))
+            }
+            // T2: the bytes at +4 are the head of an implicit 32-bit length.
+            None => return Some(at + 8),
+        };
         if vr.is_16bit_length() {
             Some(at + 8)
         } else {
@@ -1492,14 +1612,35 @@ fn element_end(
     }
     let endian = syntax.endian();
     let (value_len, header) = if syntax.is_explicit_vr() {
-        let vr = Vr::try_parse(&[dataset[at + 4], dataset[at + 5]])?;
-        if vr.is_16bit_length() {
-            (read_u16(dataset, at + 6, endian) as u64, 8u64)
-        } else {
-            if dataset.len() < at + 12 {
-                return None;
+        let code = [dataset[at + 4], dataset[at + 5]];
+        match Vr::try_parse(&code) {
+            Some(vr) => {
+                if vr.is_16bit_length() {
+                    (read_u16(dataset, at + 6, endian) as u64, 8u64)
+                } else {
+                    if dataset.len() < at + 12 {
+                        return None;
+                    }
+                    (read_u32(dataset, at + 8, endian) as u64, 12u64)
+                }
             }
-            (read_u32(dataset, at + 8, endian) as u64, 12u64)
+            None if code == [0x20, 0x20] => {
+                // T1: dictionary VR decides the length field width.
+                let vr = meta_dictionary_vr(&Tag::new(
+                    read_u16(dataset, at, endian),
+                    read_u16(dataset, at + 2, endian),
+                ));
+                if vr.is_16bit_length() {
+                    (read_u16(dataset, at + 6, endian) as u64, 8u64)
+                } else {
+                    if dataset.len() < at + 12 {
+                        return None;
+                    }
+                    (read_u32(dataset, at + 8, endian) as u64, 12u64)
+                }
+            }
+            // T2: treat the value header as implicit (4-byte length at +4).
+            None => (read_u32(dataset, at + 4, endian) as u64, 8u64),
         }
     } else {
         (read_u32(dataset, at + 4, endian) as u64, 8u64)
@@ -1529,15 +1670,6 @@ fn read_u32(bytes: &[u8], at: usize, endian: Endian) -> u32 {
         Endian::Little => u32::from_le_bytes(quad),
         Endian::Big => u32::from_be_bytes(quad),
     }
-}
-
-/// Probes the first element's VR bytes against the dictionary (FILE-03).
-fn looks_explicit(dataset: &[u8]) -> bool {
-    if dataset.len() < 8 {
-        return false;
-    }
-    // VR letters are ASCII in every transfer syntax; never reverse them.
-    Vr::try_parse(&[dataset[4], dataset[5]]).is_some()
 }
 
 // Counts in-memory serializations on the current thread, so a test can prove
@@ -1642,8 +1774,14 @@ pub fn read_file_meta(path: impl AsRef<Path>) -> Result<Dataset, Error> {
     let mut head = vec![0u8; head_len];
     file.read_exact(&mut head)
         .map_err(|e| file_err(path, "read", e))?;
+    let starts_with_meta =
+        |bytes: &[u8]| bytes.len() >= 2 && u16::from_le_bytes([bytes[0], bytes[1]]) == 0x0002;
     let meta_start = if head_len >= 132 && &head[128..132] == b"DICM" {
         132
+    } else if starts_with_meta(&head) {
+        0
+    } else if head_len >= 130 && starts_with_meta(&head[128..]) {
+        128
     } else {
         0
     };
@@ -1840,7 +1978,7 @@ mod tests {
         let replacement = pixel_replacement_file(syntax, &[7, 8]);
         let write = WriteOptions::default();
         let mut bytes = original.to_bytes(&write).unwrap();
-        let (_, _, body) = detect(&bytes).unwrap();
+        let (_, _, body, _) = detect(&bytes).unwrap();
         let pixel_tag = [0xE0, 0x7F, 0x10, 0];
         let pixel = body.windows(4).position(|tag| tag == pixel_tag).unwrap();
         let pixel = bytes.len() - body.len() + pixel;
@@ -3509,7 +3647,15 @@ mod tests {
             Arc::new(crate::model::buffer::MemoryBuffer::from(value.clone())),
         ));
         let path = temp_file("unexpected-charset-vr");
-        DicomFile::from_dataset(ds).save(&path).unwrap();
+        DicomFile::from_dataset(ds)
+            .save_with(
+                &path,
+                &WriteOptions {
+                    vr_normalization: crate::io::writer::VrNormalization::Preserve,
+                    ..WriteOptions::default()
+                },
+            )
+            .unwrap();
         {
             let options = ReadOptions {
                 large_object_size: 1024,
@@ -4149,5 +4295,154 @@ mod coverage_tests {
         let mut cursor = std::io::Cursor::new(explicit_elem(0x0008, 0x0010, b"LO", b"OTHER"));
         let file = DicomFile::from_reader(&mut cursor, &ReadOptions::default()).unwrap();
         assert_eq!(file.format, FileFormat::Dicom3NoFileMetaInfo);
+    }
+
+    #[test]
+    fn meta_group_t1_and_t2_vr_fallbacks_parse_in_memory_and_streaming() {
+        let ts = b"1.2.840.10008.1.2.1\0"; // 20 bytes, NUL padded UI
+        let dataset = explicit_elem(0x0010, 0x0010, b"PN", b"AB");
+        for (label, meta) in [
+            ("T1", {
+                let mut m = Vec::new();
+                m.extend_from_slice(&0x0002u16.to_le_bytes());
+                m.extend_from_slice(&0x0010u16.to_le_bytes());
+                m.extend_from_slice(b"  "); // T1: dictionary VR (UI, short form)
+                m.extend_from_slice(&(ts.len() as u16).to_le_bytes());
+                m.extend_from_slice(ts);
+                m
+            }),
+            ("T2", {
+                let mut m = Vec::new();
+                m.extend_from_slice(&0x0002u16.to_le_bytes());
+                m.extend_from_slice(&0x0010u16.to_le_bytes());
+                m.extend_from_slice(&(ts.len() as u32).to_le_bytes()); // T2: implicit length
+                m.extend_from_slice(ts);
+                m
+            }),
+        ] {
+            let mut bytes = vec![0u8; 128];
+            bytes.extend_from_slice(b"DICM");
+            bytes.extend_from_slice(&meta);
+            bytes.extend_from_slice(&dataset);
+
+            let file = DicomFile::from_bytes(&bytes, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{label} in-memory: {e}"));
+            assert_eq!(
+                file.dataset.get_str(Tag::PATIENT_NAME).unwrap(),
+                "AB",
+                "{label}"
+            );
+            assert_eq!(
+                file.file_meta.get_str(Tag::TRANSFER_SYNTAX_UID).unwrap(),
+                "1.2.840.10008.1.2.1",
+                "{label}"
+            );
+
+            let path = tmp_path(&format!("meta-{label}"));
+            std::fs::write(&path, &bytes).unwrap();
+            let opened = DicomFile::open(&path).unwrap_or_else(|e| panic!("{label} open: {e}"));
+            assert_eq!(opened.dataset.get_str(Tag::PATIENT_NAME).unwrap(), "AB");
+            let meta_only = read_file_meta(&path).unwrap();
+            assert_eq!(
+                meta_only.get_str(Tag::TRANSFER_SYNTAX_UID).unwrap(),
+                "1.2.840.10008.1.2.1"
+            );
+            std::fs::remove_file(&path).ok();
+        }
+    }
+
+    #[test]
+    fn bare_dataset_t1_and_t2_probe_explicit_little_endian() {
+        let second = explicit_elem(0x0010, 0x0010, b"PN", b"CD");
+        for (label, first) in [
+            ("T1", {
+                let mut e = Vec::new();
+                e.extend_from_slice(&0x0008u16.to_le_bytes());
+                e.extend_from_slice(&0x1030u16.to_le_bytes());
+                e.extend_from_slice(b"  "); // T1: StudyDescription dictionary VR LO
+                e.extend_from_slice(&2u16.to_le_bytes());
+                e.extend_from_slice(b"AB");
+                e
+            }),
+            ("T2", {
+                let mut e = Vec::new();
+                e.extend_from_slice(&0x0008u16.to_le_bytes());
+                e.extend_from_slice(&0x1030u16.to_le_bytes());
+                e.extend_from_slice(&2u32.to_le_bytes()); // T2: implicit length
+                e.extend_from_slice(b"AB");
+                e
+            }),
+        ] {
+            let mut bytes = first;
+            bytes.extend_from_slice(&second);
+            let file = DicomFile::from_bytes(&bytes, &ReadOptions::default())
+                .unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(
+                file.dataset.transfer_syntax().uid(),
+                crate::uids::EXPLICIT_VR_LITTLE_ENDIAN,
+                "{label} probe selects explicit LE"
+            );
+            assert_eq!(file.dataset.get_str(Tag::STUDY_DESCRIPTION).unwrap(), "AB");
+            assert_eq!(file.dataset.get_str(Tag::PATIENT_NAME).unwrap(), "CD");
+        }
+    }
+
+    #[test]
+    fn legacy_128_byte_preamble_without_dicm_is_detected_and_preserved() {
+        let mut bytes = sample_with_name();
+        let original_preamble = vec![0x5Au8; 128];
+        bytes[..128].copy_from_slice(&original_preamble);
+        // Drop the "DICM" magic so the meta group starts at offset 128.
+        bytes.drain(128..132);
+
+        let file = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(file.format, FileFormat::Dicom3NoPreamble);
+        assert_eq!(file.dataset.get_str(Tag::PATIENT_NAME).unwrap(), "Doe^John");
+        let rewritten = file.to_bytes(&WriteOptions::default()).unwrap();
+        assert_eq!(&rewritten[..128], original_preamble.as_slice());
+        assert_eq!(&rewritten[128..132], b"DICM");
+
+        let path = tmp_path("legacy-preamble");
+        std::fs::write(&path, &bytes).unwrap();
+        let opened = DicomFile::open(&path).unwrap();
+        assert_eq!(
+            opened.dataset.get_str(Tag::PATIENT_NAME).unwrap(),
+            "Doe^John"
+        );
+        assert_eq!(
+            read_file_meta(&path)
+                .unwrap()
+                .get_str(Tag::TRANSFER_SYNTAX_UID)
+                .unwrap(),
+            "1.2.840.10008.1.2.1"
+        );
+        std::fs::remove_file(&path).ok();
+
+        // A legacy preamble followed directly by a bare dataset (no meta).
+        let mut bare = explicit_elem(0x0008, 0x0016, b"UI", b"1.2.34");
+        bare.extend_from_slice(&explicit_elem(0x0008, 0x0018, b"UI", b"1.2.45"));
+        bare.extend_from_slice(&explicit_elem(0x0010, 0x0010, b"PN", b"XY"));
+        let mut legacy_bare = vec![0x33u8; 128];
+        legacy_bare.extend_from_slice(&bare);
+        let file = DicomFile::from_bytes(&legacy_bare, &ReadOptions::default()).unwrap();
+        assert_eq!(file.format, FileFormat::Dicom3NoFileMetaInfo);
+        assert_eq!(file.dataset.get_str(Tag::PATIENT_NAME).unwrap(), "XY");
+        let rewritten = file.to_bytes(&WriteOptions::default()).unwrap();
+        assert_eq!(&rewritten[..128], &[0x33u8; 128]);
+        std::fs::write(&path, &legacy_bare).unwrap();
+        let opened = DicomFile::open(&path).unwrap();
+        assert_eq!(opened.dataset.get_str(Tag::PATIENT_NAME).unwrap(), "XY");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn acr_nema_recognition_code_is_classified_but_not_saveable() {
+        let bytes = explicit_elem(0x0008, 0x0010, b"LO", b"ACR-NEMA 1.0");
+        let file = DicomFile::from_bytes(&bytes, &ReadOptions::default()).unwrap();
+        assert_eq!(file.format, FileFormat::AcrNema1);
+        assert!(matches!(
+            file.to_bytes(&WriteOptions::default()),
+            Err(Error::File(FileError::FormatNotSaveable(_)))
+        ));
     }
 }

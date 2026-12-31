@@ -19,6 +19,32 @@ use crate::model::transfer_syntax::TransferSyntax;
 use crate::model::vr::Vr;
 use std::io::Write;
 
+/// How the writer treats a standard tag whose stored VR differs from its
+/// dictionary VR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VrNormalization {
+    /// Rewrite standard tags to the dictionary's VR when the conversion is
+    /// safe; reject an unsafe conversion with an error (default).
+    #[default]
+    Normalize,
+    /// Keep the element's stored VR for byte/semantic round-trips of legacy
+    /// data. Fixed-width unit checks still apply.
+    Preserve,
+}
+
+/// How the writer treats a fixed-width binary value whose byte length is not a
+/// whole number of its VR unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WrongLengthBinary {
+    /// Reject the write with a typed error instead of padding it into a
+    /// different value (default).
+    #[default]
+    Reject,
+    /// Write the raw bytes under `UN` (unit 1), padded to even length. The
+    /// value bytes are preserved, at the cost of losing the numeric VR.
+    WriteAsUn,
+}
+
 /// Writing switches (WR-03).
 #[derive(Debug, Clone)]
 pub struct WriteOptions {
@@ -31,6 +57,11 @@ pub struct WriteOptions {
     /// Byte chunk used to stream a large value to the target (default 1 MiB),
     /// mirroring fo-dicom's write-side `LargeObjectSize`.
     pub large_object_size: u64,
+    /// Standard-tag VR normalization policy (default [`VrNormalization::Normalize`]).
+    pub vr_normalization: VrNormalization,
+    /// Fixed-width binary value policy for lengths that are not a whole VR
+    /// unit (default [`WrongLengthBinary::Reject`]).
+    pub wrong_length_binary: WrongLengthBinary,
 }
 
 impl Default for WriteOptions {
@@ -40,6 +71,8 @@ impl Default for WriteOptions {
             explicit_length_sequence_items: false,
             keep_group_lengths: false,
             large_object_size: 1024 * 1024,
+            vr_normalization: VrNormalization::Normalize,
+            wrong_length_binary: WrongLengthBinary::Reject,
         }
     }
 }
@@ -135,7 +168,7 @@ impl Charsets {
 }
 
 /// The lengths measured once for a write pass.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Measured {
     /// The byte count the element's length field carries: an SQ body, else 0 (a
     /// leaf's header writer derives its own value length).
@@ -144,6 +177,8 @@ struct Measured {
     total: u64,
     /// One entry per sequence item (empty for a leaf).
     items: Vec<MeasuredItem>,
+    /// Effective VR written for this item (normalized for standard tags).
+    vr: Vr,
 }
 
 #[derive(Debug, Default)]
@@ -204,7 +239,7 @@ impl DicomWriter {
                                 charset.as_ref().filter(|c| c.declared),
                             )?;
                         }
-                        let Some(encoded) = encode_value(e, charset.as_ref())? else {
+                        let Some(encoded) = encode_value(e, e.vr(), charset.as_ref())? else {
                             continue;
                         };
                         if let Some(c) = &charset {
@@ -270,13 +305,14 @@ impl DicomWriter {
         let mut previous: Option<(u16, u16)> = None;
         for item in ds.items() {
             check_duplicate_tag(&mut previous, item.tag())?;
-            measured.push(self.measure_item(item, syntax, charset)?);
+            measured.push(self.measure_item(ds, item, syntax, charset)?);
         }
         Ok(measured)
     }
 
     fn measure_item(
         &self,
+        ds: &Dataset,
         item: &DicomItem,
         syntax: &TransferSyntax,
         charset: Option<&Charsets>,
@@ -293,14 +329,25 @@ impl DicomWriter {
                 item.tag()
             )));
         }
-        if matches!(item, DicomItem::Sequence(_)) {
-            check_private_creator_item(item)?;
-        }
+        check_private_creator_item(item)?;
         let DicomItem::Sequence(seq) = item else {
+            let (total, vr) = match item {
+                DicomItem::Element(e) => {
+                    let size = match e.value() {
+                        ElementValue::Bytes(buffer) => Some(buffer.size()),
+                        ElementValue::Str(_) => None,
+                    };
+                    let vr = self.resolved_element_vr(ds, e, syntax, size)?;
+                    (self.element_leaf_len(e, vr, syntax, charset, size)?, vr)
+                }
+                DicomItem::Fragments(f) => (self.item_len(ds, item, syntax, charset)?, f.vr()),
+                DicomItem::Sequence(_) => unreachable!("handled above"),
+            };
             return Ok(Measured {
                 vl: 0,
-                total: self.item_len(item, syntax, charset)?,
+                total,
                 items: Vec::new(),
+                vr,
             });
         };
         let mut items = Vec::with_capacity(seq.items().len());
@@ -332,6 +379,7 @@ impl DicomWriter {
             vl: body,
             total: header_len(seq.tag(), Vr::Sq, body, syntax) + body + if defined { 0 } else { 8 },
             items,
+            vr: Vr::Sq,
         })
     }
 
@@ -420,14 +468,20 @@ impl DicomWriter {
         match item {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
+                let vr = measured.vr;
                 // A byte-backed value (binary or text VR) is streamed from its
                 // buffer, never materialized: only a lazily stored string needs
-                // the charset encoder.
+                // the charset encoder. AE and UI are tiny and must still be
+                // normalized/validated on write, so those two are materialized.
                 match e.value() {
-                    ElementValue::Bytes(_) => self.write_binary(e, syntax, out),
-                    ElementValue::Str(_) => match encode_value(e, charset)? {
-                        Some(value) => self.write_leaf(e.tag(), e.vr(), &value, syntax, out),
-                        None => self.write_binary(e, syntax, out),
+                    ElementValue::Bytes(_) if matches!(vr, Vr::Ae | Vr::Ui) => {
+                        let value = normalized_small_string_bytes(e, vr)?;
+                        self.write_leaf(e.tag(), vr, &value, syntax, out)
+                    }
+                    ElementValue::Bytes(_) => self.write_binary(e, vr, syntax, out),
+                    ElementValue::Str(_) => match encode_value(e, vr, charset)? {
+                        Some(value) => self.write_leaf(e.tag(), vr, &value, syntax, out),
+                        None => self.write_binary(e, vr, syntax, out),
                     },
                 }
             }
@@ -485,7 +539,8 @@ impl DicomWriter {
         // encapsulated data always uses undefined length + delimiters
         let mut written = self.write_header(f.tag(), f.vr(), None, syntax, out)?;
         // fragment 0: the basic offset table
-        let table = f.offset_table();
+        let table = f.offset_table_for_write();
+        let table = table.as_slice();
         let mut table_bytes = Vec::with_capacity(table.len() * 4);
         for offset in table {
             table_bytes.extend_from_slice(&match syntax.endian() {
@@ -543,6 +598,7 @@ impl DicomWriter {
     fn write_binary<W: Write>(
         &self,
         e: &DicomElement,
+        vr: Vr,
         syntax: &TransferSyntax,
         out: &mut ByteTargetWriter<W>,
     ) -> Result<u64, Error> {
@@ -552,8 +608,17 @@ impl DicomWriter {
             }));
         };
         let size = buffer.size();
+        if is_fixed_width_binary(vr) && size % (vr.unit_size() as u64) != 0 {
+            return Err(Error::other(format!(
+                "{}: {} value length {} is not a multiple of the {}-byte VR unit",
+                e.tag(),
+                vr.code(),
+                size,
+                vr.unit_size()
+            )));
+        }
         let pad = size % 2;
-        let mut written = self.write_header(e.tag(), e.vr(), Some(size + pad), syntax, out)?;
+        let mut written = self.write_header(e.tag(), vr, Some(size + pad), syntax, out)?;
         // GE Implicit VR Big Endian keeps the dataset little endian but puts
         // native Pixel Data on the wire as big-endian OW words, whatever the
         // source VR. Odd streams are padded to a whole word *before* swapping
@@ -561,7 +626,7 @@ impl DicomWriter {
         let ge_pixel = syntax.swap_pixel_data()
             && !syntax.is_encapsulated()
             && e.tag() == &Tag::PIXEL_DATA
-            && matches!(e.vr(), Vr::Ob | Vr::Ow);
+            && matches!(vr, Vr::Ob | Vr::Ow);
         let padded: Option<std::sync::Arc<dyn ByteBuffer>> = if ge_pixel && pad == 1 {
             Some(std::sync::Arc::new(CompositeBuffer::new(vec![
                 buffer.clone(),
@@ -574,7 +639,7 @@ impl DicomWriter {
             Some(padded) => padded.as_ref(),
             None => buffer.as_ref(),
         };
-        if ge_pixel && e.vr() == Vr::Ob {
+        if ge_pixel && vr == Vr::Ob {
             // Source OB is a packed low-byte-first stream (PS3.5 §8.2:
             // implicit native Pixel Data is always OW). Swap every pair to
             // big-endian wire order independently of the host byte order.
@@ -602,13 +667,13 @@ impl DicomWriter {
             written += write_buffer(
                 out,
                 streamed,
-                e.vr().byte_swap_size(),
+                vr.byte_swap_size(),
                 syntax.endian(),
                 self.options.large_object_size,
             )?;
         }
         if !ge_pixel && pad == 1 {
-            out.write_u8(e.vr().padding()).map_err(io_err)?;
+            out.write_u8(vr.padding()).map_err(io_err)?;
             written += 1;
         }
         Ok(written)
@@ -686,13 +751,14 @@ impl DicomWriter {
             if item.tag().is_group_length() {
                 continue;
             }
-            total += self.item_len(item, syntax, charset)?;
+            total += self.item_len(ds, item, syntax, charset)?;
         }
         Ok(total)
     }
 
     fn item_len(
         &self,
+        ds: &Dataset,
         item: &DicomItem,
         syntax: &TransferSyntax,
         charset: Option<&Charsets>,
@@ -710,25 +776,12 @@ impl DicomWriter {
         Ok(match item {
             DicomItem::Element(e) => {
                 ensure_resolved_value(e)?;
-                // Measuring a byte-backed value uses `size()`; only a lazy
-                // string is encoded (and therefore materialized) here.
-                let value_len = match e.value() {
-                    ElementValue::Bytes(buffer) => {
-                        let size = buffer.size();
-                        size + size % 2
-                    }
-                    ElementValue::Str(_) => match encode_value(e, charset)? {
-                        Some(bytes) => {
-                            let len = bytes.len() as u64;
-                            len + len % 2
-                        }
-                        None => 0,
-                    },
+                let size = match e.value() {
+                    ElementValue::Bytes(buffer) => Some(buffer.size()),
+                    ElementValue::Str(_) => None,
                 };
-                // A value longer than the 32-bit length field cannot be encoded;
-                // `write_header` already rejects it, so the length API must too.
-                u32_length(e.tag(), value_len)?;
-                leaf_len(e.tag(), e.vr(), value_len, syntax)
+                let vr = self.resolved_element_vr(ds, e, syntax, size)?;
+                self.element_leaf_len(e, vr, syntax, charset, size)?
             }
             DicomItem::Sequence(seq) => {
                 let body = self.sequence_body_len(seq, syntax, charset)?;
@@ -751,6 +804,105 @@ impl DicomWriter {
                 total + 8
             }
         })
+    }
+
+    /// Effective VR for an element: normalizes standard tags to the dictionary
+    /// VR, normalizes a private creator slot to LO, and enforces the
+    /// fixed-width unit rule (rejecting or writing as UN).
+    fn resolved_element_vr(
+        &self,
+        ds: &Dataset,
+        e: &DicomElement,
+        syntax: &TransferSyntax,
+        byte_size: Option<u64>,
+    ) -> Result<Vr, Error> {
+        let old = e.vr();
+        let mut vr = old;
+        if self.options.vr_normalization == VrNormalization::Normalize {
+            if e.tag().is_private_creator_slot() {
+                if old.is_string() && old != Vr::Lo {
+                    vr = Vr::Lo;
+                }
+            } else if old != Vr::Un && !e.tag().is_private() {
+                if let Some(entry) = crate::model::dictionary::dictionary().find_entry(e.tag()) {
+                    if entry.keyword != "Unknown"
+                        && !entry.vrs.is_empty()
+                        && !entry.vrs.contains(&old)
+                    {
+                        vr = choose_canonical_vr(ds, e.tag(), &entry.vrs, syntax);
+                    }
+                }
+            }
+        }
+        if vr != old {
+            let safe = if old.is_string() && vr.is_string() {
+                true
+            } else {
+                !old.is_string()
+                    && !vr.is_string()
+                    && old.unit_size() > 0
+                    && old.unit_size() == vr.unit_size()
+            };
+            if !safe {
+                return Err(Error::other(format!(
+                    "{}: cannot normalize VR {} to {}; set WriteOptions::vr_normalization \
+                     to VrNormalization::Preserve to keep the source VR",
+                    e.tag(),
+                    old.code(),
+                    vr.code()
+                )));
+            }
+        }
+        if let Some(size) = byte_size {
+            if is_fixed_width_binary(vr) && size % (vr.unit_size() as u64) != 0 {
+                match self.options.wrong_length_binary {
+                    WrongLengthBinary::Reject => {
+                        return Err(Error::other(format!(
+                            "{}: {} value length {} is not a multiple of the {}-byte VR unit",
+                            e.tag(),
+                            vr.code(),
+                            size,
+                            vr.unit_size()
+                        )));
+                    }
+                    WrongLengthBinary::WriteAsUn => vr = Vr::Un,
+                }
+            }
+        }
+        Ok(vr)
+    }
+
+    /// Measured leaf size for an element written with effective VR `vr`.
+    fn element_leaf_len(
+        &self,
+        e: &DicomElement,
+        vr: Vr,
+        syntax: &TransferSyntax,
+        charset: Option<&Charsets>,
+        byte_size: Option<u64>,
+    ) -> Result<u64, Error> {
+        let value_len = match byte_size {
+            Some(_) if matches!(vr, Vr::Ae | Vr::Ui) => {
+                let len = normalized_small_string_bytes(e, vr)?.len() as u64;
+                len + len % 2
+            }
+            Some(size) => size + size % 2,
+            None => match encode_value(e, vr, charset)? {
+                Some(bytes) => {
+                    let len = bytes.len() as u64;
+                    len + len % 2
+                }
+                None => {
+                    return Err(Error::Data(DataError::Other {
+                        message: format!("{}: expected a byte value", e.tag()),
+                    }))
+                }
+            },
+        };
+        // A value longer than the 32-bit length field cannot be encoded;
+        // `write_header` already rejects it, so the length API must too.
+        u32_length(e.tag(), value_len)?;
+        Ok(leaf_len(e.tag(), vr, value_len, syntax))
     }
 
     fn sequence_body_len(
@@ -780,7 +932,7 @@ impl DicomWriter {
     ) -> Result<u32, Error> {
         let mut total = 0u64;
         for item in ds.enumerate_group(group) {
-            total += self.item_len(item, syntax, charset)?;
+            total += self.item_len(ds, item, syntax, charset)?;
         }
         u32::try_from(total).map_err(|_| length_overflow(&Tag::new(group, 0x0000), total))
     }
@@ -865,23 +1017,39 @@ pub fn remove_group_lengths(ds: &mut Dataset, first_level_only: bool) {
 /// (`item_len`) and the written bytes always agree without materialization.
 fn encode_value<'a>(
     e: &'a DicomElement,
+    vr: Vr,
     charset: Option<&Charsets>,
 ) -> Result<Option<std::borrow::Cow<'a, [u8]>>, Error> {
-    if !e.vr().is_string() {
+    if !vr.is_string() {
         return Ok(None);
     }
     let ElementValue::Str(text) = e.value() else {
         // Unreachable from the writer: both call sites stream `Bytes` first.
         return Ok(None);
     };
+    if vr == Vr::Ae {
+        let value = normalize_ae_value(e.tag(), text)?;
+        return Ok(Some(std::borrow::Cow::Owned(value.as_bytes().to_vec())));
+    }
+    if vr == Vr::Ui {
+        let value = normalize_ui_value(e.tag(), text)?;
+        return Ok(Some(std::borrow::Cow::Owned(value.as_bytes().to_vec())));
+    }
     if e.tag().is_private_creator_slot() {
         return Ok(Some(std::borrow::Cow::Borrowed(text.as_bytes())));
+    }
+    if text.contains('\0') {
+        return Err(Error::other(format!(
+            "{}: {:?} value contains an embedded NUL character",
+            e.tag(),
+            vr
+        )));
     }
     let bytes = match charset {
         // Every encoder preserves pure ASCII. UTF-8 without a
         // designation also preserves the entire input byte-for-byte.
         Some(c)
-            if e.vr().is_character_encoded()
+            if vr.is_character_encoded()
                 && !(text.is_ascii()
                     || (c.first == encoding_rs::UTF_8
                         && c.first_designator.is_none()
@@ -891,7 +1059,7 @@ fn encode_value<'a>(
                 text,
                 c.first,
                 &c.alternates,
-                e.vr() == Vr::Pn,
+                vr == Vr::Pn,
                 c.first_designator,
                 c.strict_ascii,
                 c.strict_jis0201,
@@ -903,12 +1071,12 @@ fn encode_value<'a>(
             // DA, TM, DT, AS, DS, IS, UI, UR) stays in the Default Character
             // Repertoire, so a declared character set does not license writing
             // UTF-8 bytes into them.
-            if !e.vr().is_character_encoded() && !text.is_ascii() {
+            if !vr.is_character_encoded() && !text.is_ascii() {
                 return Err(Error::other(format!(
                     "{}: {:?} must use the Default Character Repertoire, \
                      not the declared character set",
                     e.tag(),
-                    e.vr()
+                    vr
                 )));
             }
             std::borrow::Cow::Borrowed(text.as_bytes())
@@ -920,7 +1088,9 @@ fn encode_value<'a>(
         None => {
             if !text.is_ascii() {
                 return Err(Error::other(format!(
-                    "{}: non-ASCII text requires a declared character set",
+                    "{}: non-ASCII text requires a declared character set \
+                     (or open with ReadOptions::fallback_encoding/open_with_encoding \
+                     and declare it explicitly)",
                     e.tag()
                 )));
             }
@@ -928,6 +1098,70 @@ fn encode_value<'a>(
         }
     };
     Ok(Some(bytes))
+}
+
+/// Validates and canonicalizes an AE value: trim insignificant leading/trailing
+/// spaces and NULs, enforce the 16-byte printable Default Character
+/// Repertoire limit and reject the multi-value backslash (PS3.5 Table 6.2-1).
+fn normalize_ae_value<'a>(tag: &Tag, text: &'a str) -> Result<&'a str, Error> {
+    let value = crate::model::padding::trim_ae_title(text);
+    if value.len() > 16 {
+        return Err(Error::other(format!(
+            "{tag}: AE value is {} bytes after trimming, exceeding the 16-byte limit",
+            value.len()
+        )));
+    }
+    if value.chars().any(|c| {
+        let code = c as u32;
+        !(0x20..=0x7E).contains(&code) || c == '\\'
+    }) {
+        return Err(Error::other(format!(
+            "{tag}: AE value contains a character outside the printable Default \
+             Character Repertoire or a backslash"
+        )));
+    }
+    Ok(value)
+}
+
+/// Validates and canonicalizes a UI value: strip trailing legacy SPACE/NUL
+/// padding and require one or more valid UID components (PS3.5 Table 6.2-1).
+fn normalize_ui_value<'a>(tag: &Tag, text: &'a str) -> Result<&'a str, Error> {
+    let value = crate::model::padding::trim_uid(text);
+    if value.is_empty() {
+        return Ok(value);
+    }
+    if value
+        .chars()
+        .any(|c| !(c.is_ascii_digit() || c == '.' || c == '\\'))
+        || !value.split('\\').all(crate::model::uid::Uid::is_valid)
+    {
+        return Err(Error::other(format!("{tag}: invalid UI value")));
+    }
+    Ok(value)
+}
+
+/// Byte-backed AE/UI values are tiny and must still obey the write-time
+/// padding/validity rules, so they are normalized instead of streamed raw.
+fn normalized_small_string_bytes(e: &DicomElement, vr: Vr) -> Result<Vec<u8>, Error> {
+    let buffer = e.value().as_buffer().ok_or_else(|| {
+        Error::Data(DataError::Other {
+            message: format!("{}: expected a byte value", e.tag()),
+        })
+    })?;
+    let data = buffer.data()?;
+    let text = std::str::from_utf8(&data).map_err(|_| {
+        Error::other(format!(
+            "{}: {:?} value is not valid ASCII text",
+            e.tag(),
+            vr
+        ))
+    })?;
+    let value = match vr {
+        Vr::Ae => normalize_ae_value(e.tag(), text)?,
+        Vr::Ui => normalize_ui_value(e.tag(), text)?,
+        _ => text,
+    };
+    Ok(value.as_bytes().to_vec())
 }
 
 /// PS3.5 §6.2.1: under a multi-valued Specific Character Set, the alphabetic
@@ -983,13 +1217,20 @@ fn check_private_creator_item(item: &DicomItem) -> Result<(), Error> {
         return Err(private_creator_error(
             tag,
             format!(
-                "Private Creator Data Elements must use VR LO (PS3.5 §7.8.1), not {}",
+                "Private Creator Data Elements must be a string element (PS3.5 §7.8.1), not {}",
                 item.vr().code()
             ),
         ));
     };
-    crate::validation::validate_private_creator_vr(element.vr())
-        .map_err(|reason| private_creator_error(tag, reason))?;
+    if !element.vr().is_string() {
+        return Err(private_creator_error(
+            tag,
+            format!(
+                "Private Creator Data Elements must be a string VR (PS3.5 §7.8.1), not {}",
+                element.vr().code()
+            ),
+        ));
+    }
     match element.value() {
         ElementValue::Str(text) => {
             crate::validation::validate_private_creator_bytes(text.as_bytes())
@@ -1035,6 +1276,40 @@ fn effective_vr(vr: Vr, value_len: u64) -> (Vr, bool) {
     } else {
         (vr, long_form)
     }
+}
+
+/// True when `vr` carries fixed-width binary values whose byte length must be a
+/// whole multiple of the VR unit (PS3.5 §6.2, Table 6.2-1).
+fn is_fixed_width_binary(vr: Vr) -> bool {
+    !vr.is_string() && vr.unit_size() > 1
+}
+
+/// Chooses the dictionary VR for a standard tag whose dictionary row allows
+/// more than one VR, using the surrounding dataset for the contextual choice
+/// (PS3.5 §8.2 and PS3.3 C.7.6.3.1.2 Note).
+fn choose_canonical_vr(ds: &Dataset, tag: &Tag, vrs: &[Vr], syntax: &TransferSyntax) -> Vr {
+    if vrs.len() == 1 {
+        return vrs[0];
+    }
+    if vrs.contains(&Vr::Ob) && vrs.contains(&Vr::Ow) {
+        let bits_allocated = ds.try_get::<u16>(Tag::new(0x0028, 0x0100));
+        if *tag == Tag::new(0x7FE0, 0x0010)
+            && (syntax.is_encapsulated()
+                || (syntax.is_explicit_vr() && bits_allocated.is_some_and(|bits| bits <= 8)))
+        {
+            return Vr::Ob;
+        }
+        return Vr::Ow;
+    }
+    if vrs.contains(&Vr::Us) && vrs.contains(&Vr::Ss) {
+        let representation = ds.try_get::<u16>(Tag::new(0x0028, 0x0103));
+        return if representation == Some(1) {
+            Vr::Ss
+        } else {
+            Vr::Us
+        };
+    }
+    vrs[0]
 }
 
 fn leaf_len(tag: &Tag, vr: Vr, value_len: u64, syntax: &TransferSyntax) -> u64 {
@@ -1308,29 +1583,25 @@ mod tests {
     }
 
     #[test]
-    fn ge_swap_pixel_data_pads_odd_ow_before_word_conversion() {
-        // Pad the trailing byte to a whole host word before swapping: an odd
-        // 3-byte OW source must not swap its first pair and trail the pad.
+    fn ge_swap_pixel_data_rejects_odd_ow_length() {
+        // A fixed-width OW value must be a whole number of 2-byte words; the
+        // writer no longer pads an odd 3-byte source into a different value.
         let mut ds = Dataset::new();
+        ds.set_validation(false);
         ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
             Tag::PIXEL_DATA,
             Vr::Ow,
             Arc::new(MemoryBuffer::from(vec![0x11, 0x22, 0x33])),
         )));
         let ge = syntaxes::GE_PRIVATE_IMPLICIT_VR_BIG_ENDIAN.clone();
-        let wire = encode(&ds, &ge, WriteOptions::default());
-        let expected_payload: Vec<u8> = [
-            u16::from_ne_bytes([0x11, 0x22]),
-            u16::from_ne_bytes([0x33, 0x00]),
-        ]
-        .into_iter()
-        .flat_map(u16::to_be_bytes)
-        .collect();
-        assert_eq!(
-            &wire[8..],
-            expected_payload.as_slice(),
-            "the zero pad belongs to the last word before byte-order conversion"
-        );
+        let mut out = Vec::new();
+        let error = DicomWriter::default()
+            .write_dataset(&ds, &ge, &mut out)
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("not a multiple of the 2-byte VR unit"));
+        assert!(out.is_empty());
     }
 
     #[test]
@@ -1736,11 +2007,6 @@ mod tests {
             Arc::new(StreamOnlyBuffer(b"ACME".to_vec())),
         ));
         invalid.push(("UN", un));
-
-        let mut sh = Dataset::new();
-        sh.set_validation(false);
-        sh.insert_or_update(DicomElement::new_str(slot.clone(), Vr::Sh, "ACME"));
-        invalid.push(("SH", sh));
 
         let mut sq = Dataset::new();
         sq.set_validation(false);
@@ -2878,6 +3144,207 @@ mod tests {
             "widget"
         );
     }
+
+    #[test]
+    fn fixed_width_binary_lengths_reject_or_write_as_un() {
+        let tag = Tag::new(0x0009, 0x1001);
+        for (vr, bytes) in [
+            (Vr::Us, vec![1u8, 2, 3]),
+            (Vr::Ul, vec![1u8, 2, 3, 4, 5]),
+            (Vr::At, vec![8u8, 0, 16]),
+            (Vr::Fd, vec![0u8; 4]),
+        ] {
+            let mut ds = Dataset::new();
+            ds.set_validation(false);
+            ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+                tag.clone(),
+                vr,
+                Arc::new(MemoryBuffer::from(bytes.clone())),
+            )));
+            let writer = DicomWriter::default();
+            let mut out = Vec::new();
+            assert!(
+                writer.write_dataset(&ds, &le(), &mut out).is_err(),
+                "{vr:?} {} bytes must be rejected",
+                bytes.len()
+            );
+            assert!(out.is_empty());
+            assert!(writer.dataset_length(&ds, &le()).is_err());
+
+            let lenient = DicomWriter::new(WriteOptions {
+                wrong_length_binary: WrongLengthBinary::WriteAsUn,
+                ..WriteOptions::default()
+            });
+            let mut out = Vec::new();
+            lenient.write_dataset(&ds, &le(), &mut out).unwrap();
+            let back = parse_dataset_bytes(&out, &le()).unwrap();
+            let element = back.get_element(&tag).unwrap();
+            assert_eq!(element.vr(), Vr::Un);
+            let raw = element.value().as_buffer().unwrap().data().unwrap();
+            let mut expected = bytes.clone();
+            if expected.len() % 2 == 1 {
+                expected.push(0);
+            }
+            assert_eq!(raw.as_ref(), expected.as_slice());
+        }
+
+        // Whole-unit values are still accepted under the default policy.
+        let mut good = Dataset::new();
+        good.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            tag,
+            Vr::At,
+            Arc::new(MemoryBuffer::from(vec![8u8, 0, 16, 0])),
+        )));
+        assert!(DicomWriter::default()
+            .write_dataset(&good, &le(), &mut Vec::new())
+            .is_ok());
+    }
+
+    #[test]
+    fn standard_tag_vr_is_normalized_on_write_and_preserved_on_request() {
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_str(Tag::SERIES_DESCRIPTION, Vr::Pn, "Series A");
+        ds.insert_str(Tag::new(0x0009, 0x1001), Vr::Pn, "PRIVATE");
+
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(
+            back.item(&Tag::SERIES_DESCRIPTION).unwrap().vr(),
+            Vr::Lo,
+            "standard tag is written with its dictionary VR"
+        );
+        assert_eq!(
+            back.item(&Tag::new(0x0009, 0x1001)).unwrap().vr(),
+            Vr::Pn,
+            "private tags are not normalized"
+        );
+
+        let preserve = encode(
+            &ds,
+            &le(),
+            WriteOptions {
+                vr_normalization: VrNormalization::Preserve,
+                ..WriteOptions::default()
+            },
+        );
+        let back = parse_dataset_bytes(&preserve, &le()).unwrap();
+        assert_eq!(back.item(&Tag::SERIES_DESCRIPTION).unwrap().vr(), Vr::Pn);
+
+        // A conversion between string and binary is unsafe: Normalize rejects
+        // it rather than reinterpreting the bytes.
+        let mut bad = Dataset::new();
+        bad.set_validation(false);
+        bad.insert_str(Tag::ROWS, Vr::Lo, "not-a-number");
+        let error = DicomWriter::default()
+            .write_dataset(&bad, &le(), &mut Vec::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("cannot normalize VR"), "{error}");
+    }
+
+    #[test]
+    fn contextual_multi_vr_uses_pixel_representation() {
+        // (0028,0106) Smallest Image Pixel Value is US or SS. A binary value
+        // carrying the same 2-byte unit is re-labelled using Pixel Representation.
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_value(Tag::PIXEL_REPRESENTATION, 1u16);
+        ds.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::new(0x0028, 0x0106),
+            Vr::Ow,
+            Arc::new(MemoryBuffer::from(vec![0xFFu8, 0xFF])),
+        )));
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        assert!(
+            bytes.windows(2).any(|window| window == b"SS"),
+            "signed pixel representation selects SS"
+        );
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.item(&Tag::new(0x0028, 0x0106)).unwrap().vr(), Vr::Ss);
+    }
+
+    #[test]
+    fn string_padding_is_normalized_and_embedded_nul_is_rejected() {
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_str(Tag::STUDY_INSTANCE_UID, Vr::Ui, "1.2.3 ");
+        ds.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe^John");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::STUDY_INSTANCE_UID).unwrap(), "1.2.3");
+        assert!(
+            bytes.windows(2).any(|window| window == b"UI"),
+            "UI element was written"
+        );
+
+        let mut bad = Dataset::new();
+        bad.set_validation(false);
+        bad.insert_str(Tag::PATIENT_NAME, Vr::Pn, "Doe\0John");
+        assert!(DicomWriter::default()
+            .write_dataset(&bad, &le(), &mut Vec::new())
+            .is_err());
+    }
+
+    #[test]
+    fn ae_values_are_trimmed_validated_and_bounded() {
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_str(Tag::RETRIEVE_AE_TITLE, Vr::Ae, " SCP ");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::RETRIEVE_AE_TITLE).unwrap(), "SCP");
+
+        let mut long = Dataset::new();
+        long.set_validation(false);
+        long.insert_str(Tag::RETRIEVE_AE_TITLE, Vr::Ae, "SEVENTEEN_CHARS_X");
+        let error = DicomWriter::default()
+            .write_dataset(&long, &le(), &mut Vec::new())
+            .unwrap_err();
+        assert!(error.to_string().contains("16-byte limit"), "{error}");
+
+        let mut blank = Dataset::new();
+        blank.set_validation(false);
+        blank.insert_str(Tag::RETRIEVE_AE_TITLE, Vr::Ae, "   ");
+        let bytes = encode(&blank, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::RETRIEVE_AE_TITLE).unwrap(), "");
+
+        // Byte-backed AE/UI values follow the same normalization.
+        let mut byte_backed = Dataset::new();
+        byte_backed.set_validation(false);
+        byte_backed.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::RETRIEVE_AE_TITLE,
+            Vr::Ae,
+            Arc::new(MemoryBuffer::from(b" SCP ".to_vec())),
+        )));
+        byte_backed.insert_or_update(DicomItem::Element(DicomElement::new_bytes(
+            Tag::STUDY_INSTANCE_UID,
+            Vr::Ui,
+            Arc::new(MemoryBuffer::from(b"1.2.3 ".to_vec())),
+        )));
+        let bytes = encode(&byte_backed, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.get_str(Tag::RETRIEVE_AE_TITLE).unwrap(), "SCP");
+        assert_eq!(back.get_str(Tag::STUDY_INSTANCE_UID).unwrap(), "1.2.3");
+
+        let mut invalid_ui = Dataset::new();
+        invalid_ui.set_validation(false);
+        invalid_ui.insert_str(Tag::STUDY_INSTANCE_UID, Vr::Ui, "not-a-uid");
+        assert!(DicomWriter::default()
+            .write_dataset(&invalid_ui, &le(), &mut Vec::new())
+            .is_err());
+    }
+
+    #[test]
+    fn private_creator_string_vr_is_normalized_to_lo() {
+        let slot = Tag::new(0x0029, 0x0010);
+        let mut ds = Dataset::new();
+        ds.set_validation(false);
+        ds.insert_str(slot.clone(), Vr::Sh, "ACME");
+        let bytes = encode(&ds, &le(), WriteOptions::default());
+        let back = parse_dataset_bytes(&bytes, &le()).unwrap();
+        assert_eq!(back.item(&slot).unwrap().vr(), Vr::Lo);
+    }
 }
 
 #[cfg(test)]
@@ -2898,7 +3365,7 @@ mod coverage_tests {
         let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
         let mut target = ByteTargetWriter::new(Vec::new(), Endian::Little);
         let error = DicomWriter::default()
-            .write_binary(&element, &syntax, &mut target)
+            .write_binary(&element, Vr::Implicit, &syntax, &mut target)
             .unwrap_err();
         assert!(matches!(error, Error::Data(_)));
     }

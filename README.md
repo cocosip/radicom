@@ -420,18 +420,28 @@ let mut ds = Dataset::new();
 ds.insert_str(Tag::PATIENT_ID, Vr::Lo, "12345");
 ```
 
-`WriteOptions` controls sequence/item lengths and group-length emission:
+`WriteOptions` controls sequence/item lengths, group-length emission, and the strict-output
+compatibility policies:
 
 ```rust
-use radicom::io::writer::WriteOptions;
+use radicom::io::writer::{VrNormalization, WriteOptions, WrongLengthBinary};
 
 let options = WriteOptions {
     explicit_length_sequences: true,      // defined instead of undefined length
     explicit_length_sequence_items: true,
     keep_group_lengths: false,            // recalculate rather than strip (GGGG,0000)
+    vr_normalization: VrNormalization::Normalize, // rewrite standard tags to dictionary VR
+    wrong_length_binary: WrongLengthBinary::Reject, // never zero-pad a bad binary length
     ..Default::default()
 };
 ```
+
+The defaults write standard-compliant output: fixed-width binary values whose byte length is not a
+multiple of the VR unit are rejected, standard tags are normalized to their dictionary VR when the
+conversion is safe, AE titles are trimmed to at most 16 printable ASCII bytes, UI/string padding is
+normalized, and a private creator slot is written as `LO`. For legacy round-trips,
+`VrNormalization::Preserve` keeps the source VR and `WrongLengthBinary::WriteAsUn` writes the raw
+bytes under `UN` instead of rejecting them.
 
 Saved files identify the implementation as `RADICOM <version>` in `(0002,0013) Implementation Version
 Name`; the value is derived from the package version at build time, so a release bump renames it
@@ -933,6 +943,25 @@ commit subject between the previous tag and this one, plus a `compare` link (the
 history and omits the link). To (re)generate the notes for a tag that was already published, run the `Release`
 workflow manually (**Actions → Release → Run workflow**) with that tag — a manual run never publishes crates.
 
+### Unreleased behavior changes
+
+The writer now enforces the strict-output defaults described under Writing a DICOM File:
+fixed-width binary values with a length that is not a multiple of their VR unit are rejected unless
+`WrongLengthBinary::WriteAsUn` is selected; standard tags are normalized to their dictionary VR
+unless `VrNormalization::Preserve` is selected; AE titles are trimmed and validated against the
+16-byte limit; embedded NULs in string values are rejected; and legacy padding is normalized on
+write.
+
+The read path now trims NUL/SPACE padding on string values (including legacy NUL-padded private
+creators and SPACE-padded UIDs), accepts any string VR for a private creator slot, supports T1/T2
+headers in the file meta group and bare-dataset probe, probes a legacy 128-byte preamble without
+`DICM`, and maps odd-fragment Basic Offset Table offsets through the declared wire lengths.
+`ReadOptions` gained `inherit_private_creator` (default `false`), and `ServerOptions` /
+`ClientOptions` gained `convert_wrong_length_to_un` (default `false`). The default server transfer
+syntax list now also accepts Explicit VR Big Endian and Deflated Explicit VR Little Endian, and a
+non-conformant A-ASSOCIATE-AC that lists several transfer syntaxes is tolerated by selecting the
+first proposed one. See `docs/changelog.md` for the complete list.
+
 ### Behavior changes in 0.6.0
 
 `0.6.0` raises the workspace MSRV from Rust 1.89 to Rust 1.100.1 — the newest minor line with a
@@ -946,9 +975,9 @@ build the workspace.
 `0.5.2` makes Photometric Interpretation parsing tolerant of non-conformant NUL padding and accepts the
 legacy `MONOCHROME` value as `MONOCHROME2`, matching fo-dicom. Files whose CS `(0028,0004)` ends in
 `\0` (instead of the standard space pad) now render: `MONOCHROME2\0` no longer fails as an unknown
-interpretation, and `MONOCHROME1\0` keeps its inverted display polarity, including icons. The reader
-still keeps the original element value; all PI lookups now share
-`PhotometricInterpretation::from_dataset` / `parse`.
+interpretation, and `MONOCHROME1\0` keeps its inverted display polarity, including icons. The
+current reader also trims the NUL padding from the stored string value (see Unreleased); all PI
+lookups share `PhotometricInterpretation::from_dataset` / `parse`.
 
 ### Behavior changes in 0.5.1
 

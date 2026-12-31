@@ -19,10 +19,11 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::error::{NetworkError, Result};
+use crate::error::Result;
 use crate::server::{ConnectedClients, DicomServer, ServerOptions};
 use crate::services::ServiceProvider;
 use crate::store::StoreSink;
+use radicom::model::padding::trim_ae_title;
 
 /// Configuration for a hosted DICOM server.
 #[derive(Debug, Clone)]
@@ -63,7 +64,7 @@ impl HostedServerConfig {
     /// The `ServerOptions` this config maps onto.
     fn server_options(&self) -> ServerOptions {
         ServerOptions {
-            called_ae_title: Some(self.ae_title.clone()),
+            called_ae_title: Some(trim_ae_title(&self.ae_title).to_string()),
             max_clients: self.max_clients,
             store_sink: match &self.store_sink {
                 Some(dir) => StoreSink::SpoolToDir(dir.clone()),
@@ -75,18 +76,14 @@ impl HostedServerConfig {
         }
     }
 
-    /// Validates the AE title (PS3.5: ≤16 printable chars, no leading/trailing
-    /// space). Returns the offending reason on failure.
+    /// Validates the AE title (PS3.5: ≤16 printable chars; leading/trailing
+    /// spaces are insignificant and trimmed). Returns the offending reason on
+    /// failure.
     ///
     /// Reuses the wire-level rule the SCU applies to its own titles, so the two
     /// sides of the library cannot disagree about what a legal AE title is.
     fn validate(&self) -> Result<()> {
-        let ae = &self.ae_title;
-        if ae.starts_with(' ') || ae.ends_with(' ') {
-            return Err(NetworkError::protocol(
-                "AE title must not have leading/trailing spaces",
-            ));
-        }
+        let ae = trim_ae_title(&self.ae_title);
         crate::pdu::validate_ae_title(ae)
     }
 }
@@ -536,7 +533,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ae_title_with_padding_spaces_is_rejected() {
+    async fn an_ae_title_with_padding_spaces_is_trimmed_and_accepted() {
         for ae_title in [" PADDED", "PADDED "] {
             let server = HostedDicomServer::new(
                 HostedServerConfig {
@@ -545,15 +542,12 @@ mod tests {
                 },
                 EchoOnly,
             );
-            let error = server
+            server
                 .start()
                 .await
-                .expect_err("padding is not an AE title");
-            assert!(
-                error.to_string().contains("leading/trailing spaces"),
-                "{error}"
-            );
-            assert!(!server.health().listening);
+                .unwrap_or_else(|e| panic!("{ae_title:?} must be accepted after trimming: {e}"));
+            assert!(server.health().listening);
+            server.stop().await.unwrap();
         }
     }
 

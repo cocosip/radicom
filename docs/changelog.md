@@ -2,16 +2,71 @@
 
 ## [Unreleased]
 
+### Added
+
+- `WriteOptions::vr_normalization` (`VrNormalization::Normalize` default,
+  `VrNormalization::Preserve` legacy round-trip mode) rewrites a standard tag whose stored VR
+  differs from its dictionary VR when the conversion is safe; unsafe conversions are typed errors.
+  Multi-VR rows use dataset context (`PixelRepresentation` for `US`/`SS`,
+  `BitsAllocated`/encapsulated syntax for `OB`/`OW`).
+- `WriteOptions::wrong_length_binary` (`WrongLengthBinary::Reject` default,
+  `WrongLengthBinary::WriteAsUn` raw-bytes-under-`UN` compatibility mode) enforces that
+  fixed-width binary values are a whole multiple of their VR unit on both write and length paths.
+- `ReadOptions::inherit_private_creator` (default `false`) lets a legacy file whose private creator
+  is declared only at a parent level bind private tags inside nested Items. Item-local creators
+  still override and never leak to parent or siblings.
+- `ServerOptions::convert_wrong_length_to_un` and `ClientOptions::convert_wrong_length_to_un`
+  (default `false`) thread the pydicom-compatible wrong-length conversion through every received
+  dataset decode path.
+- `radicom::model::padding` centralizes DICOM string padding rules (`trim_ae_title`, `trim_uid`,
+  `trim_trailing_padding`, `trim_string_padding`) for the reader, writer, validation, JSON/XML and
+  network layers.
+
 ### Changed
 
 - Callers matching `Error::Reader(ReaderError::Other)` for an inflated size limit should now match
   `Error::Io` with `ErrorKind::FileTooLarge`. Deflate spill failures retain their I/O kind.
+- New option fields: `ReadOptions::inherit_private_creator`, `WriteOptions::vr_normalization`,
+  `WriteOptions::wrong_length_binary`, and `ServerOptions`/`ClientOptions::convert_wrong_length_to_un`.
+  A struct literal that names every field must add them, or spread `..Default::default()`.
 - Malformed query and retrieve Identifiers return `0xC000`. Resource failures return `0xA700` for
   C-FIND and `0xA701` for C-GET and C-MOVE. Non-storage spools are parsed without a full input copy,
   though decoded values still occupy memory.
+- Default `ServerOptions::supported_transfer_syntaxes` now includes Explicit VR Big Endian and
+  Deflated Explicit VR Little Endian in addition to the two little-endian uncompressed syntaxes,
+  matching the transfer syntaxes fo-dicom supports by default.
+- A non-conformant A-ASSOCIATE-AC that lists several transfer syntaxes on an accepted presentation
+  context is tolerated: the client warns and selects the first listed syntax that was actually
+  proposed. Zero syntaxes or a list with none proposed remain protocol errors.
+- The reader trims legacy NUL padding on string VRs and SPACE/NUL padding on `UI`/`AE`, and accepts
+  any string VR (`LO`, `SH`, `ST`, `LT`, `UT`, `UC`, `CS`) in a private creator slot. The default
+  writer normalizes such a slot to `LO`.
+- The file-meta scanner and bare-dataset probe apply the reader's T1/T2 rules; bare datasets are
+  probed by the longest run of consistent element headers across the four candidate syntaxes. A
+  legacy 128-byte preamble without `DICM` is detected at offset 128 and preserved on re-save.
+- Odd-length encapsulated fragments keep their declared wire length for Basic Offset Table
+  matching; frame extraction strips the exposed pad byte, and writing re-bases BOT entries to the
+  padded item offsets.
+- AE titles are trimmed of insignificant leading/trailing spaces and NULs across dataset values,
+  PDU decode/encode, command sets, SCP called-AE comparison, hosting configuration and validation.
+  PDU encoding now rejects an over-long or non-printable title instead of silently truncating it.
 
 ### Fixed
 
+- Fixed-width binary VR values (`AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`, `OF`,
+  `OL`, `OV`, `OW`) are no longer zero-padded into a different value on write.
+- Standard tags with a wrong explicit VR are normalized to their dictionary VR on write instead of
+  preserving a non-conformant VR; private tags are left alone.
+- Embedded NULs in string values are rejected on write; UI surrounding spaces/NULs and AE
+  leading/trailing spaces/NULs are normalized; UI content is validated as UID components; AE
+  values over 16 bytes or with invalid characters are rejected. Byte-backed AE/UI values follow
+  the same normalization.
+- NUL-padded C-MOVE Move Destination and other command-set AE/UID fields decode cleanly, and a
+  called AE with leading/trailing spaces or NUL padding is accepted by the SCP.
+- File meta group T1/T2 VR fallbacks, bare-dataset T1/T2 probing, and legacy 128-byte preambles
+  without `DICM` no longer fail with "bad meta VR" or "cannot determine the transfer syntax".
+- Odd-length fragments combined with a non-empty Basic Offset Table no longer fail frame lookup
+  with "offset table entry is not even"; the written BOT matches the padded fragment stream.
 - Preserve an empty Basic Offset Table when appending frames. Avoid caching every intermediate
   pixel buffer and reuse fragment offsets for multi-frame reads.
 - Write native Pixel Data as OW when decompressing to Implicit VR Little Endian. Apply GE private

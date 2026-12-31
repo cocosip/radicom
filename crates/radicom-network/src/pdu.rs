@@ -6,6 +6,7 @@
 
 use crate::error::{AbortSource, NetworkError, RejectResult, RejectSource, Result};
 use bytes::Bytes;
+use radicom::model::padding::{trim_ae_title, trim_trailing_padding};
 
 /// Upper bound for a received PDU's variable field, excluding its six-byte header.
 ///
@@ -440,16 +441,17 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<u32> {
 
 /// AE titles are 16 bytes, space padded.
 fn decode_ae(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes)
-        .trim_end_matches([' ', '\0'])
-        .to_string()
+    trim_ae_title(&String::from_utf8_lossy(bytes)).to_string()
 }
 
 pub(crate) fn validate_ae_title(value: &str) -> Result<()> {
+    let value = trim_ae_title(value);
     let bytes = value.as_bytes();
     if bytes.is_empty()
         || bytes.len() > 16
-        || bytes.iter().any(|byte| !(0x20..=0x7e).contains(byte))
+        || bytes
+            .iter()
+            .any(|byte| !(0x20..=0x7e).contains(byte) || *byte == b'\\')
     {
         return Err(NetworkError::protocol(
             "AE title must contain 1..=16 printable ASCII bytes",
@@ -458,17 +460,17 @@ pub(crate) fn validate_ae_title(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Pads or truncates an AE title to at most 16 **bytes** (PS3.8 §9.3.2).
-///
-/// The cut lands on a UTF-8 boundary so the value stays valid text instead of
-/// being split mid-sequence; `encode_ae` then pads it to exactly 16 bytes.
+/// Compares two AE titles after trimming insignificant padding.
+pub(crate) fn ae_titles_match(left: &str, right: &str) -> bool {
+    trim_ae_title(left) == trim_ae_title(right)
+}
+
+/// Trims insignificant leading/trailing spaces and NUL padding from an AE
+/// title (PS3.5 Table 6.2-1). Encoding validates the 16-byte limit instead of
+/// silently truncating a caller's title.
 fn into_ae(value: impl Into<String>) -> String {
     let value: String = value.into();
-    let mut end = value.len().min(16);
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    value[..end].to_string()
+    trim_ae_title(&value).to_string()
 }
 
 fn encode_ae(value: &str) -> [u8; 16] {
@@ -912,17 +914,23 @@ fn item_header(buf: &[u8], at: usize) -> Result<(u8, usize, usize)> {
 
 /// Tolerates UID/string padding from nonconforming peers on the read path.
 fn decode_string(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
-        .trim_end_matches(['\0', ' '])
-        .to_string()
+    trim_trailing_padding(&String::from_utf8_lossy(raw)).to_string()
 }
 
 fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
+    let called_ae = trim_ae_title(&a.called_ae);
+    let calling_ae = trim_ae_title(&a.calling_ae);
+    validate_ae_title(called_ae).map_err(|_| {
+        NetworkError::protocol("called AE title must contain 1..=16 printable ASCII bytes")
+    })?;
+    validate_ae_title(calling_ae).map_err(|_| {
+        NetworkError::protocol("calling AE title must contain 1..=16 printable ASCII bytes")
+    })?;
     let mut out = Vec::new();
     out.extend_from_slice(&a.protocol_version.to_be_bytes());
     out.extend_from_slice(&[0, 0]);
-    out.extend_from_slice(&encode_ae(&a.called_ae));
-    out.extend_from_slice(&encode_ae(&a.calling_ae));
+    out.extend_from_slice(&encode_ae(called_ae));
+    out.extend_from_slice(&encode_ae(calling_ae));
     out.extend_from_slice(&[0u8; 32]);
 
     push_item(
@@ -1624,54 +1632,41 @@ mod tests {
 
     #[test]
     fn ae_titles_are_padded_and_trimmed() {
-        let assoc = Associate::new("SHORT", "A-VERY-LONG-AE-TITLE");
+        assert_eq!(decode_ae(b" SCP\0 \0"), "SCP");
+        let assoc = Associate::new(" SHORT ", "A-VERY-LONG-AE");
         let bytes = encode(&Pdu::AssociateRq(assoc));
         // called AE occupies bytes 6+4.. 6+20 and must be space padded
         assert_eq!(&bytes[10..26], b"SHORT           ");
-        // calling AE is truncated to 16 *bytes*
-        assert_eq!(&bytes[26..42], b"A-VERY-LONG-AE-T");
+        assert_eq!(&bytes[26..42], b"A-VERY-LONG-AE  ");
         match decode(&bytes).unwrap() {
             Pdu::AssociateRq(back) => {
                 assert_eq!(back.called_ae, "SHORT", "trailing spaces trimmed");
-                assert_eq!(back.calling_ae, "A-VERY-LONG-AE-T");
+                assert_eq!(back.calling_ae, "A-VERY-LONG-AE");
             }
             other => panic!("expected AssociateRq, got {other:?}"),
         }
     }
 
     #[test]
-    fn ae_titles_are_truncated_by_bytes_not_characters() {
-        // PS3.8 §9.3.2: an AE title is 16 bytes. A multi-byte title must be cut
-        // to at most 16 bytes on a character boundary, never to 16 characters
-        // (which could be 48 bytes and would be split mid-sequence on the wire).
-        let wide = "日本語日本語日本語"; // 9 chars, 27 bytes
-        assert_eq!(wide.len(), 27);
-        let assoc = Associate::new(wide, "SCU");
-        assert!(
-            assoc.called_ae.len() <= 16,
-            "got {} bytes",
-            assoc.called_ae.len()
-        );
-        assert!(
-            wide.starts_with(&assoc.called_ae),
-            "the cut is a prefix, not a re-encoding"
-        );
-
-        let bytes = encode(&Pdu::AssociateRq(assoc));
-        match decode(&bytes).unwrap() {
-            Pdu::AssociateRq(back) => {
-                assert!(
-                    !back.called_ae.contains('\u{FFFD}'),
-                    "no broken UTF-8 on the wire: {:?}",
-                    back.called_ae
-                );
-                assert_eq!(
-                    back.called_ae.len(),
-                    15,
-                    "five 3-byte characters fit in 16 bytes"
-                );
+    fn ae_titles_over_16_bytes_or_non_ascii_are_rejected_on_encode() {
+        // PS3.8 §9.3.2: an AE title is 1..=16 printable ASCII bytes. Encoding
+        // must not silently truncate an over-long title.
+        let long = "A-VERY-LONG-AE-TITLE";
+        assert_eq!(Associate::new("SHORT", long).calling_ae, long);
+        match super::encode(&Pdu::AssociateRq(Associate::new("SHORT", long))) {
+            Err(NetworkError::Protocol(message)) => {
+                assert!(message.contains("16"), "got {message}")
             }
-            other => panic!("expected AssociateRq, got {other:?}"),
+            other => panic!("expected protocol error, got {other:?}"),
+        }
+        let wide = "日本語日本語日本語"; // 9 chars, 27 bytes
+        let assoc = Associate::new(wide, "SCU");
+        assert_eq!(assoc.called_ae, wide, "no silent mangle/truncation");
+        match super::encode(&Pdu::AssociateRq(assoc)) {
+            Err(NetworkError::Protocol(message)) => {
+                assert!(message.contains("printable ASCII"), "got {message}")
+            }
+            other => panic!("expected protocol error, got {other:?}"),
         }
     }
 

@@ -30,8 +30,9 @@ Design principles:
    are injected through a trait plus registry.
 5. **Synchronous core, async network** — the data model and IO are synchronous (FFI-friendly, easy to
    test); the network layer is fully async.
-6. **Lenient reading, strict writing** — the read path tolerates malformed data (T1–T10); the write path
-   guarantees standard compliance.
+6. **Lenient reading, strict writing** — the read path tolerates malformed data (T1–T10, legacy
+   padding and non-conformant network peers); the write path guarantees standard compliance unless
+   an explicit compatibility option asks for a legacy-preserving encoding.
 
 ---
 
@@ -261,10 +262,14 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
   A multi-valued list uses the ISO 2022 code-extension terms
   (Table C.12-3/C.12-4), its first value must be single-byte (an empty first value means
   `ISO 2022 IR 6`) and multi-byte alternates are allowed only from value 2.
-  Private Creator Data Elements `(gggg,00xx)` are LO-only, at most 64 characters, single-valued,
-  and validated and written in the Default Character Repertoire regardless of `(0008,0005)`:
-  non-ASCII, ISO 2022 ESC, control characters including a raw NUL, and the multi-value backslash
-  are rejected (PS3.5 §7.8.1).
+  Private Creator Data Elements `(gggg,00xx)` are at most 64 characters, single-valued, and
+  validated in the Default Character Repertoire regardless of `(0008,0005)`: non-ASCII, ISO 2022
+  ESC, control characters including a raw NUL, and the multi-value backslash are rejected
+  (PS3.5 §7.8.1). Reading accepts a creator slot with any string VR (`LO`, `SH`, `ST`, `LT`, `UT`,
+  `UC`, `CS`) and binds its block; NUL padding is trimmed from the stored value. The default writer
+  normalizes such a slot to `LO`; `WriteOptions::vr_normalization = VrNormalization::Preserve`
+  keeps the source VR. PS3.5 scopes creator reservations to their Item; legacy files that declare
+  a creator only at a parent level can opt into `ReadOptions::inherit_private_creator`.
 
 ---
 
@@ -305,6 +310,16 @@ reinterprets a defined-length value of `AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`,
 raw wire bytes without a byte-order swap (so JSON/XML emit `InlineBinary` and validation accepts it).
 With the default, the VR stays typed and validation/serialization report the malformed length.
 
+T1 and T2 also apply to the file-meta scanner and the bare-dataset probe. A group-0002 element with
+blank VR bytes (`"  "`, T1) takes its length-field width from the group-0002 dictionary VR; an
+unrecognised VR (T2) is read with the implicit 32-bit length layout. A bare dataset is probed by
+walking consecutive element headers under the four candidate syntaxes (Implicit/Explicit VR, little
+and big endian) and selecting the candidate whose headers stay consistent longest; ties keep the
+implicit little-endian reading. A legacy 128-byte preamble without the `DICM` magic is probed at
+offset 128 (meta group or bare dataset) and the preamble bytes are preserved on re-save. ACR-NEMA
+1.0/2.0 recognition codes are classified from `(0008,0010)` but the legacy ACR-NEMA wire encoding is
+not parsed and such files remain unsaveable.
+
 Lenient reading is a core acceptance criterion, not a nicety:
 
 | Rule | Situation | Handling |
@@ -337,6 +352,12 @@ delimiter is kept as raw `UN` rather than parsed as implicit elements inside a b
 A fragment sequence's `FFFE,E0DD` item delimiter **must consume its 4-byte length field**, exactly like
 the `FFFE,E000` item branch does. Breaking out without consuming it desynchronises the stream for every
 remaining element.
+
+An odd-length fragment is exposed padded to even for consumers, but its declared wire length is also
+kept. A Basic Offset Table written against the declared lengths (for example entry `11` after an odd
+3-byte fragment) is matched against the wire layout; frame extraction slices the exposed padded
+buffer back to the declared bytes. On write the odd fragment is padded to even and the Basic Offset
+Table entries are re-based to the padded item offsets, so the written table and fragments agree.
 
 Deflated datasets are decompressed with a hard ceiling of `ReadOptions::max_inflated_bytes`
 (`DEFAULT_MAX_INFLATED_BYTES`, 1 GiB): a small deflate stream can expand enormously, so the reader stops
@@ -377,6 +398,23 @@ in memory where it is and adopt a spooled one (deleting it with the instance).
 ## 8. Writer (WR-01..03)
 
 - Strict output: group lengths, padding and length rules must be compliant.
+- `WriteOptions::vr_normalization` defaults to `VrNormalization::Normalize`: a standard tag whose
+  stored VR differs from its dictionary VR is rewritten when the conversion is safe (string to
+  string, or binary to binary with the same VR unit). Multi-VR rows use the dataset context
+  (`PixelRepresentation` for `US`/`SS`, `BitsAllocated`/encapsulated syntax for `OB`/`OW`). Private
+  tags are not normalized, and an unsafe conversion is a typed error. `VrNormalization::Preserve`
+  keeps the source VR for legacy byte/semantic round-trips; fixed-width unit checks still apply.
+- `WriteOptions::wrong_length_binary` defaults to `WrongLengthBinary::Reject`: a fixed-width binary
+  value (`AT`, `US`, `SS`, `UL`, `SL`, `FL`, `FD`, `SV`, `UV`, `OD`, `OF`, `OL`, `OV`, `OW`) whose
+  byte length is not a whole multiple of its VR unit is rejected instead of being zero-padded into a
+  different value. `WrongLengthBinary::WriteAsUn` writes the raw bytes under `UN` (even-padded).
+  The write and length-measurement paths apply the same check.
+- String padding is normalized on write: AE values have insignificant leading/trailing spaces and
+  NULs trimmed, are limited to 16 printable ASCII bytes (no backslash), and all-blank AE writes as
+  the empty value; UI surrounding spaces/NULs are trimmed, the remaining UID components are
+  validated, and the value is NUL-padded; an embedded NUL in another string VR is rejected. Byte-
+  backed AE/UI values are normalized the same way. The read path accepts one legacy NUL pad on
+  string VRs and trims surrounding spaces/NULs on UI and both ends on AE.
 - Every value is measured once per write: the writer walks the dataset into a `Measured` tree
   (`total`/`vl` per element, payload per item) and the write phase consumes it. An enclosing
   sequence therefore never re-measures a nested value, and a lazy (file-window) buffer is sized
@@ -409,14 +447,13 @@ in memory where it is and adopt a spooled one (deleting it with the instance).
   copies the surrounding bytes verbatim, including undeclared text encodings.
   This operation is for pixel replacement on files whose metadata has already
   been prepared for the output.
-- A file without `(0002,0010)` transfer syntax (a bare dataset) is probed: the first **two** element
-  headers are validated under the candidate syntaxes, little endian first. One header is ambiguous — a
-  `UL`/`OW` value whose bytes read the same under both byte orders, or a zero-length element such as a
-  group length — so the second header is what tells a big-endian file from a little-endian one instead of
-  committing to a wrong byte order from a single field. (An ACR-NEMA recognition code is assigned only
-  after that parse, so it does not choose the probe order.)
-  Bare VR letters are read as ASCII and never reversed, and the probe falls back to implicit VR when
-  explicit-VR headers are implausible.
+- A file without `(0002,0010)` transfer syntax (a bare dataset) is probed by walking up to 64
+  consecutive element headers under Implicit VR LE/BE and Explicit VR LE/BE, choosing the syntax
+  whose headers stay consistent longest. T1/T2 explicit headers are recognised; a wrong candidate
+  desynchronises within one or two elements, and ties keep the implicit little-endian reading.
+  Group-0000 bytes are never accepted as dataset elements. (An ACR-NEMA recognition code is
+  assigned only after that parse, so it does not choose the probe order.)
+  Bare VR letters are read as ASCII and never reversed.
 - An undefined-length first or second element (usually a sequence) must be followed by an item/sequence
   delimiter in the candidate byte order; `0xFFFFFFFF` is identical in both orders, so without this check a
   big-endian sequence header was accepted as little-endian.
@@ -679,7 +716,13 @@ identical, so command goldens and existing callers are unaffected.
   Table 9-18 even when the context is rejected, where the value is not significant and is not tested
   by the receiver. It carries no abstract syntax; the client refills it from its RQ by context id. A
   peer that echoes a redundant abstract syntax is tolerated (it is ignored), and a peer may answer
-  only the contexts it accepted.
+  only the contexts it accepted. A non-conformant AC that lists several transfer syntaxes on an
+  accepted context is tolerated: the client logs a warning and selects the first listed syntax that
+  was actually proposed (zero syntaxes or none proposed remain protocol errors).
+- AE titles in A-ASSOCIATE and command sets trim insignificant leading/trailing spaces and NUL
+  padding on read. PDU encoding validates the 1..=16 printable ASCII rule instead of silently
+  truncating an over-long title. Command-set UIDs and AE fields are trimmed on decode, so a
+  NUL-padded C-MOVE destination is not rejected as an unknown AE.
 - User-information sub-items:
   - Role selection (`0x54`): `uid_len (u16) + uid + scu (1) + scp (1)`.
     Roles describe the association requestor; without a selection for a SOP class, the requestor
@@ -731,6 +774,10 @@ identical, so command goldens and existing callers are unaffected.
 - Pending C-GET/MOVE responses require all four sub-operation counters; terminal responses may omit
   them. N-ACTION/EVENT-REPORT replies preserve the corresponding Type ID when supplied for a reply.
 - Every outstanding request ID stays registered until a terminal response; Pending never retires it.
+- `ServerOptions` and `ClientOptions` expose `convert_wrong_length_to_un` (default `false`),
+  threaded into every received dataset decode path (C-STORE, C-FIND/C-MOVE/C-GET identifiers,
+  N-services and reverse C-STORE). With it enabled, a malformed fixed-width binary value arrives as
+  `UN` with its raw bytes preserved.
 - A C-STORE without a Dataset and a C-FIND without an Identifier are answered with Processing Failure
   and never reach the provider: PS3.7 D.3.3.1 makes those data sets part of the request, and answering
   Success for an instance that was never sent (or for a query with no keys) is worse than failing.
@@ -740,6 +787,12 @@ identical, so command goldens and existing callers are unaffected.
 - `Priority`: Low = 2, Medium = 0, High = 1; the default is Medium.
 
 ### 11.4 Server and client
+
+- The default `ServerOptions::supported_transfer_syntaxes` accepts Implicit VR Little Endian,
+  Explicit VR Little Endian, Explicit VR Big Endian and Deflated Explicit VR Little Endian, matching
+  the transfer syntaxes fo-dicom supports by default. An explicit non-empty list replaces it.
+- Hosted-server and SCU AE titles trim leading/trailing spaces and NULs before validation and
+  comparison; the SCP compares the called AE after the same normalization.
 
 - The server implements `ServiceProvider`; every operation has a default that refuses, so a provider opts
   in only to what it serves. The trait is an `async_trait`. Each operation also has a `*_with(request,

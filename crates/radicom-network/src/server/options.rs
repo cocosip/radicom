@@ -26,7 +26,9 @@ pub struct ServerOptions {
     /// requests unlimited; accepted server windows and echo batches cap at 64.
     pub async_operations: crate::pdu::AsyncOperations,
     /// Transfer syntaxes accepted for every supported SOP class. Empty uses
-    /// the two uncompressed little-endian syntaxes for compatibility.
+    /// the standard uncompressed syntaxes (Implicit VR LE, Explicit VR LE,
+    /// Explicit VR Big Endian) plus Deflated Explicit VR LE, matching the
+    /// transfer syntaxes fo-dicom supports by default.
     pub supported_transfer_syntaxes: Vec<String>,
     /// Whether offered order or this server's order wins during negotiation.
     pub syntax_priority: crate::association::SyntaxPriority,
@@ -63,6 +65,11 @@ pub struct ServerOptions {
     /// default repertoire (ISO-IR 6), which is what a peer that omits the
     /// element declares. An unknown term is ignored rather than guessed.
     pub fallback_encoding: Option<&'static str>,
+    /// Reinterpret a received fixed-width binary value whose length is not a
+    /// whole multiple of its VR unit as `UN`, preserving its raw bytes
+    /// (pydicom's `convert_wrong_length_to_UN`). Default `false`: such a value
+    /// keeps its VR and fails when a strict writer tries to re-encode it.
+    pub convert_wrong_length_to_un: bool,
     /// How long an SCP-issued request waits for the peer's response (H2/M8).
     ///
     /// Applies to reverse C-STORE sub-operations and to N-EVENT-REPORT requests
@@ -173,6 +180,10 @@ impl Default for ServerOptions {
             supported_transfer_syntaxes: vec![
                 syntaxes::IMPLICIT_VR_LITTLE_ENDIAN.uid().to_string(),
                 syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.uid().to_string(),
+                syntaxes::EXPLICIT_VR_BIG_ENDIAN.uid().to_string(),
+                syntaxes::DEFLATED_EXPLICIT_VR_LITTLE_ENDIAN
+                    .uid()
+                    .to_string(),
             ],
             syntax_priority: crate::association::SyntaxPriority::Offered,
             association_timeout: Duration::from_secs(10),
@@ -183,6 +194,7 @@ impl Default for ServerOptions {
             store_spool: crate::assembler::SpoolConfig::default(),
             ignore_unsupported_syntax_change: false,
             fallback_encoding: None,
+            convert_wrong_length_to_un: false,
             request_timeout: None,
             progress_timeout: Some(Duration::from_secs(60)),
             write_timeout: Some(Duration::from_secs(60)),
@@ -274,6 +286,10 @@ pub struct ClientOptions {
     /// side sends are never re-decoded: the writer uses the dataset's own
     /// fallback list.
     pub fallback_encoding: Option<&'static str>,
+    /// Reinterpret a received fixed-width binary value whose length is not a
+    /// whole multiple of its VR unit as `UN`, preserving its raw bytes
+    /// (pydicom's `convert_wrong_length_to_UN`). Default `false`.
+    pub convert_wrong_length_to_un: bool,
     /// Temporary-file spool for incoming reverse C-STORE instances (C-GET).
     ///
     /// The received instance is staged to `dir` (OS temp when `None`) and parsed
@@ -322,6 +338,7 @@ impl Default for ClientOptions {
             extended_negotiations: Vec::new(),
             ignore_unsupported_syntax_change: false,
             fallback_encoding: None,
+            convert_wrong_length_to_un: false,
             reverse_spool: Some(crate::assembler::SpoolConfig::default()),
             common_extended: Vec::new(),
             role_selections: Vec::new(),

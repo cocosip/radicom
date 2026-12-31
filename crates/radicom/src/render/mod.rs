@@ -4188,8 +4188,8 @@ mod tests {
                 file.dataset
                     .get_str(Tag::PHOTOMETRIC_INTERPRETATION)
                     .unwrap(),
-                format!("{pi}\0"),
-                "the reader keeps the raw value; tolerance belongs to PI parsing"
+                pi,
+                "the reader trims non-conformant NUL padding on string VRs"
             );
             let image = render_frame(&file.dataset, 0).unwrap_or_else(|e| panic!("{pi}: {e}"));
             assert_eq!(image.as_bytes()[0], at_zero, "{pi}: value 0");

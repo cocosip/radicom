@@ -188,6 +188,8 @@ pub struct Association {
     ignore_unsupported_syntax_change: bool,
     /// Fallback charset for received text without (0008,0005) (item 2).
     fallback_encoding: Option<&'static str>,
+    /// Reinterpret wrong-length fixed-width binary values as UN on receive.
+    convert_wrong_length_to_un: bool,
     max_materialized_length: u64,
     /// Reports this association's connection open/close to the client metrics.
     _connection: crate::observability::ConnectionGuard,
@@ -426,18 +428,37 @@ impl Association {
                                 "association accept repeats a presentation context ID",
                             ));
                         }
-                        if pc.result == 0 && pc.transfer_syntaxes.len() != 1 {
-                            return Err(NetworkError::protocol(
-                                "accepted presentation context must carry exactly one transfer syntax",
-                            ));
-                        }
-                        let transfer_syntax =
-                            pc.transfer_syntaxes.first().cloned().unwrap_or_default();
-                        if pc.result == 0 && !rq.transfer_syntaxes.contains(&transfer_syntax) {
-                            return Err(NetworkError::protocol(
-                                "association accept chose a transfer syntax that was not proposed",
-                            ));
-                        }
+                        let transfer_syntax = if pc.result == 0 {
+                            if pc.transfer_syntaxes.is_empty() {
+                                return Err(NetworkError::protocol(
+                                    "accepted presentation context has no transfer syntax",
+                                ));
+                            }
+                            if pc.transfer_syntaxes.len() > 1 {
+                                tracing::warn!(
+                                    target: crate::LOG_TARGET,
+                                    context_id = pc.id,
+                                    count = pc.transfer_syntaxes.len(),
+                                    "A-ASSOCIATE-AC accepted a context with more than one \
+                                     transfer syntax; selecting the first proposed one"
+                                );
+                            }
+                            // Tolerate legacy peers that echo the whole proposal: pick
+                            // the first syntax we actually offered, as PS3.8 §9.3.3.2
+                            // requires exactly one chosen syntax and the standard does
+                            // not define how to read a non-conformant list.
+                            pc.transfer_syntaxes
+                                .iter()
+                                .find(|candidate| rq.transfer_syntaxes.contains(candidate))
+                                .cloned()
+                                .ok_or_else(|| {
+                                    NetworkError::protocol(
+                                        "association accept chose a transfer syntax that was not proposed",
+                                    )
+                                })?
+                        } else {
+                            pc.transfer_syntaxes.first().cloned().unwrap_or_default()
+                        };
                         // An A-ASSOCIATE-AC should omit the abstract syntax (it
                         // is implied by the presentation-context id). Some
                         // peers echo it anyway; ignore it and take the value
@@ -530,6 +551,7 @@ impl Association {
             peer_identity_response,
             ignore_unsupported_syntax_change: options.ignore_unsupported_syntax_change,
             fallback_encoding: options.fallback_encoding,
+            convert_wrong_length_to_un: options.convert_wrong_length_to_un,
             max_materialized_length: options
                 .reverse_spool
                 .as_ref()
@@ -822,8 +844,15 @@ impl Association {
         let syntax = syntax.clone();
         let fallback = self.fallback_encoding;
         let limit = self.max_materialized_length;
+        let convert_wrong_length_to_un = self.convert_wrong_length_to_un;
         tokio::task::spawn_blocking(move || {
-            crate::store::decode_body_with_fallback_limited(&body, &syntax, fallback, limit)
+            crate::store::decode_body_with_fallback_limited_options(
+                &body,
+                &syntax,
+                fallback,
+                limit,
+                convert_wrong_length_to_un,
+            )
         })
         .await
         .map_err(|join| {
@@ -1451,8 +1480,15 @@ impl Association {
         };
         let decode_syntax = syntax.clone();
         let limit = self.max_materialized_length;
+        let convert_wrong_length_to_un = self.convert_wrong_length_to_un;
         let dataset = tokio::task::spawn_blocking(move || {
-            sink.materialize_body_with_fallback_limited(&body, &decode_syntax, fallback, limit)
+            sink.materialize_body_with_fallback_limited_options(
+                &body,
+                &decode_syntax,
+                fallback,
+                limit,
+                convert_wrong_length_to_un,
+            )
         })
         .await
         .map_err(|join| {
@@ -2825,12 +2861,15 @@ impl Association {
                                     };
                                     let decode_syntax = store_syntax.clone();
                                     let limit = self.max_materialized_length;
+                                    let convert_wrong_length_to_un =
+                                        self.convert_wrong_length_to_un;
                                     let decoded = tokio::task::spawn_blocking(move || {
-                                        sink.materialize_body_with_fallback_limited(
+                                        sink.materialize_body_with_fallback_limited_options(
                                             &body,
                                             &decode_syntax,
                                             fallback,
                                             limit,
+                                            convert_wrong_length_to_un,
                                         )
                                     })
                                     .await

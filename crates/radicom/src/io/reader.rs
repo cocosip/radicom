@@ -73,6 +73,19 @@ pub trait ParseObserver {
     /// Reports one fragment payload, wrapped so an odd declared length still
     /// yields an even-length buffer.
     fn on_fragment(&mut self, ctx: &ParseContext, buffer: SharedBuffer) -> Result<(), Error>;
+    /// Reports one fragment payload together with its declared wire length.
+    ///
+    /// The default delegates to [`Self::on_fragment`]; observers that need to
+    /// match a Basic Offset Table against a non-conformant odd fragment length
+    /// override it (the exposed buffer is still padded to even).
+    fn on_fragment_with_length(
+        &mut self,
+        ctx: &ParseContext,
+        buffer: SharedBuffer,
+        _declared_length: u64,
+    ) -> Result<(), Error> {
+        self.on_fragment(ctx, buffer)
+    }
     /// A fragment was dropped by [`LargeValuePolicy::Skip`] (M1). fo-dicom hands
     /// the observer no buffer and withholds the *whole* fragment sequence, so a
     /// dataset builder must not keep a partial one; the default ignores the
@@ -154,6 +167,11 @@ pub struct DicomReader {
     /// not a whole multiple of its VR unit as `UN`, preserving its raw bytes
     /// (pydicom's `convert_wrong_length_to_UN`).
     pub convert_wrong_length_to_un: bool,
+    /// Let a sequence Item inherit the enclosing dataset's private creator
+    /// reservations (default `false`, PS3.5 §7.8.1 scopes them to the Item).
+    /// An Item's own creator still overrides the inherited one for that Item
+    /// and does not leak to its parent or siblings.
+    pub inherit_private_creator: bool,
 }
 
 impl Default for DicomReader {
@@ -164,6 +182,7 @@ impl Default for DicomReader {
             large_policy: LargeValuePolicy::Materialize,
             partial_on_eof: false,
             convert_wrong_length_to_un: false,
+            inherit_private_creator: false,
         }
     }
 }
@@ -940,11 +959,19 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             }
         }
         // RD-05: private creator tracking
-        if tag.is_private() && tag.is_private_creator_slot() && vr == Vr::Lo {
+        if tag.is_private()
+            && tag.is_private_creator_slot()
+            && matches!(
+                vr,
+                Vr::Lo | Vr::Sh | Vr::St | Vr::Lt | Vr::Ut | Vr::Uc | Vr::Cs
+            )
+        {
             // Interned: the parser would otherwise allocate one copy per creator
             // element and again for every private-keyed tag it binds (B14).
+            let data = buffer.data()?;
+            let raw = String::from_utf8_lossy(&data);
             let creator = crate::model::private_creator::PrivateCreator::intern(
-                String::from_utf8_lossy(&buffer.data()?).trim_end_matches([' ', '\0']),
+                crate::model::padding::trim_trailing_padding(&raw),
             );
             let slots = self
                 .private_creators
@@ -1066,9 +1093,10 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                         if length % 2 == 1 {
                             tracing::warn!(length, "odd-length pixel data fragment padded to even");
                         }
-                        observer.on_fragment(
+                        observer.on_fragment_with_length(
                             &self.ctx(pos),
                             EvenLengthBuffer::wrap_if_needed(buffer),
+                            length as u64,
                         )?;
                     }
                 }
@@ -1328,7 +1356,11 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         self.enter()?;
         // PS3.5 §7.8.1: private reservations belong to this Item alone.
         // An undeclared block stays unbound even if the parent uses it.
-        let parent_creators = std::mem::take(&mut self.private_creators);
+        let parent_creators = if self.options.inherit_private_creator {
+            self.private_creators.clone()
+        } else {
+            std::mem::take(&mut self.private_creators)
+        };
         let saved_representation = self.pixel_representation;
         let saved_bits = self.bits_allocated;
         let inner = match defined {
@@ -2212,6 +2244,96 @@ mod tests {
     }
 
     #[test]
+    fn legacy_string_padding_is_trimmed_on_read() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&explicit_element(0x0008, 0x0008, Vr::Cs, b"CTX\0"));
+        bytes.extend_from_slice(&explicit_element(0x0008, 0x1030, Vr::Lo, b"ABC\0"));
+        bytes.extend_from_slice(&explicit_element(0x0020, 0x000D, Vr::Ui, b"1.2.3 "));
+        bytes.extend_from_slice(&explicit_element(0x0008, 0x0054, Vr::Ae, b"  SCP "));
+        let ds = read_with(&bytes, DicomReader::default()).expect("dataset parses");
+        assert_eq!(ds.get_str(Tag::new(0x0008, 0x0008)).unwrap(), "CTX");
+        assert_eq!(ds.get_str(Tag::new(0x0008, 0x1030)).unwrap(), "ABC");
+        assert_eq!(ds.get_str(Tag::STUDY_INSTANCE_UID).unwrap(), "1.2.3");
+        assert_eq!(ds.get_str(Tag::new(0x0008, 0x0054)).unwrap(), "SCP");
+    }
+
+    #[test]
+    fn private_creator_slots_accept_string_vrs_and_inherit_option() {
+        // A non-LO string creator still binds the block.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&explicit_element(0x0029, 0x0010, Vr::Sh, b"ACME"));
+        bytes.extend_from_slice(&explicit_element(0x0029, 0x1001, Vr::Lo, b"data"));
+        let ds = read_with(&bytes, DicomReader::default()).expect("dataset parses");
+        let creator = ds
+            .items()
+            .find(|item| item.tag().group() == 0x0029 && item.tag().element() == 0x1001)
+            .and_then(|item| item.tag().private_creator().map(|c| c.as_str().to_string()));
+        assert_eq!(creator.as_deref(), Some("ACME"));
+
+        // Legacy files that declare a creator only at the parent level can
+        // opt into inheritance; the default keeps PS3.5 Item scoping.
+        let inner = explicit_element(0x0029, 0x1001, Vr::Lo, b"inner");
+        let mut bytes = explicit_element(0x0029, 0x0010, Vr::Lo, b"PARENT");
+        bytes.extend_from_slice(&explicit_element(
+            0x0029,
+            0x1000,
+            Vr::Sq,
+            &defined_item(&inner),
+        ));
+        let creator_of = |reader: DicomReader| -> Option<String> {
+            let ds = read_with(&bytes, reader).expect("dataset parses");
+            let mut found = None;
+            for item in ds.items() {
+                let crate::model::item::DicomItem::Sequence(seq) = item else {
+                    continue;
+                };
+                if seq.tag().group() != 0x0029 || seq.tag().element() != 0x1000 {
+                    continue;
+                }
+                for inner_item in seq.items()[0].items() {
+                    if inner_item.tag().group() == 0x0029 && inner_item.tag().element() == 0x1001 {
+                        found = inner_item
+                            .tag()
+                            .private_creator()
+                            .map(|c| c.as_str().to_string());
+                    }
+                }
+            }
+            found
+        };
+        assert_eq!(creator_of(DicomReader::default()), None);
+        assert_eq!(
+            creator_of(DicomReader {
+                inherit_private_creator: true,
+                ..DicomReader::default()
+            })
+            .as_deref(),
+            Some("PARENT")
+        );
+    }
+
+    #[test]
+    fn private_creator_with_legacy_nul_padding_is_stored_clean() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&explicit_element(0x0029, 0x0010, Vr::Lo, b"ACME1\0"));
+        bytes.extend_from_slice(&explicit_element(0x0029, 0x1001, Vr::Lo, b"data"));
+        let ds = read_with(&bytes, DicomReader::default()).expect("dataset parses");
+        assert_eq!(
+            ds.get_str(Tag::new(0x0029, 0x0010)).unwrap(),
+            "ACME1",
+            "legacy NUL padding is not stored as creator content"
+        );
+        let mut out = Vec::new();
+        crate::io::writer::DicomWriter::default()
+            .write_dataset(
+                &ds,
+                &crate::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN,
+                &mut out,
+            )
+            .expect("trimmed creator writes cleanly");
+    }
+
+    #[test]
     fn a_value_overrunning_its_item_ends_the_item_at_its_declared_end() {
         // The item declares 12 bytes but its only element claims a 100-byte
         // value: the following (0020,000D) belongs to the parent dataset and
@@ -2227,7 +2349,7 @@ mod tests {
         let ds = read_with(&bytes, DicomReader::default()).expect("the dataset parses");
         assert_eq!(
             ds.try_get_str(Tag::STUDY_INSTANCE_UID).as_deref(),
-            Some("1.2.3 "),
+            Some("1.2.3"),
             "the element after the overrunning item is not lost"
         );
     }
@@ -2245,7 +2367,7 @@ mod tests {
         let ds = read_with(&bytes, DicomReader::default()).expect("the dataset parses");
         assert_eq!(
             ds.try_get_str(Tag::STUDY_INSTANCE_UID).as_deref(),
-            Some("1.2.3 "),
+            Some("1.2.3"),
             "the parent resumes at the item's declared end"
         );
     }

@@ -6940,6 +6940,103 @@ async fn a_peer_accept_with_an_unproposed_syntax_is_rejected() {
     assert!(error.to_string().contains("not proposed"), "{error}");
 }
 
+async fn mock_multi_ts_associate_answer(transfer_syntaxes: Vec<String>) -> std::net::SocketAddr {
+    fn item(tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, 0];
+        out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        out.extend_from_slice(value);
+        out
+    }
+    fn ae(value: &str) -> [u8; 16] {
+        let mut out = [b' '; 16];
+        out[..value.len()].copy_from_slice(value.as_bytes());
+        out
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Some(Pdu::AssociateRq(rq)) = read_pdu(&mut stream).await.unwrap_or(None) else {
+            return;
+        };
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(&[0, 0]);
+        body.extend_from_slice(&ae(&rq.called_ae));
+        body.extend_from_slice(&ae(&rq.calling_ae));
+        body.extend_from_slice(&[0u8; 32]);
+        body.extend_from_slice(&item(0x10, b"1.2.840.10008.3.1.1.1"));
+        // Accepted presentation context with two transfer syntax sub-items
+        // (non-conformant PS3.8 AC, but emitted by some legacy peers).
+        let mut pc = vec![1, 0, 0, 0];
+        for syntax in &transfer_syntaxes {
+            pc.extend_from_slice(&item(0x40, syntax.as_bytes()));
+        }
+        body.extend_from_slice(&item(0x21, &pc));
+        let mut max_pdu = Vec::new();
+        max_pdu.extend_from_slice(&16384u32.to_be_bytes());
+        let mut user = item(0x51, &max_pdu);
+        user.extend_from_slice(&item(0x52, b"1.2.826.0.1.3680043.8.498.1"));
+        body.extend_from_slice(&item(0x50, &user));
+
+        let mut frame = vec![0x02, 0];
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        use tokio::io::AsyncWriteExt;
+        let _ = stream.write_all(&frame).await;
+        let _ = stream.flush().await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_peer_accept_with_multiple_syntaxes_uses_first_proposed() {
+    let addr = mock_multi_ts_associate_answer(vec![
+        "1.2.840.10008.1.2.4.50".to_string(), // not proposed
+        "1.2.840.10008.1.2".to_string(),      // proposed (implicit LE)
+        "1.2.840.10008.1.2.1".to_string(),    // proposed (explicit LE)
+    ])
+    .await;
+    let association = open_against(addr).await.expect("multi-TS AC is tolerated");
+    assert_eq!(
+        association.contexts().by_id(1).unwrap().transfer_syntax,
+        "1.2.840.10008.1.2",
+        "the first syntax we proposed wins"
+    );
+}
+
+#[tokio::test]
+async fn a_peer_accept_with_multiple_unproposed_syntaxes_is_rejected() {
+    let addr = mock_multi_ts_associate_answer(vec![
+        "1.2.840.10008.1.2.4.50".to_string(),
+        "1.2.840.10008.1.2.4.51".to_string(),
+    ])
+    .await;
+    let error = open_against(addr)
+        .await
+        .expect_err("none of the listed syntaxes was proposed");
+    assert!(error.to_string().contains("not proposed"), "{error}");
+}
+
+#[tokio::test]
+async fn default_server_syntaxes_include_big_endian_and_deflated() {
+    let syntaxes = ServerOptions::default().supported_transfer_syntaxes;
+    for expected in [
+        "1.2.840.10008.1.2",
+        "1.2.840.10008.1.2.1",
+        "1.2.840.10008.1.2.2",
+        "1.2.840.10008.1.2.1.99",
+    ] {
+        assert!(
+            syntaxes.iter().any(|syntax| syntax == expected),
+            "default syntax list is missing {expected}: {syntaxes:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_peer_accept_may_answer_only_the_contexts_it_accepted() {
     // A short AC (some PACS drop the rejected contexts) must not fail the

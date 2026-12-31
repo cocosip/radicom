@@ -109,6 +109,25 @@ impl StoreSink {
         fallback: Option<&str>,
         max_materialized_length: u64,
     ) -> Result<ReceivedInstance> {
+        self.materialize_body_with_fallback_limited_options(
+            body,
+            syntax,
+            fallback,
+            max_materialized_length,
+            false,
+        )
+    }
+
+    /// [`Self::materialize_body_with_fallback_limited`] with the optional
+    /// `convert_wrong_length_to_un` reader policy.
+    pub(crate) fn materialize_body_with_fallback_limited_options(
+        &self,
+        body: &MessageBody,
+        syntax: &Arc<TransferSyntax>,
+        fallback: Option<&str>,
+        max_materialized_length: u64,
+        convert_wrong_length_to_un: bool,
+    ) -> Result<ReceivedInstance> {
         let MessageBody::Spilled(spool) = body else {
             let bytes = body.in_memory().ok_or(NetworkError::protocol(
                 "message body is neither in memory nor spooled",
@@ -118,6 +137,7 @@ impl StoreSink {
                 syntax,
                 fallback,
                 max_materialized_length,
+                convert_wrong_length_to_un,
             );
         };
         let max_materialized_length = max_materialized_length.min(spool.max_message_length());
@@ -128,8 +148,13 @@ impl StoreSink {
             // Both sinks hand the spool to the parsed dataset (which deletes it
             // when the instance is dropped); only `SpoolToDir` keeps the file.
             StoreSink::Memory | StoreSink::SpoolToTemp => {
-                let file =
-                    file_from_spooled_file(spool, syntax, fallback, max_materialized_length)?;
+                let file = file_from_spooled_file(
+                    spool,
+                    syntax,
+                    fallback,
+                    max_materialized_length,
+                    convert_wrong_length_to_un,
+                )?;
                 spool.keep();
                 Ok(ReceivedInstance { file, path: None })
             }
@@ -139,7 +164,12 @@ impl StoreSink {
                 // point into the stored file, not into a spool that is deleted
                 // when the message ends.
                 let path = move_spooled_file(spool, dir)?;
-                let options = body_read_options(fallback, max_materialized_length, path.parent());
+                let options = body_read_options_with(
+                    fallback,
+                    max_materialized_length,
+                    path.parent(),
+                    convert_wrong_length_to_un,
+                );
                 let parsed = match decode_spooled_file(&path, syntax, &options) {
                     Ok(parsed) => parsed,
                     Err(error) => {
@@ -184,6 +214,7 @@ impl StoreSink {
             syntax,
             fallback,
             crate::assembler::SpoolConfig::DEFAULT_MAX_SPILLED_LENGTH,
+            false,
         )
     }
 
@@ -193,6 +224,7 @@ impl StoreSink {
         syntax: &Arc<TransferSyntax>,
         fallback: Option<&str>,
         max_materialized_length: u64,
+        convert_wrong_length_to_un: bool,
     ) -> Result<ReceivedInstance> {
         match self {
             // A body that is already in memory needs no file: both sinks parse
@@ -202,7 +234,13 @@ impl StoreSink {
                 // PS3.7 §9.3: the dataset is encoded in the negotiated transfer
                 // syntax and carries no file meta, so it must be parsed *with*
                 // that syntax instead of being sniffed (NET-24)
-                let dataset = decode_limited(bytes, syntax, fallback, max_materialized_length)?;
+                let dataset = decode_limited(
+                    bytes,
+                    syntax,
+                    fallback,
+                    max_materialized_length,
+                    convert_wrong_length_to_un,
+                )?;
                 Ok(ReceivedInstance::from_file(DicomFile::from_dataset(
                     dataset,
                 )))
@@ -222,6 +260,7 @@ impl StoreSink {
                     syntax,
                     fallback,
                     max_materialized_length,
+                    convert_wrong_length_to_un,
                 )
                 .map(|file| ReceivedInstance {
                     file,
@@ -282,14 +321,25 @@ fn move_spooled_file(
 /// relies on; callers returning a bare dataset override it with
 /// `FileReadOption::ReadAll`. `temp_dir` keeps a deflated spill on the volume
 /// the operator configured for received spools.
+#[cfg(test)]
 fn body_read_options(
     fallback: Option<&str>,
     max_materialized_length: u64,
     temp_dir: Option<&Path>,
 ) -> ReadOptions {
+    body_read_options_with(fallback, max_materialized_length, temp_dir, false)
+}
+
+fn body_read_options_with(
+    fallback: Option<&str>,
+    max_materialized_length: u64,
+    temp_dir: Option<&Path>,
+    convert_wrong_length_to_un: bool,
+) -> ReadOptions {
     let options = ReadOptions {
         max_inflated_bytes: max_materialized_length,
         temp_dir: temp_dir.map(Path::to_path_buf),
+        convert_wrong_length_to_un,
         ..ReadOptions::default()
     };
     match fallback
@@ -361,8 +411,14 @@ fn file_from_spooled_file(
     syntax: &Arc<TransferSyntax>,
     fallback: Option<&str>,
     max_materialized_length: u64,
+    convert_wrong_length_to_un: bool,
 ) -> Result<DicomFile> {
-    let options = body_read_options(fallback, max_materialized_length, spool.path().parent());
+    let options = body_read_options_with(
+        fallback,
+        max_materialized_length,
+        spool.path().parent(),
+        convert_wrong_length_to_un,
+    );
     let (dataset, backing) = decode_spooled_file(spool.path(), syntax, &options)?;
     // The wire body stays reachable for a verbatim `save_received`; when a
     // deflated body had to be decompressed, the value windows read from that
@@ -388,6 +444,7 @@ fn write_and_parse(
     syntax: &Arc<TransferSyntax>,
     fallback: Option<&str>,
     max_materialized_length: u64,
+    convert_wrong_length_to_un: bool,
 ) -> Result<DicomFile> {
     file.write_all(bytes).map_err(NetworkError::Io)?;
     file.flush().map_err(NetworkError::Io)?;
@@ -395,7 +452,12 @@ fn write_and_parse(
     // Parse what was just written instead of the in-memory copy: the windows read
     // from the file, and a deflated body is decompressed under the same budget as
     // any other spooled instance.
-    let options = body_read_options(fallback, max_materialized_length, path.parent());
+    let options = body_read_options_with(
+        fallback,
+        max_materialized_length,
+        path.parent(),
+        convert_wrong_length_to_un,
+    );
     match parse_received_body(file, path, syntax, &options) {
         Ok((dataset, backing)) => Ok(match backing {
             Some(backing) => DicomFile::from_dataset(dataset).with_backing(backing),
@@ -414,8 +476,14 @@ fn decode(
     bytes: &[u8],
     syntax: &Arc<TransferSyntax>,
     fallback: Option<&str>,
+    convert_wrong_length_to_un: bool,
 ) -> Result<radicom::model::dataset::Dataset> {
-    crate::message::decode_dataset_with_fallback(bytes, syntax, fallback)
+    crate::message::decode_dataset_with_fallback_options(
+        bytes,
+        syntax,
+        fallback,
+        convert_wrong_length_to_un,
+    )
 }
 
 /// Reads and decodes a received body with a hard bound on inflated output.
@@ -435,6 +503,24 @@ pub fn decode_body_with_fallback_limited(
     fallback: Option<&str>,
     max_materialized_length: u64,
 ) -> Result<Dataset> {
+    decode_body_with_fallback_limited_options(
+        body,
+        syntax,
+        fallback,
+        max_materialized_length,
+        false,
+    )
+}
+
+/// [`decode_body_with_fallback_limited`] with the optional
+/// `convert_wrong_length_to_un` reader policy.
+pub(crate) fn decode_body_with_fallback_limited_options(
+    body: &MessageBody,
+    syntax: &Arc<TransferSyntax>,
+    fallback: Option<&str>,
+    max_materialized_length: u64,
+    convert_wrong_length_to_un: bool,
+) -> Result<Dataset> {
     let limit = body.spool().map_or(max_materialized_length, |spool| {
         max_materialized_length.min(spool.max_message_length())
     });
@@ -443,7 +529,7 @@ pub fn decode_body_with_fallback_limited(
     }
     let Some(spool) = body.spool() else {
         let bytes = body.read_all()?;
-        return decode_limited(&bytes, syntax, fallback, limit);
+        return decode_limited(&bytes, syntax, fallback, limit, convert_wrong_length_to_un);
     };
     let file = std::fs::File::open(spool.path()).map_err(NetworkError::Io)?;
     let actual_len = file.metadata().map_err(NetworkError::Io)?.len();
@@ -461,7 +547,12 @@ pub fn decode_body_with_fallback_limited(
     }
     let options = ReadOptions {
         read: FileReadOption::ReadAll,
-        ..body_read_options(fallback, limit, spool.path().parent())
+        ..body_read_options_with(
+            fallback,
+            limit,
+            spool.path().parent(),
+            convert_wrong_length_to_un,
+        )
     };
     let (dataset, backing) = parse_received_body(file, spool.path(), syntax, &options)?;
     // `ReadAll` materialized every value, so a deflated body's spill is not
@@ -475,6 +566,7 @@ fn decode_limited(
     syntax: &Arc<TransferSyntax>,
     fallback: Option<&str>,
     max_materialized_length: u64,
+    convert_wrong_length_to_un: bool,
 ) -> Result<Dataset> {
     // Only reached for an in-memory body: spooled bodies go through the
     // bare-dataset spool parser, which never reads the whole input back into
@@ -483,7 +575,7 @@ fn decode_limited(
         return Err(NetworkError::MessageTooLarge);
     }
     if !syntax.is_deflate() {
-        return decode(bytes, syntax, fallback);
+        return decode(bytes, syntax, fallback, convert_wrong_length_to_un);
     }
     let bytes = radicom::io::reader::inflate_stream_limited(
         &mut std::io::Cursor::new(bytes),
@@ -495,6 +587,7 @@ fn decode_limited(
         &bytes,
         &radicom::model::transfer_syntax::syntaxes::EXPLICIT_VR_LITTLE_ENDIAN,
         fallback,
+        convert_wrong_length_to_un,
     )?;
     dataset.set_transfer_syntax(syntax.clone());
     Ok(dataset)
@@ -836,11 +929,11 @@ mod tests {
         let bytes = dataset_bytes(&syntax);
 
         // non-deflate content passes through unchanged
-        let dataset = decode_limited(&bytes, &syntax, None, 1 << 20).unwrap();
+        let dataset = decode_limited(&bytes, &syntax, None, 1 << 20, false).unwrap();
         assert!(!dataset.is_empty(), "the dataset decoded");
 
         // a cap smaller than the body is rejected before parsing
-        match decode_limited(&bytes, &syntax, None, 1) {
+        match decode_limited(&bytes, &syntax, None, 1, false) {
             Err(NetworkError::MessageTooLarge) => {}
             other => panic!("expected a size-limit error, got {other:?}"),
         }
@@ -851,7 +944,7 @@ mod tests {
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&bytes).unwrap();
         let compressed = encoder.finish().unwrap();
-        let dataset = decode_limited(&compressed, &deflated, None, 1 << 20).unwrap();
+        let dataset = decode_limited(&compressed, &deflated, None, 1 << 20, false).unwrap();
         assert_eq!(
             dataset.transfer_syntax().uid().to_string(),
             deflated.uid().to_string()
@@ -1594,5 +1687,50 @@ mod tests {
         let mut command = c_store_command();
         command.affected_sop_class_uid = None;
         assert!(c_store_request_from_message(&command, instance).is_err());
+    }
+
+    #[test]
+    fn wrong_length_binary_receive_option_is_threaded_through_decoders() {
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let tag = Tag::new(0x0009, 0x1001);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&tag.group().to_le_bytes());
+        raw.extend_from_slice(&tag.element().to_le_bytes());
+        raw.extend_from_slice(b"US");
+        raw.extend_from_slice(&3u16.to_le_bytes());
+        raw.extend_from_slice(&[1, 2, 3]);
+
+        let body = crate::assembler::MessageBody::Memory(bytes::Bytes::from(raw.clone()));
+        let keep = decode_body_with_fallback_limited(&body, &syntax, None, 1 << 20).unwrap();
+        assert_eq!(keep.get_element(&tag).unwrap().vr(), Vr::Us);
+        let converted =
+            decode_body_with_fallback_limited_options(&body, &syntax, None, 1 << 20, true).unwrap();
+        let element = converted.get_element(&tag).unwrap();
+        assert_eq!(element.vr(), Vr::Un);
+        assert_eq!(
+            element
+                .value()
+                .as_buffer()
+                .unwrap()
+                .data()
+                .unwrap()
+                .as_ref(),
+            &[1, 2, 3]
+        );
+
+        let materialized = StoreSink::Memory
+            .materialize_body_with_fallback_limited_options(&body, &syntax, None, 1 << 20, true)
+            .unwrap();
+        assert_eq!(
+            materialized.file.dataset.get_element(&tag).unwrap().vr(),
+            Vr::Un
+        );
+
+        let (spilled, dir) = spilled_body_bytes(&raw, "wrong-length");
+        let converted =
+            decode_body_with_fallback_limited_options(&spilled, &syntax, None, 1 << 20, true)
+                .unwrap();
+        assert_eq!(converted.get_element(&tag).unwrap().vr(), Vr::Un);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -483,19 +483,23 @@ pub fn validate_single(vr: Vr, content: &str) -> Result<(), String> {
     let no_backslash = |s: &str| !s.contains('\\');
     match vr {
         Vr::Ae => {
-            if longer_than(content, 16) {
+            // PS3.5 Table 6.2-1: leading and trailing spaces in an AE value
+            // are not significant. An all-blank AE is therefore semantically
+            // the empty value, which a Type 2 element may legally carry.
+            let value = crate::model::padding::trim_ae_title(content);
+            if value.is_empty() {
+                return Ok(());
+            }
+            if longer_than(value, 16) {
                 return Err(fail(vr, content, "length exceeds 16"));
             }
-            if content.trim().is_empty() {
-                return Err(fail(vr, content, "all-blank value"));
-            }
-            if content.contains('\\') || has_control(content, false) {
+            if value.contains('\\') || has_control(value, false) {
                 return Err(fail(vr, content, "backslash or control character"));
             }
             // PS3.5 Table 6.2-1: AE is the Default Character Repertoire only -
             // the replacement repertoire of (0008,0005) does not apply to AE and
             // CS, so UTF-8 bytes are never a legal AE value.
-            if !content.is_ascii() {
+            if !value.is_ascii() {
                 return Err(fail(
                     vr,
                     content,
@@ -1163,7 +1167,18 @@ mod tests {
             validate_single(Vr::Ae, "SEVENTEEN_CHARS_X").is_err(),
             "17 chars"
         );
-        assert!(validate_single(Vr::Ae, "   ").is_err(), "all blank");
+        assert!(
+            validate_single(Vr::Ae, "   ").is_ok(),
+            "all-blank AE is the empty value after trimming significant spaces"
+        );
+        assert!(
+            validate_single(Vr::Ae, " SCPMED ").is_ok(),
+            "leading/trailing spaces are not significant"
+        );
+        assert!(
+            validate_single(Vr::Ae, " SEVENTEEN_CHARS_X ").is_err(),
+            "16 characters after trimming"
+        );
         assert!(validate_single(Vr::Ae, "A\\B").is_err(), "backslash");
         assert!(validate_single(Vr::Ae, "A\nB").is_err(), "control char");
     }

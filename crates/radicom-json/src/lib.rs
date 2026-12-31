@@ -823,7 +823,7 @@ fn raw_value_array(
             .collect(),
         _ if vr.is_string() => {
             let text = String::from_utf8_lossy(bytes);
-            let text = text.trim_end_matches(['\0', ' ']).to_string();
+            let text = radicom::model::padding::trim_trailing_padding(&text).to_string();
             if text.is_empty() {
                 return Ok(Vec::new());
             }

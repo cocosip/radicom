@@ -122,12 +122,23 @@ pub fn decode_dataset_with_fallback(
     syntax: &TransferSyntax,
     fallback: Option<&str>,
 ) -> Result<Dataset> {
+    decode_dataset_with_fallback_options(bytes, syntax, fallback, false)
+}
+
+/// [`decode_dataset_with_fallback`] with the optional `convert_wrong_length_to_un`
+/// reader policy (pydicom's option of the same name).
+pub(crate) fn decode_dataset_with_fallback_options(
+    bytes: &[u8],
+    syntax: &TransferSyntax,
+    fallback: Option<&str>,
+    convert_wrong_length_to_un: bool,
+) -> Result<Dataset> {
     let encoding = fallback
         .filter(|term| radicom::encoding::charset::is_known_charset(term))
         .map(radicom::encoding::charset::charset_encoding);
-    let Some(encoding) = encoding else {
+    if encoding.is_none() && !convert_wrong_length_to_un {
         return decode_dataset(bytes, syntax);
-    };
+    }
     let owned;
     let bytes = if syntax.is_deflate() {
         owned = radicom::io::reader::inflate(bytes).map_err(decode_error)?;
@@ -139,14 +150,23 @@ pub fn decode_dataset_with_fallback(
         std::io::Cursor::new(bytes),
         syntax.endian(),
     );
-    let mut builder =
-        radicom::io::dataset_builder::DatasetBuilder::with_transfer_syntax_and_fallback(
+    let mut builder = match encoding {
+        Some(encoding) => {
+            radicom::io::dataset_builder::DatasetBuilder::with_transfer_syntax_and_fallback(
+                std::sync::Arc::new(syntax.clone()),
+                vec![encoding],
+            )
+        }
+        None => radicom::io::dataset_builder::DatasetBuilder::with_transfer_syntax(
             std::sync::Arc::new(syntax.clone()),
-            vec![encoding],
-        );
-    radicom::io::reader::DicomReader::default()
-        .read(&mut source, syntax, &mut builder, None)
-        .map_err(decode_error)?;
+        ),
+    };
+    radicom::io::reader::DicomReader {
+        convert_wrong_length_to_un,
+        ..Default::default()
+    }
+    .read(&mut source, syntax, &mut builder, None)
+    .map_err(decode_error)?;
     Ok(builder.into_dataset())
 }
 

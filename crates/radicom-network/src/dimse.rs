@@ -10,6 +10,7 @@ use radicom::model::buffer::MemoryBuffer;
 use radicom::model::dataset::Dataset;
 use radicom::model::element::DicomElement;
 use radicom::model::item::DicomItem;
+use radicom::model::padding::{trim_ae_title, trim_trailing_padding, trim_uid};
 use radicom::model::tag::Tag;
 use radicom::model::vr::Vr;
 use std::collections::HashMap;
@@ -370,7 +371,7 @@ impl Command {
         // PS3.7 §6.3 requires (0000,0000) in every command set. The writer
         // recalculates a group length that is present but no longer invents a
         // missing one (L2), so the placeholder goes in here.
-        insert_us(&mut ds, tag::COMMAND_GROUP_LENGTH, 0);
+        ds.insert_value_with_vr(tag::COMMAND_GROUP_LENGTH, Vr::Ul, 0u32);
         insert_us(&mut ds, tag::COMMAND_FIELD, self.field.code());
         if let Some(uid) = &self.affected_sop_class_uid {
             ds.insert_str(tag::AFFECTED_SOP_CLASS_UID, Vr::Ui, uid);
@@ -663,33 +664,33 @@ impl Command {
             field,
             affected_sop_class_uid: ds
                 .try_get_str(tag::AFFECTED_SOP_CLASS_UID)
-                .map(|s| s.trim().to_string()),
+                .map(|value| trim_uid(&value).to_string()),
             requested_sop_class_uid: ds
                 .try_get_str(tag::REQUESTED_SOP_CLASS_UID)
-                .map(|s| s.trim().to_string()),
+                .map(|value| trim_uid(&value).to_string()),
             message_id: message_id.unwrap_or(0),
             message_id_being_responded_to,
             status: ds.get(tag::STATUS).ok(),
             error_comment: ds
                 .try_get_str(tag::ERROR_COMMENT)
-                .map(|s| s.trim_end().to_string()),
+                .map(|value| trim_trailing_padding(&value).to_string()),
             priority: Priority::from_code(ds.get_or(tag::PRIORITY, 0u16)),
             no_dataset: data_set_type == NO_DATA_SET,
             move_destination: ds
                 .try_get_str(tag::MOVE_DESTINATION)
-                .map(|s| s.trim().to_string()),
+                .map(|value| trim_ae_title(&value).to_string()),
             affected_sop_instance_uid: ds
                 .try_get_str(tag::AFFECTED_SOP_INSTANCE_UID)
-                .map(|s| s.trim().to_string()),
+                .map(|value| trim_uid(&value).to_string()),
             requested_sop_instance_uid: ds
                 .try_get_str(tag::REQUESTED_SOP_INSTANCE_UID)
-                .map(|s| s.trim().to_string()),
+                .map(|value| trim_uid(&value).to_string()),
             attribute_identifier_list,
             event_type_id: ds.get(tag::EVENT_TYPE_ID).ok(),
             action_type_id: ds.get(tag::ACTION_TYPE_ID).ok(),
             move_originator_ae_title: ds
                 .try_get_str(tag::MOVE_ORIGINATOR_APPLICATION_ENTITY_TITLE)
-                .map(|s| s.trim().to_string()),
+                .map(|value| trim_ae_title(&value).to_string()),
             move_originator_message_id: ds.get(tag::MOVE_ORIGINATOR_MESSAGE_ID).ok(),
             remaining_suboperations: ds.get(tag::NUMBER_OF_REMAINING_SUBOPERATIONS).ok(),
             completed_suboperations: ds.get(tag::NUMBER_OF_COMPLETED_SUBOPERATIONS).ok(),
@@ -2325,5 +2326,24 @@ mod tests {
                 "{code:04X}"
             );
         }
+    }
+
+    #[test]
+    fn command_fields_trim_leading_trailing_spaces_and_nul_padding() {
+        let mut ds = Command::request(CommandField::CMoveRq, 7).to_dataset();
+        ds.set_validation(false);
+        ds.insert_str(tag::MOVE_DESTINATION, Vr::Ae, " DESTX\0");
+        ds.insert_str(tag::AFFECTED_SOP_CLASS_UID, Vr::Ui, "1.2.3 ");
+        ds.insert_str(
+            tag::MOVE_ORIGINATOR_APPLICATION_ENTITY_TITLE,
+            Vr::Ae,
+            "ORIG\0",
+        );
+        ds.insert_str(tag::ERROR_COMMENT, Vr::Lo, "oops\0");
+        let command = Command::from_dataset(&ds).unwrap();
+        assert_eq!(command.move_destination.as_deref(), Some("DESTX"));
+        assert_eq!(command.affected_sop_class_uid.as_deref(), Some("1.2.3"));
+        assert_eq!(command.move_originator_ae_title.as_deref(), Some("ORIG"));
+        assert_eq!(command.error_comment.as_deref(), Some("oops"));
     }
 }

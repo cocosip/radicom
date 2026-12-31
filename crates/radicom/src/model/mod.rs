@@ -9,6 +9,7 @@ pub mod element;
 pub mod endian;
 pub mod item;
 pub mod masked_tag;
+pub mod padding;
 pub mod person_name;
 pub mod private_creator;
 pub mod range;

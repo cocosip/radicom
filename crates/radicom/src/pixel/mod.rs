@@ -425,16 +425,17 @@ macro_rules! pixel_read_methods {
                     "offset table has no entry for frame {index} (of {frames})"
                 ))
             })? as u64;
-            let layout = f.fragment_layout();
+            // A non-conformant odd fragment is exposed padded to consumers,
+            // but the wire Basic Offset Table was written against the declared
+            // lengths. Use the wire layout for matching offsets and map each
+            // fragment's real bytes back to its exposed buffer.
+            let layout = f.offset_table_layout();
             let starts = layout.starts();
             let stream_len = layout.stream_len();
             let end = table
                 .get(index as usize + 1)
                 .map(|v| *v as u64)
                 .unwrap_or(stream_len);
-            if !start.is_multiple_of(2) {
-                return Err(pixel_err(format!("offset table entry {start} is not even")));
-            }
             if end < start {
                 return Err(pixel_err(format!(
                     "offset table is not monotonic at frame {index}"
@@ -447,6 +448,9 @@ macro_rules! pixel_read_methods {
             let fragment_count = starts.len();
             let first = starts.partition_point(|&offset| offset < start);
             if first >= fragment_count || starts[first] != start {
+                if !start.is_multiple_of(2) {
+                    return Err(pixel_err(format!("offset table entry {start} is not even")));
+                }
                 return Err(pixel_err(format!(
                     "offset table entry {start} does not match a fragment boundary"
                 )));
@@ -473,29 +477,29 @@ macro_rules! pixel_read_methods {
                     .copied()
                     .unwrap_or(stream_len);
                 let data_start = item_start + 8;
-                if end >= item_end {
-                    // Whole fragment: share the buffer directly. Zero-length
-                    // internal fragments contribute no bytes.
-                    if item_end > data_start {
-                        parts.push(fragments[position].clone());
-                    }
+                let declared_size = item_end.saturating_sub(data_start);
+                let fragment = &fragments[position];
+                let stored_size = layout
+                    .exposed_size(position)
+                    .unwrap_or_else(|| fragment.size());
+                let whole = end >= item_end;
+                let take = if whole {
+                    declared_size.min(stored_size)
                 } else {
-                    // The frame ends inside this fragment's item (header, data
-                    // or odd padding): clip to the fragment's actual data.
-                    let fragment = &fragments[position];
-                    let size = fragment.size();
-                    let local_end = end.saturating_sub(data_start).min(size);
-                    if local_end > 0 {
-                        if local_end == size {
-                            parts.push(fragment.clone());
-                        } else {
-                            parts.push(Arc::new(RangeBuffer::new(
-                                fragment.clone(),
-                                0,
-                                local_end,
-                            )));
-                        }
+                    end.saturating_sub(data_start).min(stored_size)
+                };
+                if take == 0 {
+                    if !whole {
+                        break;
                     }
+                    continue;
+                }
+                if take == stored_size {
+                    parts.push(fragment.clone());
+                } else {
+                    parts.push(Arc::new(RangeBuffer::new(fragment.clone(), 0, take)));
+                }
+                if !whole {
                     break;
                 }
             }
@@ -2215,6 +2219,79 @@ mod tests {
         let pd = PixelData::from_dataset(&mut ds).unwrap();
         let frame = pd.get_frame(0).unwrap();
         assert_eq!(frame.data().unwrap().as_ref().len(), 6);
+    }
+
+    #[test]
+    fn odd_fragment_with_wire_offset_table_round_trips() {
+        use crate::io::dataset_builder::parse_dataset_bytes;
+        use crate::io::writer::{DicomWriter, WriteOptions};
+
+        let mut bytes = Vec::new();
+        // (0028,0008) Number of Frames = "2"
+        bytes.extend_from_slice(&0x0028u16.to_le_bytes());
+        bytes.extend_from_slice(&0x0008u16.to_le_bytes());
+        bytes.extend_from_slice(b"IS");
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(b"2 ");
+        // (7FE0,0010) OB undefined length
+        bytes.extend_from_slice(&0x7FE0u16.to_le_bytes());
+        bytes.extend_from_slice(&0x0010u16.to_le_bytes());
+        bytes.extend_from_slice(b"OB");
+        bytes.extend_from_slice(&[0, 0]);
+        bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        // BOT item [0, 11]: item 0 has a declared (odd) length of 3.
+        bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        bytes.extend_from_slice(&0xE000u16.to_le_bytes());
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&11u32.to_le_bytes());
+        for fragment in [&[1u8, 2, 3][..], &[4u8, 5, 6, 7][..], &[8u8, 9][..]] {
+            bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            bytes.extend_from_slice(&0xE000u16.to_le_bytes());
+            bytes.extend_from_slice(&(fragment.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(fragment);
+        }
+        bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+        bytes.extend_from_slice(&0xE0DDu16.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+
+        let syntax = syntaxes::EXPLICIT_VR_LITTLE_ENDIAN.clone();
+        let ds = parse_dataset_bytes(&bytes, &syntax).unwrap();
+        let pd = PixelDataRef::from_dataset(&ds).unwrap();
+        assert_eq!(
+            pd.get_frame(0).unwrap().data().unwrap().as_ref(),
+            &[1, 2, 3]
+        );
+        assert_eq!(
+            pd.get_frame(1).unwrap().data().unwrap().as_ref(),
+            &[4, 5, 6, 7, 8, 9]
+        );
+
+        let mut out = Vec::new();
+        DicomWriter::new(WriteOptions::default())
+            .write_dataset(&ds, &syntax, &mut out)
+            .unwrap();
+        let back = parse_dataset_bytes(&out, &syntax).unwrap();
+        let table = match back.item(&PIXEL_DATA).unwrap() {
+            DicomItem::Fragments(f) => f.offset_table().to_vec(),
+            _ => panic!("fragments"),
+        };
+        assert_eq!(
+            table,
+            vec![0, 12],
+            "BOT entries are re-based to padded items"
+        );
+        let pd = PixelDataRef::from_dataset(&back).unwrap();
+        // The writer pads the odd fragment to its required even length; the
+        // re-based BOT keeps frame 1 aligned with the padded stream.
+        assert_eq!(
+            pd.get_frame(0).unwrap().data().unwrap().as_ref(),
+            &[1, 2, 3, 0]
+        );
+        assert_eq!(
+            pd.get_frame(1).unwrap().data().unwrap().as_ref(),
+            &[4, 5, 6, 7, 8, 9]
+        );
     }
 
     #[test]
