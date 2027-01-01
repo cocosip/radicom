@@ -1,13 +1,11 @@
-//! Recursive-descent DICOM parser (RD-01..05).
+//! Iterative-descent DICOM parser (RD-01..05).
 //!
 //! The parser emits observer events; building, DICOMDIR stitching, dumps
 //! and JSON all reuse it. The tolerance rows T1–T10 are applied here.
 //!
-//! Recursion happens only in `Parser::parse_level`, whose stack frame
-//! holds nothing but a `Step` value; the per-element work lives in
-//! `Parser::step`, which returns before any nested level starts. That
-//! keeps the `max_depth = 256` guard meaningful on the default 2 MiB thread
-//! stack.
+//! Nested levels live in an explicit heap stack (`Parser::levels`), so parse
+//! depth never grows the call stack. The `max_depth = 256` guard therefore has
+//! the same stack headroom on every target and build profile.
 
 use crate::encoding::charset::{charset_encoding, decode_multi_charset_for_vr};
 use crate::error::{Error, ReaderError};
@@ -198,7 +196,24 @@ impl Default for DicomReader {
 /// private element, and the creator is stored as a shared `Arc` so resolving a
 /// private tag clones a pointer instead of allocating a fresh creator.
 type PrivateCreators =
-    HashMap<u16, Box<[Option<Arc<crate::model::private_creator::PrivateCreator>>; 256]>>;
+    HashMap<u16, Box<[Option<Arc<crate::model::private_creator::PrivateCreator>>]>>;
+
+/// Allocates a 256-slot private-creator table on the heap without a stack
+/// array temporary, keeping per-item stack use small on every target.
+fn empty_private_creator_slots() -> Box<[Option<Arc<crate::model::private_creator::PrivateCreator>>]>
+{
+    let mut slots = Vec::with_capacity(256);
+    slots.resize_with(256, || None);
+    slots.into_boxed_slice()
+}
+
+/// Per-Item parser state saved while the item body is on the level stack.
+struct ItemState {
+    inherits_creators: bool,
+    parent_creators: Option<PrivateCreators>,
+    saved_representation: Option<u16>,
+    saved_bits: Option<u16>,
+}
 
 /// One private-creator assignment made while parsing an Item that inherits its
 /// parent's reservations: `(group, slot, previous)` lets the parser restore the
@@ -231,20 +246,14 @@ enum LevelEnd {
     Eof,
 }
 
-/// One iteration of [`Parser::parse_level`]: either a nested level to
-/// descend into or a leaf to report. Kept separate so the recursive frame
-/// stays small.
+/// A nested level that [`Parser::parse_levels`] has to descend into.
+///
+/// Leaf elements and fragment sequences are delivered to the observer inside
+/// [`Parser::step`] and return [`Step::Continue`], so a level frame never
+/// carries a leaf buffer, VR or tag.
 enum Step {
     Continue,
     End(LevelEnd),
-    Stopped,
-    Element {
-        raw: (u16, u16),
-        tag: Tag,
-        vr: Vr,
-        pos: u64,
-        buffer: SharedBuffer,
-    },
     /// A sequence (or a T4 private undefined-length value) to descend into.
     Sequence {
         raw: (u16, u16),
@@ -269,12 +278,60 @@ enum Step {
         pos: u64,
         defined: Option<u32>,
     },
-    /// A fragment sequence to scan into the observer.
-    Fragments {
+}
+
+/// What [`Parser::parse_levels`] does after one iteration.
+enum Action {
+    Continue,
+    End(LevelEnd),
+    Sequence {
         raw: (u16, u16),
-        tag: Tag,
-        vr: Vr,
         pos: u64,
+        inner: Mode,
+        saved_explicit: bool,
+        saved_be: bool,
+    },
+    Item {
+        raw: (u16, u16),
+        pos: u64,
+        inner: Mode,
+    },
+    Orphan {
+        raw: (u16, u16),
+        pos: u64,
+        defined: Option<u32>,
+        inner: Mode,
+    },
+}
+
+/// One active nesting level on the parser's explicit level stack.
+struct LevelFrame {
+    mode: Mode,
+    level_start: u64,
+    previous: Option<(u16, u16)>,
+    kind: FrameKind,
+}
+
+/// How a level was entered and what its caller needs after it ends.
+enum FrameKind {
+    Top,
+    Sequence {
+        raw: (u16, u16),
+        saved_explicit: bool,
+        saved_be: bool,
+    },
+    Item {
+        raw: (u16, u16),
+    },
+    /// First item of a T5 anonymous (orphan-item) sequence at dataset level.
+    OrphanItem {
+        raw: (u16, u16),
+        pos: u64,
+        defined: Option<u32>,
+    },
+    /// Sibling items of a T5 anonymous sequence.
+    OrphanSequence {
+        raw: (u16, u16),
     },
 }
 
@@ -309,6 +366,11 @@ struct Parser<'a, R: Read + Seek> {
     /// Active SpecificCharacterSet encoding per nesting level, used to decode
     /// Private Creator text exactly like the dataset builder decodes elements.
     charset_stack: Vec<&'static encoding_rs::Encoding>,
+    /// Saved per-Item state, one entry per active Item on the parse stack.
+    item_states: Vec<ItemState>,
+    /// Active nesting levels. Kept on the heap so parse depth never consumes
+    /// call stack; the deepest allowed document uses `max_depth` entries.
+    levels: Vec<LevelFrame>,
 }
 
 impl<'a, R: Read + Seek> Parser<'a, R> {
@@ -604,7 +666,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         let slots = self
             .private_creators
             .entry(group)
-            .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+            .or_insert_with(empty_private_creator_slots);
         slots[slot] = Some(creator);
     }
 
@@ -682,10 +744,11 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
     /// Returns before descending into any nested level.
     fn step(
         &mut self,
+        observer: &mut impl ParseObserver,
         stop: Option<&dyn Fn(&ParseState) -> bool>,
         mode: Mode,
         level_start: u64,
-        previous: Option<(u16, u16)>,
+        previous: &mut Option<(u16, u16)>,
     ) -> Result<Step, Error> {
         if let Mode::Limited { limit } = mode {
             if self.position()? - level_start >= limit {
@@ -767,13 +830,14 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
 
         if let Some(stop) = stop {
             let state = ParseState {
-                previous_tag: previous,
+                previous_tag: *previous,
                 tag: (tag.group(), tag.element()),
                 sequence_depth: self.depth,
             };
             if stop(&state) {
                 self.source.goto(tag_pos).map_err(|e| io_err(e, tag_pos))?;
-                return Ok(Step::Stopped);
+                self.stopped = true;
+                return Ok(Step::End(LevelEnd::Eof));
             }
         }
 
@@ -918,13 +982,9 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                     });
                 }
                 let buffer = self.skip_undefined_value_to_delimiter()?;
-                return Ok(Step::Element {
-                    raw,
-                    tag,
-                    vr: Vr::Un,
-                    pos: tag_pos,
-                    buffer,
-                });
+                observer.on_element(&self.ctx(tag_pos), &tag, Vr::Un, buffer)?;
+                *previous = Some(raw);
+                return Ok(Step::Continue);
             }
             // PS3.5 §6.2.2: an element with an undefined length whose VR is UN
             // holds a sequence of items encoded in Implicit VR Little Endian,
@@ -940,12 +1000,9 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                     cp246: true,
                 });
             }
-            return Ok(Step::Fragments {
-                raw,
-                tag,
-                vr,
-                pos: value_start,
-            });
+            self.parse_fragment_sequence(observer, &tag, vr, value_start)?;
+            *previous = Some(raw);
+            return Ok(Step::Continue);
         };
 
         // FILE-02 `SkipLargeTags`: like fo-dicom's FileByteSource, a skipped
@@ -1040,13 +1097,9 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             );
             self.set_private_creator(group, element as usize, creator);
         }
-        Ok(Step::Element {
-            raw,
-            tag,
-            vr,
-            pos: tag_pos,
-            buffer,
-        })
+        observer.on_element(&self.ctx(tag_pos), &tag, vr, buffer)?;
+        *previous = Some(raw);
+        Ok(Step::Continue)
     }
 
     /// Best-effort recovery for an undefined-length private value that is not a
@@ -1253,8 +1306,10 @@ impl DicomReader {
             charset_stack: vec![self
                 .fallback_encoding
                 .unwrap_or_else(|| charset_encoding("ISO_IR 6"))],
+            item_states: Vec::new(),
+            levels: Vec::new(),
         };
-        parser.parse_level(observer, stop, Mode::Top, 0)?;
+        parser.parse_levels(observer, stop)?;
         Ok(if parser.suspended {
             ReadOutcome::Suspended
         } else if parser.stopped {
@@ -1266,137 +1321,307 @@ impl DicomReader {
 }
 
 impl<'a, R: Read + Seek> Parser<'a, R> {
-    /// The main loop for one nesting level; the only recursive function.
-    fn parse_level(
+    /// Parses the root dataset and all nested Sequences/Items using an explicit
+    /// heap stack. Call-stack use is constant with respect to nesting depth, so
+    /// the `max_depth` guard behaves the same on every target and build profile
+    /// (including debug builds on platforms with smaller thread stacks).
+    fn parse_levels(
+        &mut self,
+        observer: &mut impl ParseObserver,
+        stop: Option<&dyn Fn(&ParseState) -> bool>,
+    ) -> Result<(), Error> {
+        self.levels.push(LevelFrame {
+            mode: Mode::Top,
+            level_start: 0,
+            previous: None,
+            kind: FrameKind::Top,
+        });
+        while let Some(mut frame) = self.levels.pop() {
+            match self.prepare_action(
+                observer,
+                stop,
+                frame.mode,
+                frame.level_start,
+                &mut frame.previous,
+            )? {
+                Action::Continue => self.levels.push(frame),
+                Action::End(end) => {
+                    if self.complete_frame(observer, frame, end)?.is_some() {
+                        return Ok(());
+                    }
+                }
+                Action::Sequence {
+                    raw,
+                    pos,
+                    inner,
+                    saved_explicit,
+                    saved_be,
+                } => {
+                    self.levels.push(frame);
+                    self.levels.push(LevelFrame {
+                        mode: inner,
+                        level_start: pos,
+                        previous: None,
+                        kind: FrameKind::Sequence {
+                            raw,
+                            saved_explicit,
+                            saved_be,
+                        },
+                    });
+                }
+                Action::Item { raw, pos, inner } => {
+                    self.levels.push(frame);
+                    self.levels.push(LevelFrame {
+                        mode: inner,
+                        level_start: pos,
+                        previous: None,
+                        kind: FrameKind::Item { raw },
+                    });
+                }
+                Action::Orphan {
+                    raw,
+                    pos,
+                    defined,
+                    inner,
+                } => {
+                    self.levels.push(frame);
+                    self.levels.push(LevelFrame {
+                        mode: inner,
+                        level_start: pos,
+                        previous: None,
+                        kind: FrameKind::OrphanItem { raw, pos, defined },
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads one header/leaf and prepares any level descent.
+    fn prepare_action(
         &mut self,
         observer: &mut impl ParseObserver,
         stop: Option<&dyn Fn(&ParseState) -> bool>,
         mode: Mode,
         level_start: u64,
-    ) -> Result<LevelEnd, Error> {
-        let mut previous: Option<(u16, u16)> = None;
-        let end = 'level: loop {
-            match self.step(stop, mode, level_start, previous)? {
-                Step::Continue => {}
-                Step::End(end) => break 'level end,
-                Step::Stopped => {
-                    self.stopped = true;
-                    break 'level LevelEnd::Eof;
-                }
-                Step::Element {
+        previous: &mut Option<(u16, u16)>,
+    ) -> Result<Action, Error> {
+        match self.step(observer, stop, mode, level_start, previous)? {
+            Step::Continue => Ok(Action::Continue),
+            Step::End(end) => Ok(Action::End(end)),
+            Step::Sequence {
+                raw,
+                tag,
+                pos,
+                defined,
+                private_probe,
+                cp246,
+            } => {
+                let (saved_explicit, saved_be) =
+                    self.begin_sequence(observer, &tag, pos, defined, private_probe, cp246)?;
+                let inner = match defined {
+                    Some(len) => Mode::Limited { limit: len as u64 },
+                    None => Mode::SequenceDelimiter,
+                };
+                Ok(Action::Sequence {
                     raw,
-                    tag,
-                    vr,
                     pos,
-                    buffer,
-                } => {
-                    observer.on_element(&self.ctx(pos), &tag, vr, buffer)?;
-                    previous = Some(raw);
-                }
-                Step::Fragments { raw, tag, vr, pos } => {
-                    self.parse_fragment_sequence(observer, &tag, vr, pos)?;
-                    previous = Some(raw);
-                }
-                Step::Sequence {
+                    inner,
+                    saved_explicit,
+                    saved_be,
+                })
+            }
+            Step::Item { raw, pos, defined } => {
+                self.begin_item(observer, pos, defined)?;
+                let inner = match defined {
+                    Some(len) => Mode::Limited { limit: len as u64 },
+                    None => Mode::ItemDelimiter,
+                };
+                Ok(Action::Item { raw, pos, inner })
+            }
+            Step::Orphan { raw, pos, defined } => {
+                self.begin_orphan_sequence(observer, pos)?;
+                self.begin_item(observer, pos, defined)?;
+                let inner = match defined {
+                    Some(len) => Mode::Limited { limit: len as u64 },
+                    None => Mode::ItemDelimiter,
+                };
+                Ok(Action::Orphan {
                     raw,
-                    tag,
                     pos,
                     defined,
-                    private_probe,
-                    cp246,
-                } => {
-                    observer.on_begin_sequence(&self.ctx(pos), &tag, defined)?;
-                    let (saved_explicit, saved_be) = (self.explicit_vr, self.big_endian);
-                    if private_probe {
-                        self.explicit_vr =
-                            self.probe_inner_explicit(defined.unwrap_or(u32::MAX))?;
-                        // IO-03: only an implicitly-encoded outer dataset gets the
-                        // little-endian private-subtree assumption (T4). An explicit
-                        // big-endian dataset must keep its byte order; forcing LE
-                        // here corrupted private sequences.
-                        if !saved_explicit && self.explicit_vr {
-                            self.set_byte_order(false);
-                        }
-                    } else if cp246 {
-                        // PS3.5 CP-246 (IO-04/IO-B-02): UN + undefined-length
-                        // content is Implicit VR Little Endian regardless of the
-                        // dataset's byte order, so both `explicit_vr` and the byte
-                        // order are reset. A non-conformant explicitly-encoded
-                        // item is still read explicitly (see the probe), which
-                        // keeps older files parseable.
-                        self.set_byte_order(false);
-                        self.explicit_vr = self.cp246_inner_is_explicit()?;
-                    }
-                    self.enter()?;
-                    let inner = match defined {
-                        Some(len) => Mode::Limited { limit: len as u64 },
-                        None => Mode::SequenceDelimiter,
-                    };
-                    let end = self.parse_level(observer, stop, inner, pos)?;
-                    self.depth -= 1;
-                    self.explicit_vr = saved_explicit;
-                    self.set_byte_order(saved_be);
-                    observer.on_end_sequence(&self.here()?)?;
-                    if end == LevelEnd::Eof {
-                        break 'level LevelEnd::Eof;
-                    }
-                    previous = Some(raw);
-                }
-                Step::Item { raw, pos, defined } => {
-                    let end = self.parse_item(observer, stop, pos, defined)?;
-                    // T7: the enclosing SQ may end where an item was expected
-                    if matches!(end, LevelEnd::SequenceEnd | LevelEnd::Eof) {
-                        break 'level end;
-                    }
-                    previous = Some(raw);
-                }
-                Step::Orphan { raw, pos, defined } => {
-                    // T5: an item tag at dataset level with no SQ header is an
-                    // anonymous undefined-length sequence; its first item was
-                    // already consumed by `step`. PS3.5 §7.5 gives it the item
-                    // tag as identity (fo-dicom DicomTag.Item).
-                    let unknown = Tag::ITEM;
-                    observer.on_begin_sequence(&self.ctx(pos), &unknown, None)?;
-                    self.enter()?;
-                    let end = self.parse_item(observer, stop, pos, defined)?;
-                    let end = match (end, defined) {
-                        (LevelEnd::Eof, _) | (_, Some(_)) => end,
-                        // further sibling items and the sequence delimiter
-                        // belong to this anonymous sequence
-                        (_, None) => {
-                            // T5: a bare orphan item at EOF needs no synthetic
-                            // sequence delimiter; only keep reading when bytes
-                            // remain for sibling items.
-                            if self.source.require(4).is_err() {
-                                LevelEnd::ItemEnd
-                            } else {
-                                self.parse_level(observer, stop, Mode::SequenceDelimiter, pos)?
-                            }
-                        }
-                    };
-                    self.depth -= 1;
-                    observer.on_end_sequence(&self.here()?)?;
-                    if end == LevelEnd::Eof {
-                        break 'level LevelEnd::Eof;
-                    }
-                    previous = Some(raw);
-                }
-            }
-        };
-        // A defined-length level always ends at its declared end, even when its
-        // body ended early (a value that overruns the item, T6): the parent must
-        // resume there, not inside the item's bytes. (A truncated long-form
-        // header that read *past* the end is clamped back to it at the overrun
-        // guard above, so this forward seek only has to handle short bodies.)
-        if !self.stopped {
-            if let Mode::Limited { limit } = mode {
-                let target = level_start.saturating_add(limit);
-                if self.position()? < target {
-                    self.source.goto(target).map_err(|e| io_err(e, target))?;
-                }
+                    inner,
+                })
             }
         }
-        Ok(end)
+    }
+
+    /// Finishes the level that just ended, restores its enclosing state and
+    /// resumes its parent. Returns `Some(end)` only when the root level ended.
+    fn complete_frame(
+        &mut self,
+        observer: &mut impl ParseObserver,
+        mut frame: LevelFrame,
+        end: LevelEnd,
+    ) -> Result<Option<LevelEnd>, Error> {
+        loop {
+            // A defined-length level always ends at its declared end, even when
+            // its body ended early (a value that overruns the item, T6): the
+            // parent must resume there, not inside the item's bytes. (A
+            // truncated long-form header that read *past* the end is clamped
+            // back to it at the overrun guard above, so this forward seek only
+            // has to handle short bodies.)
+            self.seek_to_limited_end(frame.mode, frame.level_start)?;
+            match frame.kind {
+                FrameKind::Top => return Ok(Some(end)),
+                FrameKind::Sequence {
+                    raw,
+                    saved_explicit,
+                    saved_be,
+                } => {
+                    self.end_sequence(observer, saved_explicit, saved_be)?;
+                    if end != LevelEnd::Eof {
+                        self.set_parent_previous(raw)?;
+                        return Ok(None);
+                    }
+                }
+                FrameKind::Item { raw } => {
+                    self.end_item(observer)?;
+                    // T7: the enclosing SQ may end where an item was expected
+                    if !matches!(end, LevelEnd::SequenceEnd | LevelEnd::Eof) {
+                        self.set_parent_previous(raw)?;
+                        return Ok(None);
+                    }
+                }
+                FrameKind::OrphanItem { raw, pos, defined } => {
+                    self.end_item(observer)?;
+                    if end == LevelEnd::Eof || defined.is_some() {
+                        self.end_orphan_sequence(observer)?;
+                        if end != LevelEnd::Eof {
+                            self.set_parent_previous(raw)?;
+                            return Ok(None);
+                        }
+                    } else if self.source.require(4).is_err() {
+                        // T5: a bare orphan item at EOF needs no synthetic
+                        // sequence delimiter; only keep reading when bytes
+                        // remain for sibling items.
+                        self.end_orphan_sequence(observer)?;
+                        self.set_parent_previous(raw)?;
+                        return Ok(None);
+                    } else {
+                        self.levels.push(LevelFrame {
+                            mode: Mode::SequenceDelimiter,
+                            level_start: pos,
+                            previous: None,
+                            kind: FrameKind::OrphanSequence { raw },
+                        });
+                        return Ok(None);
+                    }
+                }
+                FrameKind::OrphanSequence { raw } => {
+                    self.end_orphan_sequence(observer)?;
+                    if end != LevelEnd::Eof {
+                        self.set_parent_previous(raw)?;
+                        return Ok(None);
+                    }
+                }
+            }
+            // Propagate the terminating end to the parent level.
+            frame = self
+                .levels
+                .pop()
+                .ok_or_else(|| Error::Reader(ReaderError::Other("level stack underflow".into())))?;
+        }
+    }
+
+    /// Records the last parsed element/construct on the active parent level.
+    fn set_parent_previous(&mut self, raw: (u16, u16)) -> Result<(), Error> {
+        let parent = self
+            .levels
+            .last_mut()
+            .ok_or_else(|| Error::Reader(ReaderError::Other("level stack underflow".into())))?;
+        parent.previous = Some(raw);
+        Ok(())
+    }
+
+    /// Announces a sequence and applies its private/CP-246 VR and byte-order
+    /// rules. Returns the byte-order and explicitness to restore afterwards.
+    fn begin_sequence(
+        &mut self,
+        observer: &mut impl ParseObserver,
+        tag: &Tag,
+        pos: u64,
+        defined: Option<u32>,
+        private_probe: bool,
+        cp246: bool,
+    ) -> Result<(bool, bool), Error> {
+        observer.on_begin_sequence(&self.ctx(pos), tag, defined)?;
+        let saved = (self.explicit_vr, self.big_endian);
+        if private_probe {
+            self.explicit_vr = self.probe_inner_explicit(defined.unwrap_or(u32::MAX))?;
+            // IO-03: only an implicitly-encoded outer dataset gets the
+            // little-endian private-subtree assumption (T4). An explicit
+            // big-endian dataset must keep its byte order; forcing LE
+            // here corrupted private sequences.
+            if !saved.0 && self.explicit_vr {
+                self.set_byte_order(false);
+            }
+        } else if cp246 {
+            // PS3.5 CP-246 (IO-04/IO-B-02): UN + undefined-length
+            // content is Implicit VR Little Endian regardless of the
+            // dataset's byte order, so both `explicit_vr` and the byte
+            // order are reset. A non-conformant explicitly-encoded
+            // item is still read explicitly (see the probe), which
+            // keeps older files parseable.
+            self.set_byte_order(false);
+            self.explicit_vr = self.cp246_inner_is_explicit()?;
+        }
+        self.enter()?;
+        Ok(saved)
+    }
+
+    /// Restores the sequence state and reports the end of a sequence.
+    fn end_sequence(
+        &mut self,
+        observer: &mut impl ParseObserver,
+        saved_explicit: bool,
+        saved_be: bool,
+    ) -> Result<(), Error> {
+        self.depth -= 1;
+        self.explicit_vr = saved_explicit;
+        self.set_byte_order(saved_be);
+        observer.on_end_sequence(&self.here()?)
+    }
+
+    /// Announces an anonymous (orphan-item) sequence at dataset level.
+    fn begin_orphan_sequence(
+        &mut self,
+        observer: &mut impl ParseObserver,
+        pos: u64,
+    ) -> Result<(), Error> {
+        observer.on_begin_sequence(&self.ctx(pos), &Tag::ITEM, None)?;
+        self.enter()
+    }
+
+    /// Reports the end of an anonymous sequence and restores its depth.
+    fn end_orphan_sequence(&mut self, observer: &mut impl ParseObserver) -> Result<(), Error> {
+        self.depth -= 1;
+        observer.on_end_sequence(&self.here()?)
+    }
+
+    /// Advances to a defined-length level's declared end when the body ended
+    /// early (T6), unless parsing was explicitly stopped.
+    fn seek_to_limited_end(&mut self, mode: Mode, level_start: u64) -> Result<(), Error> {
+        if self.stopped {
+            return Ok(());
+        }
+        if let Mode::Limited { limit } = mode {
+            let target = level_start.saturating_add(limit);
+            if self.position()? < target {
+                self.source.goto(target).map_err(|e| io_err(e, target))?;
+            }
+        }
+        Ok(())
     }
 
     /// Handles a source that ends while an element header (tag, VR or length)
@@ -1412,14 +1637,14 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
         Ok(Step::End(LevelEnd::Eof))
     }
 
-    /// One sequence item body (`FFFE,E000` and its length already read).
-    fn parse_item(
+    /// Opens one sequence item and saves the parser state restored after its
+    /// body.
+    fn begin_item(
         &mut self,
         observer: &mut impl ParseObserver,
-        stop: Option<&dyn Fn(&ParseState) -> bool>,
         pos: u64,
         defined: Option<u32>,
-    ) -> Result<LevelEnd, Error> {
+    ) -> Result<(), Error> {
         observer.on_begin_sequence_item(&self.ctx(pos), defined)?;
         self.enter()?;
         // PS3.5 §7.8.1: private reservations belong to this Item alone.
@@ -1437,14 +1662,22 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
             .copied()
             .unwrap_or_else(|| charset_encoding("ISO_IR 6"));
         self.charset_stack.push(parent_charset);
-        let saved_representation = self.pixel_representation;
-        let saved_bits = self.bits_allocated;
-        let inner = match defined {
-            Some(len) => Mode::Limited { limit: len as u64 },
-            None => Mode::ItemDelimiter,
-        };
-        let end = self.parse_level(observer, stop, inner, pos)?;
-        if inherits_creators {
+        self.item_states.push(ItemState {
+            inherits_creators,
+            parent_creators,
+            saved_representation: self.pixel_representation,
+            saved_bits: self.bits_allocated,
+        });
+        Ok(())
+    }
+
+    /// Restores the state saved by [`Self::begin_item`] and reports the item
+    /// end.
+    fn end_item(&mut self, observer: &mut impl ParseObserver) -> Result<(), Error> {
+        let state = self.item_states.pop().ok_or_else(|| {
+            Error::Reader(ReaderError::Other("item state stack underflow".into()))
+        })?;
+        if state.inherits_creators {
             if let Some(journal) = self.private_creator_journal.pop() {
                 for (group, slot, previous) in journal.into_iter().rev() {
                     match previous {
@@ -1452,7 +1685,7 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                             let slots = self
                                 .private_creators
                                 .entry(group)
-                                .or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                                .or_insert_with(empty_private_creator_slots);
                             slots[slot] = Some(creator);
                         }
                         None => {
@@ -1470,16 +1703,16 @@ impl<'a, R: Read + Seek> Parser<'a, R> {
                 }
             }
         } else {
-            self.private_creators = parent_creators.unwrap_or_default();
+            self.private_creators = state.parent_creators.unwrap_or_default();
         }
         self.charset_stack.pop();
         // The per-Item dataset context holds for the top-level dataset only;
         // a value inside an Item must not change its parent's or siblings'.
-        self.pixel_representation = saved_representation;
-        self.bits_allocated = saved_bits;
+        self.pixel_representation = state.saved_representation;
+        self.bits_allocated = state.saved_bits;
         self.depth -= 1;
         observer.on_end_sequence_item(&self.here()?)?;
-        Ok(end)
+        Ok(())
     }
 }
 

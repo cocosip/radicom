@@ -116,6 +116,9 @@
   states. Re-adding a matching legacy IMAGE entry preserves the existing record.
 - JSON string mode preserves SV and UV integers. Reject blank explicit BulkDataURI values in JSON
   and internal VR markers in Native XML.
+- The DICOM parser tracks Sequence/Item nesting on an explicit heap stack instead of recursing, so
+  the depth cap uses constant call stack on every target (fixing debug-build stack overflows on
+  platforms with tighter thread-stack limits) and a `max_depth` document fits a small thread stack.
 
 ## [0.6.0] - 2026-12-28
 

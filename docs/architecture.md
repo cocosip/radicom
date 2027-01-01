@@ -315,8 +315,8 @@ so they cannot drift from it. (A raw `(group, element)` pair in an ad-hoc query-
 
 ## 7. Reader (RD-01..05) and Tolerance Rules T1–T10
 
-The reader emits observer events and does not build datasets directly. The recursion depth cap defaults
-to 256.
+The reader emits observer events and does not build datasets directly. It tracks nested levels in an
+explicit heap stack, so parsing never consumes call stack, and the depth cap defaults to 256.
 
 Wrong-length binary numeric/AT values are a compatibility opt-in, not a default rewrite:
 `ReadOptions::convert_wrong_length_to_un` (default `false`, pydicom's `convert_wrong_length_to_UN`)

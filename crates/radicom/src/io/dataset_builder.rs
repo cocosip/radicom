@@ -853,6 +853,33 @@ mod tests {
     }
 
     #[test]
+    fn t5_orphan_sequence_collects_sibling_items() {
+        let mut bytes = Vec::new();
+        for uid in [b"1.2.3".as_slice(), b"1.2.4".as_slice()] {
+            bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            bytes.extend_from_slice(&0xE000u16.to_le_bytes());
+            bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            bytes.extend_from_slice(&el_header(0x0008, 0x1150, "UI", uid));
+            bytes.extend_from_slice(&0xFFFEu16.to_le_bytes());
+            bytes.extend_from_slice(&0xE00Du16.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+        }
+        bytes.extend_from_slice(&sequence_delimiter());
+
+        let ds = parse(&bytes, &le());
+        let seq = ds
+            .get_sequence(Tag::ITEM)
+            .expect("T5: orphan items become one anonymous SQ");
+        assert_eq!(seq.len(), 2, "both sibling items belong to the sequence");
+        assert_eq!(
+            seq.items()[1]
+                .get_str(Tag::REFERENCED_SOP_CLASS_UID)
+                .unwrap(),
+            "1.2.4"
+        );
+    }
+
+    #[test]
     fn t6_missing_fragment_delimiter_tolerated() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(&0x7FE0u16.to_le_bytes());
@@ -1077,9 +1104,7 @@ mod tests {
         assert_eq!(resumed.get_str(Tag::PATIENT_NAME).unwrap(), "Doe^John");
     }
 
-    #[test]
-    fn depth_guard_rejects_runaway_nesting() {
-        let max = crate::io::reader::DicomReader::default().max_depth;
+    fn runaway_nesting_bytes(max: u32) -> Vec<u8> {
         let mut bytes = Vec::new();
         for _ in 0..(max + 10) {
             bytes.extend_from_slice(&0x0008u16.to_le_bytes());
@@ -1091,11 +1116,42 @@ mod tests {
             bytes.extend_from_slice(&0xE000u16.to_le_bytes());
             bytes.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
         }
+        bytes
+    }
+
+    #[test]
+    fn depth_guard_rejects_runaway_nesting() {
+        let max = crate::io::reader::DicomReader::default().max_depth;
+        let bytes = runaway_nesting_bytes(max);
         let result = parse_dataset_bytes(&bytes, &le());
         assert!(
             matches!(result, Err(Error::Reader(ReaderError::TooDeep { .. }))),
             "depth cap fires"
         );
+    }
+
+    #[test]
+    fn deep_nesting_uses_bounded_thread_stack() {
+        // The parser keeps its active levels on the heap, so nesting up to
+        // max_depth must fit a thread stack far smaller than the old recursive
+        // frames needed. 512 KiB catches a return to per-level recursion while
+        // staying generous for every target's thread bootstrap overhead.
+        let handle = std::thread::Builder::new()
+            .name("deep-nesting".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let max = crate::io::reader::DicomReader::default().max_depth;
+                let bytes = runaway_nesting_bytes(max);
+                let result = parse_dataset_bytes(&bytes, &le());
+                assert!(
+                    matches!(result, Err(Error::Reader(ReaderError::TooDeep { .. }))),
+                    "depth cap fires inside a small thread stack"
+                );
+            })
+            .expect("spawn deep-nesting thread");
+        handle
+            .join()
+            .expect("deep-nesting thread must not overflow or panic");
     }
 
     #[test]
