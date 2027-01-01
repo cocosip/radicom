@@ -682,12 +682,14 @@ fn decode_user_information(value: &[u8], is_rq: bool) -> Result<UserInformation>
                             "user identity secondary field runs past the item",
                         ))?
                         .to_vec();
-                    out.user_identity = Some(UserIdentity {
+                    let identity = UserIdentity {
                         identity_type: raw[0],
                         primary,
                         secondary,
                         positive_response_requested: raw[1] != 0,
-                    });
+                    };
+                    identity.validate()?;
+                    out.user_identity = Some(identity);
                     if secondary_at + 2 + secondary_len != raw.len()
                         && !(secondary_at + 3 + secondary_len == raw.len()
                             && raw.last() == Some(&0))
@@ -866,8 +868,7 @@ pub fn encode(pdu: &Pdu) -> Result<Vec<u8>> {
 /// intermediate body buffer); the other, rare PDU kinds build their body first.
 pub fn encode_into(pdu: &Pdu, out: &mut Vec<u8>) -> Result<()> {
     if let Pdu::PData(p) = pdu {
-        encode_pdata_into(p, out);
-        return Ok(());
+        return encode_pdata_into(p, out);
     }
     let body = encode_body(pdu)?;
     out.reserve(body.len() + 6);
@@ -901,6 +902,18 @@ fn push_item(out: &mut Vec<u8>, item_type: u8, value: &[u8]) -> Result<()> {
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(value);
     Ok(())
+}
+
+/// Converts a byte length to one of the 16-bit lengths used by UL sub-items.
+///
+/// A number of association sub-items carry an embedded length in addition to
+/// the enclosing item length.  Truncating those fields would leave a peer
+/// desynchronised while the encoder still appeared to succeed, so every such
+/// conversion must be checked.
+fn checked_u16_len(len: usize) -> Result<u16> {
+    u16::try_from(len).map_err(|_| {
+        NetworkError::protocol("association sub-item embedded length exceeds the 16-bit limit")
+    })
 }
 
 /// Reads a DICOM UL item header at `at`: type(1) reserved(1) length(2).
@@ -1038,7 +1051,7 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
     for role in &a.user_information.role_selections {
         // [uid_len u16][uid][scu][scp] — PS3.8 §D.3.3.4
         let mut value = Vec::with_capacity(4 + role.sop_class.len());
-        value.extend_from_slice(&(role.sop_class.len() as u16).to_be_bytes());
+        value.extend_from_slice(&checked_u16_len(role.sop_class.len())?.to_be_bytes());
         value.extend_from_slice(role.sop_class.as_bytes());
         value.push(u8::from(role.scu_role));
         value.push(u8::from(role.scp_role));
@@ -1047,7 +1060,7 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
     for ext in &a.user_information.extended_negotiations {
         let info = if is_rq { &ext.requested } else { &ext.accepted };
         let mut value = Vec::with_capacity(2 + ext.sop_class.len() + info.len());
-        value.extend_from_slice(&(ext.sop_class.len() as u16).to_be_bytes());
+        value.extend_from_slice(&checked_u16_len(ext.sop_class.len())?.to_be_bytes());
         value.extend_from_slice(ext.sop_class.as_bytes());
         // flat Service Class Application Information, one byte per field
         value.extend_from_slice(info);
@@ -1057,25 +1070,27 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
         for common in &a.user_information.common_extended {
             crate::extended::validate_common_extended(common)?;
             let mut value = Vec::new();
-            value.extend_from_slice(&(common.sop_class_uid.len() as u16).to_be_bytes());
+            value.extend_from_slice(&checked_u16_len(common.sop_class_uid.len())?.to_be_bytes());
             value.extend_from_slice(common.sop_class_uid.as_bytes());
-            value.extend_from_slice(&(common.service_class_uid.len() as u16).to_be_bytes());
+            value
+                .extend_from_slice(&checked_u16_len(common.service_class_uid.len())?.to_be_bytes());
             value.extend_from_slice(common.service_class_uid.as_bytes());
-            let related_len = u16::try_from(
+            let related_len =
                 common
                     .related_general_sop_classes
                     .iter()
-                    .map(|uid| 2 + uid.len())
-                    .sum::<usize>(),
-            )
-            .map_err(|_| {
-                NetworkError::protocol(
-                    "common extended related SOP classes exceed the 16-bit item length",
-                )
-            })?;
+                    .try_fold(0usize, |total, uid| {
+                        let uid_len = checked_u16_len(uid.len())?;
+                        total.checked_add(2 + usize::from(uid_len)).ok_or_else(|| {
+                            NetworkError::protocol(
+                                "common extended related SOP classes length overflows",
+                            )
+                        })
+                    })?;
+            let related_len = checked_u16_len(related_len)?;
             value.extend_from_slice(&related_len.to_be_bytes());
             for uid in &common.related_general_sop_classes {
-                value.extend_from_slice(&(uid.len() as u16).to_be_bytes());
+                value.extend_from_slice(&checked_u16_len(uid.len())?.to_be_bytes());
                 value.extend_from_slice(uid.as_bytes());
             }
             push_item(&mut user, item::SOP_CLASS_COMMON_EXTENDED, &value)?;
@@ -1083,14 +1098,15 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
     }
     if let Some(identity) = &a.user_information.user_identity {
         if is_rq {
+            identity.validate()?;
             // type(1) positive(1) primary_len(2) primary
             // secondary_len(2) secondary — PS3.8 §D.3.3.7
             let mut value = Vec::new();
             value.push(identity.identity_type);
             value.push(u8::from(identity.positive_response_requested));
-            value.extend_from_slice(&(identity.primary.len() as u16).to_be_bytes());
+            value.extend_from_slice(&checked_u16_len(identity.primary.len())?.to_be_bytes());
             value.extend_from_slice(&identity.primary);
-            value.extend_from_slice(&(identity.secondary.len() as u16).to_be_bytes());
+            value.extend_from_slice(&checked_u16_len(identity.secondary.len())?.to_be_bytes());
             value.extend_from_slice(&identity.secondary);
             push_item(&mut user, item::USER_IDENTITY_RQ, &value)?;
         }
@@ -1113,9 +1129,43 @@ fn encode_associate(a: &Associate, is_rq: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn encode_pdata_into(p: &PData, out: &mut Vec<u8>) {
+fn encode_pdata_into(p: &PData, out: &mut Vec<u8>) -> Result<()> {
+    // Validate and measure before touching `out`, so an invalid P-DATA value
+    // cannot leave a partially appended frame behind.  The receive side uses
+    // the same 256 KiB body ceiling (PS3.8 Maximum Length Received).
+    let mut body_len = 0usize;
+    for pdv in &p.pdvs {
+        if pdv.context_id == 0 || pdv.context_id & 1 == 0 {
+            return Err(NetworkError::protocol(
+                "PDV has an invalid presentation context id",
+            ));
+        }
+        let value_len = pdv
+            .data
+            .len()
+            .checked_add(pdv.data.len() % 2)
+            .ok_or(NetworkError::protocol("PDV value length overflows"))?;
+        let pdv_len = value_len
+            .checked_add(2)
+            .ok_or(NetworkError::protocol("PDV length overflows"))?;
+        if pdv_len > u32::MAX as usize {
+            return Err(NetworkError::protocol(
+                "PDV length exceeds the 32-bit limit",
+            ));
+        }
+        body_len = body_len
+            .checked_add(4)
+            .and_then(|length| length.checked_add(pdv_len))
+            .ok_or(NetworkError::protocol("P-DATA body length overflows"))?;
+        if body_len > MAX_PDU_SIZE as usize {
+            return Err(NetworkError::protocol(
+                "P-DATA body exceeds the 262144-byte receive limit",
+            ));
+        }
+    }
     // header placeholder: type(1) reserved(1) length(4), patched below
     let start = out.len();
+    out.reserve(6 + body_len);
     out.extend_from_slice(&[0x04, 0, 0, 0, 0, 0]);
     for pdv in &p.pdvs {
         // value is padded to an even length on the wire
@@ -1136,8 +1186,10 @@ fn encode_pdata_into(p: &PData, out: &mut Vec<u8>) {
             out.push(0);
         }
     }
-    let body_len = (out.len() - start - 6) as u32;
+    let body_len = u32::try_from(out.len() - start - 6)
+        .map_err(|_| NetworkError::protocol("P-DATA body length exceeds the 32-bit limit"))?;
     out[start + 2..start + 6].copy_from_slice(&body_len.to_be_bytes());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1361,7 +1413,7 @@ mod tests {
     fn identity_and_extended_items_round_trip_through_encoding() {
         let mut association = Associate::new("CALLED", "CALLING");
         association.user_information.user_identity = Some(UserIdentity {
-            identity_type: 1,
+            identity_type: 2,
             positive_response_requested: true,
             primary: b"user".to_vec(),
             secondary: b"pass".to_vec(),
@@ -1384,7 +1436,7 @@ mod tests {
         assert_eq!(
             back.user_information.user_identity,
             Some(UserIdentity {
-                identity_type: 1,
+                identity_type: 2,
                 positive_response_requested: true,
                 primary: b"user".to_vec(),
                 secondary: b"pass".to_vec(),
@@ -1412,6 +1464,59 @@ mod tests {
             back.user_information.user_identity_response,
             Some(vec![7, 8, 9])
         );
+    }
+
+    #[test]
+    fn user_identity_secondary_is_rejected_for_non_passcode_types() {
+        let item = user_item(item::USER_IDENTITY_RQ, &[1, 0, 0, 1, b'a', 0, 1, b'b']);
+        let error = decode_user_information(&item, true)
+            .expect_err("type 1 must not carry a secondary passcode field");
+        assert!(error.to_string().contains("passcode"), "{error}");
+
+        let mut association = Associate::new("CALLED", "CALLING");
+        association.user_information.user_identity = Some(UserIdentity {
+            identity_type: 3,
+            primary: b"kerberos".to_vec(),
+            secondary: b"unexpected".to_vec(),
+            positive_response_requested: false,
+        });
+        assert!(
+            super::encode(&Pdu::AssociateRq(association)).is_err(),
+            "the encoder must reject a secondary field for type 3"
+        );
+    }
+
+    #[test]
+    fn association_embedded_lengths_reject_overflow_instead_of_wrapping() {
+        let huge = "x".repeat(usize::from(u16::MAX) + 1);
+
+        let mut role = Associate::new("CALLED", "CALLING");
+        role.user_information.role_selections.push(RoleSelection {
+            sop_class: huge.clone(),
+            scu_role: true,
+            scp_role: false,
+        });
+        assert!(super::encode(&Pdu::AssociateRq(role)).is_err());
+
+        let mut extended = Associate::new("CALLED", "CALLING");
+        extended
+            .user_information
+            .extended_negotiations
+            .push(ExtendedNegotiation {
+                sop_class: huge.clone(),
+                requested: Vec::new(),
+                accepted: Vec::new(),
+            });
+        assert!(super::encode(&Pdu::AssociateRq(extended)).is_err());
+
+        let mut identity = Associate::new("CALLED", "CALLING");
+        identity.user_information.user_identity = Some(UserIdentity {
+            identity_type: 1,
+            primary: huge.into_bytes(),
+            secondary: Vec::new(),
+            positive_response_requested: false,
+        });
+        assert!(super::encode(&Pdu::AssociateRq(identity)).is_err());
     }
 
     #[test]
@@ -1939,6 +2044,32 @@ mod tests {
             }
             other => panic!("expected PData, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pdata_encoder_rejects_invalid_context_ids_and_oversized_bodies() {
+        let invalid = Pdu::PData(PData {
+            pdvs: vec![Pdv {
+                context_id: 2,
+                is_command: true,
+                is_last: true,
+                data: Bytes::from_static(&[1, 2]),
+            }],
+        });
+        let mut unchanged = vec![0xAA];
+        assert!(super::encode_into(&invalid, &mut unchanged).is_err());
+        assert_eq!(unchanged, [0xAA], "failed encoding must not append bytes");
+
+        let oversized = Pdu::PData(PData {
+            pdvs: vec![Pdv {
+                context_id: 1,
+                is_command: false,
+                is_last: true,
+                data: vec![0u8; MAX_PDU_SIZE as usize].into(),
+            }],
+        });
+        let error = super::encode(&oversized).expect_err("P-DATA body is over the receive cap");
+        assert!(error.to_string().contains("262144"), "{error}");
     }
 
     #[test]

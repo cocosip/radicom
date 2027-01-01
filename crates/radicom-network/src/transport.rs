@@ -1064,7 +1064,7 @@ mod tests {
                     data: vec![1, 2, 3].into(),
                 },
                 Pdv {
-                    context_id: 2,
+                    context_id: 3,
                     is_command: false,
                     is_last: true,
                     data: vec![4, 5, 6, 7].into(),
@@ -1103,7 +1103,7 @@ mod tests {
                         data: vec![1, 2, 3].into(),
                     },
                     Pdv {
-                        context_id: 2,
+                        context_id: 3,
                         is_command: false,
                         is_last: false,
                         data: vec![4, 5, 6, 7].into(),
@@ -1112,7 +1112,7 @@ mod tests {
             }),
             Pdu::PData(PData {
                 pdvs: vec![Pdv {
-                    context_id: 2,
+                    context_id: 3,
                     is_command: false,
                     is_last: true,
                     data: vec![8].into(),
